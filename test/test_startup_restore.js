@@ -478,6 +478,145 @@ const cases = {
         assert.equal((await f.session(1)).sessionId, request.sourceSessionId);
         assert.equal((await f.send({ type: 'GET_SESSION_LIST' })).sessions.length, 1);
     },
+    async 'new empty session checks the canonical bookmark instead of trusting a cached acknowledgement'() {
+        const f = await new StartupFixture().prepare({ reload: false });
+        await f.listeners.onInstalled({ reason: 'install' });
+        const request = { type: 'CREATE_EMPTY_SESSION', windowId: 1, sourceSessionId: f.folder.id };
+        const { confirmationRequired } = await f.send(request);
+        await chrome.bookmarks.remove(f.original[0].id);
+        const result = await f.send({ ...request, confirmedTabIds: confirmationRequired });
+        assert.ok(result.error, 'Deleting a bookmark elsewhere must not allow unloading an unsaved tab');
+        assert.deepEqual((await chrome.tabs.query({ windowId: 1 })).map(tab => tab.id), confirmationRequired);
+    },
+    async 'new empty session does not authorize an unconfirmed replacement for both prior tabs'() {
+        const f = await new StartupFixture().prepare({ reload: false });
+        await f.listeners.onInstalled({ reason: 'install' });
+        const request = { type: 'CREATE_EMPTY_SESSION', windowId: 1, sourceSessionId: f.folder.id };
+        const { confirmationRequired } = await f.send(request);
+        const replacement = await chrome.tabs.create({ windowId: 1, url: 'https://example.test/replacement' });
+        await chrome.tabs.remove(confirmationRequired);
+        const result = await f.send({ ...request, confirmedTabIds: confirmationRequired });
+        assert.deepEqual(result.confirmationRequired, [replacement.id]);
+        assert.equal((await f.session(1)).sessionId, f.folder.id);
+        assert.deepEqual((await chrome.tabs.query({ windowId: 1 })).map(tab => tab.id), [replacement.id]);
+    },
+    async 'new empty session waits for an older bookmark write before unloading the reverted URL'() {
+        const f = await new StartupFixture().prepare({ reload: false });
+        await f.listeners.onInstalled({ reason: 'install' });
+        const request = { type: 'CREATE_EMPTY_SESSION', windowId: 1, sourceSessionId: f.folder.id };
+        const { confirmationRequired } = await f.send(request);
+        const [first] = confirmationRequired;
+        const update = chrome.bookmarks.update;
+        const originalUrl = f.original[0].url;
+        const olderUrl = 'https://example.test/older-write';
+        let release, started;
+        const inFlight = new Promise(resolve => { started = resolve; });
+        const gate = new Promise(resolve => { release = resolve; });
+        chrome.bookmarks.update = async (id, changes) => {
+            if (changes.url === olderUrl) { started(); await gate; }
+            return update(id, changes);
+        };
+        await chrome.tabs.update(first, { url: olderUrl });
+        await inFlight;
+        await chrome.tabs.update(first, { url: originalUrl });
+        const remove = chrome.tabs.remove;
+        chrome.tabs.remove = async ids => {
+            if ([ids].flat().includes(first)) assert.equal((await f.saved())[0].url, originalUrl);
+            return remove(ids);
+        };
+        const switched = f.send({ ...request, confirmedTabIds: confirmationRequired });
+        // A bridge is created only after saving; the old implementation reaches it while the conflicting write is still blocked.
+        const premature = await Promise.race([switched.then(() => true), new Promise(resolve => setTimeout(() => resolve(false), 50))]);
+        release();
+        assert.equal((await switched).success, true);
+        assert.equal(premature, false, 'The switch cannot finish while the older write can still overwrite the current page');
+        assert.equal((await f.saved())[0].url, originalUrl);
+    },
+    async 'new empty session keeps tabs open if the destination binding cannot be persisted'() {
+        const f = await new StartupFixture().prepare({ reload: false });
+        await f.listeners.onInstalled({ reason: 'install' });
+        const request = { type: 'CREATE_EMPTY_SESSION', windowId: 1, sourceSessionId: f.folder.id };
+        const { confirmationRequired } = await f.send(request);
+        const persist = chrome.storage.local.set.bind(chrome.storage.local);
+        chrome.storage.local.set = async values => {
+            if (values.windowToSession?.[1] !== undefined && values.windowToSession[1] !== f.folder.id) {
+                throw new Error('Injected destination persistence failure');
+            }
+            return persist(values);
+        };
+        const result = await f.send({ ...request, confirmedTabIds: confirmationRequired });
+        assert.ok(result.error);
+        assert.deepEqual((await chrome.tabs.query({ windowId: 1 })).map(tab => tab.id), confirmationRequired);
+        assert.equal((await f.session(1)).sessionId, f.folder.id);
+        assert.deepEqual((await chrome.storage.local.get('windowToSession')).windowToSession, { 1: f.folder.id });
+    },
+    async 'new empty session does not unload group membership still being saved'() {
+        const f = await new StartupFixture().prepare({ reload: false });
+        await f.listeners.onInstalled({ reason: 'install' });
+        const request = { type: 'CREATE_EMPTY_SESSION', windowId: 1, sourceSessionId: f.folder.id };
+        const { confirmationRequired } = await f.send(request);
+        for (const id of confirmationRequired) f.tabs.get(id).groupId = 17;
+        const result = await f.send({ ...request, confirmedTabIds: confirmationRequired });
+        assert.ok(result.error);
+        assert.deepEqual((await chrome.tabs.query({ windowId: 1 })).map(tab => tab.id), confirmationRequired);
+    },
+    async 'new empty session never imports a late native tab into the previous session'() {
+        const f = await new StartupFixture().prepare({ reload: false });
+        await f.listeners.onInstalled({ reason: 'install' });
+        const request = { type: 'CREATE_EMPTY_SESSION', windowId: 1, sourceSessionId: f.folder.id };
+        const { confirmationRequired } = await f.send(request);
+        const remove = chrome.tabs.remove;
+        const lateUrl = 'https://example.test/late';
+        chrome.tabs.remove = async ids => {
+            if ([ids].flat().includes(confirmationRequired[0])) {
+                await chrome.tabs.create({ windowId: 1, url: lateUrl });
+                // Drain the native creation callback's microtasks, without blocking the switch on a correct handoff barrier.
+                await new Promise(resolve => setImmediate(resolve));
+            }
+            return remove(ids);
+        };
+        const result = await f.send({ ...request, confirmedTabIds: confirmationRequired });
+        assert.equal(result.success, true, result.error);
+        await f.drain();
+        assert.deepEqual((await f.saved()).map(node => node.url), f.original.map(node => node.url));
+        assert.deepEqual((await f.session(1)).logicalTabs.map(tab => tab.url), [lateUrl]);
+    },
+    async 'new empty session persistence survives an unrelated window binding mid-switch'() {
+        const f = await new StartupFixture().prepare({ reload: false });
+        await f.listeners.onInstalled({ reason: 'install' });
+        const request = { type: 'CREATE_EMPTY_SESSION', windowId: 1, sourceSessionId: f.folder.id };
+        const { confirmationRequired } = await f.send(request);
+        const remove = chrome.tabs.remove;
+        let other;
+        chrome.tabs.remove = async ids => {
+            if ([ids].flat().includes(confirmationRequired[0])) {
+                other = f.addWindow();
+                f.addTab(other.id, 'https://example.test/other-window');
+                await f.session(other.id); // Persist an independent mapping before the new session finishes unloading.
+            }
+            return remove(ids);
+        };
+        const result = await f.send({ ...request, confirmedTabIds: confirmationRequired });
+        assert.equal(result.success, true, result.error);
+        const mappings = (await chrome.storage.local.get('windowToSession')).windowToSession;
+        assert.equal(mappings[1], (await f.session(1)).sessionId);
+        assert.equal(mappings[other.id], (await f.session(other.id)).sessionId);
+    },
+    async 'new empty session does not publish delayed metadata from the previous session'() {
+        const f = await new StartupFixture().prepare({ reload: false });
+        await f.listeners.onInstalled({ reason: 'install' });
+        const updates = [];
+        chrome.runtime.sendMessage = async message => {
+            if (message.type === 'STATE_UPDATED') updates.push(message.session.sessionId);
+        };
+        const request = { type: 'CREATE_EMPTY_SESSION', windowId: 1, sourceSessionId: f.folder.id };
+        const { confirmationRequired } = await f.send(request);
+        await chrome.tabs.update(confirmationRequired[0], { title: 'Renamed in Chrome' });
+        assert.equal((await f.send({ ...request, confirmedTabIds: confirmationRequired })).success, true);
+        const destination = (await f.session(1)).sessionId;
+        await new Promise(resolve => setTimeout(resolve, 225)); // Cross the production 200 ms sidebar debounce.
+        assert.equal(updates.at(-1), destination);
+    },
     async 'failed binding cannot publish an intermediate workspace later'() {
         const f = await new StartupFixture().prepare({ reload: false });
         await f.listeners.onInstalled({ reason: 'update' });

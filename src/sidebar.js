@@ -298,8 +298,9 @@ async function onRenameSession() {
 }
 
 function confirmNewSession(tabCount) {
+    const tabs = tabCount === 1 ? 'The browser tab in this window will be saved as a logical tab' : `The ${tabCount} browser tabs in this window will be saved as logical tabs`;
     document.getElementById('new-session-description').textContent =
-        `The ${tabCount} browser tabs in this window will be saved as logical tabs in the previous session and unloaded from this window.`;
+        `${tabs} in the previous session and unloaded from this window.`;
     // Escape closes without submitting the form; reset a previous dialog's result.
     newSessionDialog.returnValue = '';
     return new Promise(resolve => {

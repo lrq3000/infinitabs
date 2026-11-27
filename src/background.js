@@ -56,6 +56,7 @@ let isRestoring = false;
 let restoringWindowIds = null;
 let workspaceGeneration = 0;
 const switchingSessionWindows = new Set(); // Transient guard, scoped to the window being switched.
+const sessionHandoffs = new Map(); // Window -> temporary destination and native-import barrier during a new-session commit.
 
 // MRU is an optional metadata layer over the existing bookmark/session machinery, not a second tab or placement model.
 const mru = new MruChromeAdapter({
@@ -647,6 +648,8 @@ async function getSessionList() {
 }
 
 function notifySidebarStateUpdated(windowId, sessionId) {
+    // Debounced metadata and deferred native events must not put a previous session back in the selector after a switch.
+    if (state.windowToSession[windowId] !== sessionId) return;
     const session = state.sessionsById[sessionId];
     if (!session) return;
 
@@ -680,8 +683,15 @@ function attachLiveTabToLogical(tab, logical) {
  * Persists the current window-session mapping to storage.
  */
 async function persistState() {
+    // Concurrent workspace writes (including writes from other windows) must not replace a staged destination with its still-live source.
+    const windowToSession = { ...state.windowToSession };
+    for (const [windowId, handoff] of sessionHandoffs) {
+        if (handoff.destinationId && windowToSession[windowId] === handoff.sourceSessionId) {
+            windowToSession[windowId] = handoff.destinationId;
+        }
+    }
     await chrome.storage.local.set({
-        windowToSession: state.windowToSession,
+        windowToSession,
         workspaceHistory: state.workspaceHistory,
         favoriteWorkspaces: state.favoriteWorkspaces,
         lastKnownWorkspace: state.lastKnownWorkspace,
@@ -1472,6 +1482,9 @@ chrome.tabs.onCreated.addListener(async (tab) => {
     if (!state.initialized) await init();
 
     const windowId = tab.windowId;
+    // Do not own a tab ID while waiting: destination reconciliation uses the same per-tab import queue.
+    const handoff = sessionHandoffs.get(windowId);
+    if (handoff) await handoff.settled;
     const imported = await tabImportQueue.run(tab.id, () => importCreatedTab(tab));
     if (imported) await removeWorkspaceBridge(windowId);
 });
@@ -1649,6 +1662,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
     // A user can type a real URL into the unmapped workspace bridge instead of creating a tab. Adopt it through the same import owner; an existing creation/reconciliation owner already catches up from the latest native metadata and must not be awaited recursively here.
     if (changeInfo.url && !state.tabToLogical[tabId] && !tabImportQueue.pending.has(tabId)) {
+        const handoff = sessionHandoffs.get(tab.windowId);
+        if (handoff) await handoff.settled;
         const imported = await tabImportQueue.run(tabId, () => importCreatedTab(tab));
         if (imported) await removeWorkspaceBridge(tab.windowId);
         return; // Import consumed current native metadata; do not replay an older update after its awaited work.
@@ -2276,9 +2291,13 @@ async function saveTabsBeforeUnloading(windowId, sessionId, tabs) {
             Object.assign(logical, { url, title, lastUpdated: Date.now() });
             scheduleBookmarkUpdate(logical);
         }
-        if (logical.url !== logical.lastSavedUrl || logical.title !== logical.lastSavedTitle) {
+        const pending = bookmarkUpdateTimers[logical.bookmarkId];
+        if (pending) {
+            // Even an apparent match can be overwritten by an older payload that has not been acknowledged yet.
+            saves.add(pending);
+        } else if (logical.url !== logical.lastSavedUrl || logical.title !== logical.lastSavedTitle) {
             // A failed debounce may already have retired its job; retry through the same writer, never by writing around an in-flight bookmark update.
-            saves.add(bookmarkUpdateTimers[logical.bookmarkId] ||= new BookmarkUpdate(logical));
+            saves.add(bookmarkUpdateTimers[logical.bookmarkId] = new BookmarkUpdate(logical));
         }
     }
     await Promise.all([...saves].map(update => update.flush()));
@@ -2297,11 +2316,18 @@ async function createEmptySession(windowId, sourceSessionId, confirmedTabIds) {
     assertSource();
     let folder;
     let bridge;
+    let releaseHandoff;
+    const finishHandoff = () => {
+        if (!releaseHandoff) return;
+        sessionHandoffs.delete(windowId);
+        releaseHandoff();
+        releaseHandoff = null;
+    };
     try {
         const confirmed = new Set(confirmedTabIds);
         const confirmationFor = tabs => {
             const ids = tabs.map(tab => tab.id);
-            return ids.length > 1 && ids.some(id => !confirmed.has(id)) ? { confirmationRequired: ids } : null;
+            return (confirmedTabIds || ids.length > 1) && ids.some(id => !confirmed.has(id)) ? { confirmationRequired: ids } : null;
         };
         const tabs = (await chrome.tabs.query({ windowId })).filter(tab => !mru.isInternalTab(tab));
         const confirmation = confirmationFor(tabs);
@@ -2311,8 +2337,23 @@ async function createEmptySession(windowId, sourceSessionId, confirmedTabIds) {
 
         // Prepare an unsaved native tab before closing anything, so Chrome never closes the window as a side effect.
         const rootId = await ensureRootFolder();
-        folder = await chrome.bookmarks.create({ parentId: rootId, title: generateSessionName() });
-        bridge = await chrome.tabs.create({ windowId, url: `${chrome.runtime.getURL('mru/popup.html?bridge=workspace')}#new-session`, active: true });
+        folder = await chrome.bookmarks.create({ parentId: rootId, title: formatSessionTitle(generateSessionName(), windowId) });
+        const destination = await loadSessionFromBookmarks(folder.id);
+        destination.windowId = windowId;
+        bridge = await chrome.tabs.create({ windowId, url: `${chrome.runtime.getURL('mru/popup.html?bridge=workspace')}#new-session`, active: false });
+        assertSource();
+        // Establish durable ownership before asking Chrome to remove tabs. Keep source ownership in memory until the final safety check and native unload both succeed.
+        const settled = new Promise(resolve => { releaseHandoff = resolve; });
+        sessionHandoffs.set(windowId, { settled, sourceSessionId, destinationId: folder.id });
+        await persistState();
+
+        const [sourceTree] = await chrome.bookmarks.getSubTree(sourceSessionId);
+        const canonical = new Map();
+        const visit = node => {
+            canonical.set(node.id, node);
+            for (const child of node.children || []) visit(child);
+        };
+        visit(sourceTree);
         const current = await chrome.tabs.query({ windowId });
         const browsing = current.filter(tab => !mru.isInternalTab(tab));
         assertSource();
@@ -2325,29 +2366,54 @@ async function createEmptySession(windowId, sourceSessionId, confirmedTabIds) {
         if (!current.some(tab => tab.id === bridge.id && mru.isWorkspaceBridgeTab(tab))) {
             throw new Error('The replacement tab is no longer available. No tabs were unloaded.');
         }
-        // Compare the latest native inventory to the acknowledged bookmark payload, not to an earlier tab read or an event that is still queued.
+        // A cached acknowledgement alone is insufficient: bookmarks may have been changed or deleted outside InfiniTabs. Check their actual URL, title and membership in this source tree.
         const logicalById = getLogicalTabsById(sourceSessionId);
         if (browsing.some(tab => {
             const logical = logicalById.get(state.tabToLogical[tab.id]);
-            return !logical || ((tab.pendingUrl || tab.url) && (tab.pendingUrl || tab.url) !== logical.lastSavedUrl) ||
-                (tab.title && tab.title !== logical.lastSavedTitle);
+            const bookmark = canonical.get(logical?.bookmarkId);
+            const url = tab.pendingUrl || tab.url || logical?.url;
+            const title = tab.title || logical?.title;
+            const parent = tab.groupId === -1 ? sourceSessionId : state.liveGroupToBookmark[tab.groupId];
+            return !bookmark?.url || bookmark.url !== url || bookmark.title !== title || bookmark.parentId !== parent ||
+                bookmarkUpdateTimers[bookmark.id];
         })) {
-            throw new Error('A browser tab changed while saving. No tabs were unloaded; try again.');
+            throw new Error('A browser tab or its bookmark changed while saving. No tabs were unloaded; try again.');
         }
 
         const closingIds = current.filter(tab => tab.id !== bridge.id).map(tab => tab.id);
         if (closingIds.length) await chrome.tabs.remove(closingIds);
-        await bindWindowToSession(windowId, folder.id);
+        assertSource();
+        const closed = new Set(closingIds);
+        for (const logical of state.sessionsById[sourceSessionId].logicalTabs) {
+            logical.liveTabIds = logical.liveTabIds.filter(id => !closed.has(id));
+        }
+        for (const id of closed) delete state.tabToLogical[id];
+        state.sessionsById[folder.id] = destination;
+        state.windowToSession[windowId] = folder.id;
+        finishHandoff();
+        // A tab opened after the final inventory belongs to the destination, not to the list the user approved for unloading.
+        await syncExistingTabsInWindowToSession(windowId, folder.id);
+        notifySidebarStateUpdated(windowId, folder.id);
+        scheduleWorkspaceUpdate();
         return { success: true };
     } finally {
-        // A failed or stale request must not leave an unused session in the selector. Keep the bridge if removing it would close the window.
-        if (folder && state.windowToSession[windowId] !== folder.id) {
-            await chrome.bookmarks.remove(folder.id).catch(error => console.warn('Could not clean up unused session', error));
-        }
-        if (bridge) {
-            const remaining = await chrome.tabs.query({ windowId }).catch(() => []);
-            if (remaining.some(tab => !mru.isInternalTab(tab)) && remaining.some(tab => tab.id === bridge.id && mru.isWorkspaceBridgeTab(tab))) {
-                await chrome.tabs.remove(bridge.id).catch(error => console.warn('Could not clean up session placeholder', error));
+        try {
+            // A failed or stale request must not leave an unused folder in the selector or remove a folder still referenced by durable storage.
+            if (folder && state.windowToSession[windowId] !== folder.id) {
+                const handoff = sessionHandoffs.get(windowId);
+                if (handoff) {
+                    handoff.destinationId = null;
+                    await persistState();
+                }
+                await chrome.bookmarks.remove(folder.id).catch(error => console.warn('Could not clean up unused session', error));
+            }
+        } finally {
+            finishHandoff();
+            if (bridge) {
+                const remaining = await chrome.tabs.query({ windowId }).catch(() => []);
+                if (remaining.some(tab => !mru.isInternalTab(tab)) && remaining.some(tab => tab.id === bridge.id && mru.isWorkspaceBridgeTab(tab))) {
+                    await chrome.tabs.remove(bridge.id).catch(error => console.warn('Could not clean up session placeholder', error));
+                }
             }
         }
     }
