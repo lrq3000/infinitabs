@@ -99,6 +99,14 @@ def verify(context, artifacts, first_url):
     check.worker.evaluate("([windowId, url]) => chrome.tabs.create({windowId, url})", [check.window_id, first_url])
     check.wait_until(lambda: [tab["url"] for tab in tabs()] == [first_url], "the first new tab to replace the placeholder")
     check.wait_until(lambda: [tab.get("url") for tab in saved(newest["sessionId"])] == [first_url], "the first new tab to become logical")
+
+    button.click()
+    single = check.wait_until(lambda: (session := check.session())["sessionId"] != newest["sessionId"] and session,
+                              "a single browsing tab to switch without confirmation")
+    expect(dialog).to_be_hidden()
+    expect(selector).to_have_value(single["sessionId"])
+    assert single["logicalTabs"] == [] and len(tabs()) == 1
+    assert [node["url"] for node in saved(newest["sessionId"])] == [first_url]
     assert not check.evidence["page_errors"], check.evidence["page_errors"]
     assert not [msg for msg in check.evidence["worker_console"] if msg["type"] == "error"], check.evidence["worker_console"]
 
@@ -118,6 +126,7 @@ def main():
             context = playwright.chromium.launch_persistent_context(
                 artifacts / "profile", channel="chromium", headless=args.headless,
                 executable_path=args.executable, ignore_default_args=["--disable-extensions"],
+                viewport={"width": 320, "height": 600},
                 args=[f"--disable-extensions-except={extension}", f"--load-extension={extension}"],
             )
             try:

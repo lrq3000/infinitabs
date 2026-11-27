@@ -145,6 +145,7 @@ For best usage, it is recommended to keep the native tabstrip horizontal, not ve
 * **Unmount Tabs** : Use “Unmount Others” to collapse the active set. This closes live tabs but preserves them all as logical tabs.
 
 * **Switch Sessions** : Use the session selector to jump between windows' sessions instantly.
+* **Start a new session** : Click **+** next to Rename in the session selector. If the current window has more than one browsing tab, InfiniTabs asks before unloading them. The previous session and its logical tabs stay available in the selector.
 
 ---
 
