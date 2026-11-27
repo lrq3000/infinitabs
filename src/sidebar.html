@@ -21,6 +21,7 @@
             <option value="" disabled selected>Select Session...</option>
           </select>
           <button id="rename-session-btn" title="Rename Session">✏️</button>
+          <button type="button" id="new-session-btn" title="New empty session" aria-label="New empty session" disabled>+</button>
           <button id="refresh-sessions" title="Refresh Sessions">↻</button>
           <button id="theme-toggle-btn" title="Toggle Dark Mode">☀</button>
           <button id="settings-btn" title="Open Settings">⚙️</button>
@@ -82,6 +83,17 @@
       </div>
     </div>
   </div>
+
+  <dialog id="new-session-dialog" aria-labelledby="new-session-title" aria-describedby="new-session-description">
+    <form method="dialog">
+      <h2 id="new-session-title">Start a new empty session?</h2>
+      <p id="new-session-description"></p>
+      <footer>
+        <button value="cancel" autofocus>Cancel</button>
+        <button value="create">Create session</button>
+      </footer>
+    </form>
+  </dialog>
 
   <div id="crash-popup" class="crash-popup" style="display: none;">
     <button id="crash-popup-close" class="crash-popup-close">×</button>

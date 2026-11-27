@@ -390,6 +390,94 @@ const cases = {
         await f.drain();
         assert.equal((await chrome.storage.local.get('lastKnownWorkspace')).lastKnownWorkspace, null);
     },
+    async 'new empty session requires fresh confirmation and saves the latest pages before unloading'() {
+        const f = await new StartupFixture().prepare({ reload: false });
+        await f.listeners.onInstalled({ reason: 'install' });
+        const original = await f.session(1);
+        const request = { type: 'CREATE_EMPTY_SESSION', windowId: 1, sourceSessionId: original.sessionId };
+        const initialIds = [...f.tabs.keys()];
+        const prompt = await f.send(request);
+        assert.deepEqual(prompt?.confirmationRequired, initialIds);
+        assert.deepEqual([...f.tabs.keys()], initialIds, 'A request for confirmation must not unload anything');
+        assert.deepEqual((await f.send({ type: 'GET_SESSION_LIST' })).sessions.map(session => session.sessionId), [original.sessionId]);
+
+        const other = await chrome.windows.create({ url: 'https://example.test/other-window' });
+        await f.drain();
+        const late = f.addTab(1, 'https://example.test/a'); // Simulate a native tab whose import event has not arrived.
+        const reprompt = await f.send({ ...request, confirmedTabIds: initialIds });
+        assert.deepEqual(reprompt.confirmationRequired, [...initialIds, late.id]);
+        assert.equal((await f.session(1)).sessionId, original.sessionId);
+
+        const latest = 'https://example.test/navigated';
+        await chrome.tabs.update(initialIds[1], { url: latest, title: 'Latest page' });
+        const remove = chrome.tabs.remove;
+        chrome.tabs.remove = async ids => {
+            if ([ids].flat().includes(initialIds[1])) {
+                const saved = await f.saved();
+                assert.equal(saved.find(bookmark => bookmark.url === latest)?.title, 'Latest page',
+                    'Debounced metadata must be durable before the browser is asked to unload');
+                assert.equal(saved.filter(bookmark => bookmark.url === 'https://example.test/a').length, 2,
+                    'An unimported same-URL native tab must be saved as a separate logical tab');
+            }
+            return remove(ids);
+        };
+        const created = await f.send({ ...request, confirmedTabIds: reprompt.confirmationRequired });
+        assert.equal(created.success, true, created.error);
+        await f.drain();
+        const fresh = await f.session(1);
+        assert.notEqual(fresh.sessionId, original.sessionId);
+        assert.deepEqual(fresh.logicalTabs, []);
+        assert.deepEqual(await chrome.bookmarks.getChildren(fresh.sessionId), []);
+        assert.equal((await chrome.tabs.query({ windowId: 1 })).length, 1);
+        assert.equal((await chrome.tabs.query({ windowId: other.id }))[0].url, 'https://example.test/other-window');
+        assert.equal((await f.saved()).find(bookmark => bookmark.url === latest).id, f.original[1].id);
+    },
+    async 'new empty session switches a single tab without prompting and leaves failed saves open'() {
+        const f = await new StartupFixture().prepare({ reload: false });
+        await f.listeners.onInstalled({ reason: 'install' });
+        const [keep, remove] = [...f.tabs.keys()];
+        await chrome.tabs.remove(remove);
+        await f.drain();
+        const old = await f.session(1);
+        const request = { type: 'CREATE_EMPTY_SESSION', windowId: 1, sourceSessionId: old.sessionId };
+        await chrome.tabs.update(keep, { url: 'https://example.test/failed-save' });
+        const update = chrome.bookmarks.update;
+        chrome.bookmarks.update = async (id, data) => {
+            if (id === f.original[0].id) throw new Error('Injected bookmark write failure');
+            return update(id, data);
+        };
+        const failed = await f.send(request);
+        assert.ok(failed?.error, 'An unsuccessful bookmark write must abort the switch');
+        assert.deepEqual((await chrome.tabs.query({ windowId: 1 })).map(tab => tab.id), [keep]);
+        assert.equal((await f.session(1)).sessionId, old.sessionId);
+        assert.equal((await f.send({ type: 'GET_SESSION_LIST' })).sessions.length, 1);
+
+        chrome.bookmarks.update = update;
+        const success = await f.send(request);
+        assert.equal(success.success, true, success.error);
+        assert.equal((await f.session(1)).logicalTabs.length, 0);
+        assert.equal((await f.saved())[0].url, 'https://example.test/failed-save');
+        assert.ok((await f.send(request)).error, 'A stale sidebar must not switch the window again');
+    },
+    async 'new empty session does not unload navigation that the save pass has not observed'() {
+        const f = await new StartupFixture().prepare({ reload: false });
+        await f.listeners.onInstalled({ reason: 'install' });
+        const request = { type: 'CREATE_EMPTY_SESSION', windowId: 1, sourceSessionId: f.folder.id };
+        const { confirmationRequired } = await f.send(request);
+        const [first] = confirmationRequired;
+        const create = chrome.tabs.create;
+        chrome.tabs.create = async data => {
+            const result = await create(data);
+            // Chromium can publish a newer native URL in the inventory before the corresponding onUpdated callback arrives.
+            f.tabs.get(first).url = 'https://example.test/during-switch';
+            return result;
+        };
+        const result = await f.send({ ...request, confirmedTabIds: confirmationRequired });
+        assert.ok(result.error, 'A stale last-saved URL cannot authorize unloading its replacement page');
+        assert.deepEqual((await chrome.tabs.query({ windowId: 1 })).map(tab => tab.id), confirmationRequired);
+        assert.equal((await f.session(1)).sessionId, request.sourceSessionId);
+        assert.equal((await f.send({ type: 'GET_SESSION_LIST' })).sessions.length, 1);
+    },
     async 'failed binding cannot publish an intermediate workspace later'() {
         const f = await new StartupFixture().prepare({ reload: false });
         await f.listeners.onInstalled({ reason: 'update' });

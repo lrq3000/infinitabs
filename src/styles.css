@@ -163,6 +163,7 @@ body.dark-mode .top-level-tab.active {
 }
 
 #rename-session-btn,
+#new-session-btn,
 #refresh-sessions {
   padding: 2px 6px;
   cursor: pointer;
@@ -170,6 +171,29 @@ body.dark-mode .top-level-tab.active {
   border: 1px solid #ccc;
   border-radius: 4px;
   color: var(--text-color);
+}
+
+#new-session-dialog {
+  max-width: min(24rem, calc(100% - 3rem));
+  color: var(--text-color);
+  background: var(--header-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+}
+
+#new-session-dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+#new-session-dialog h2 {
+  margin-top: 0;
+  font-size: 1.1em;
+}
+
+#new-session-dialog footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .header-actions {

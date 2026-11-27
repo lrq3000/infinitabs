@@ -45,6 +45,7 @@ jobs:
           python test/verify_active_tab_reload.py --headless --artifacts-dir evidence
           python test/verify_group_lifecycle.py --headless --artifacts-dir evidence
           python test/verify_startup_restore.py --headless --artifacts-dir evidence
+          python test/verify_new_empty_session.py --headless --artifacts-dir evidence
       - name: Preserve exact-source browser evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

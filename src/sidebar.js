@@ -6,6 +6,8 @@ import { TabDisplaySettings } from './ui/tab-display-settings.js';
 
 const sessionSelector = document.getElementById('session-selector');
 const renameSessionBtn = document.getElementById('rename-session-btn');
+const newSessionBtn = document.getElementById('new-session-btn');
+const newSessionDialog = document.getElementById('new-session-dialog');
 const refreshSessionsBtn = document.getElementById('refresh-sessions');
 const unmountOthersBtn = document.getElementById('unmount-others-btn');
 const showLiveOnlyBtn = document.getElementById('show-live-only-btn');
@@ -85,6 +87,7 @@ async function init() {
 
     // Setup Listeners
     renameSessionBtn.addEventListener('click', onRenameSession);
+    newSessionBtn.addEventListener('click', onCreateEmptySession);
     refreshSessionsBtn.addEventListener('click', loadSessionsList);
     sessionSelector.addEventListener('change', onSessionSwitch);
     unmountOthersBtn.addEventListener('click', onUnmountOthers);
@@ -139,6 +142,7 @@ async function init() {
     // Initial Data Load
     await loadSessionsList();
     await refreshCurrentSession();
+    newSessionBtn.disabled = false;
     if (mruAvailable) await syncMruFilter();
     await loadPastWorkspaces();
     await checkCrashStatus();
@@ -215,7 +219,7 @@ async function loadSessionsList() {
     }).catch((err) => {
         console.error("Failed to get session list", err);
     });
-    const sessions = response.sessions || [];
+    const sessions = response?.sessions || [];
 
     sessionSelector.innerHTML = '<option value="" disabled>Select Session...</option>';
     sessions.forEach(s => {
@@ -239,7 +243,7 @@ async function refreshCurrentSession() {
         console.error("Failed to get current session state", err);
     });
 
-    if (response.session) {
+    if (response?.session) {
         currentSession = response.session;
         sessionSelector.value = currentSession.sessionId;
         renderSession(currentSession);
@@ -290,6 +294,40 @@ async function onRenameSession() {
             console.error("Failed to rename session", err);
             alert("Failed to rename session. Please try again.");
         }
+    }
+}
+
+function confirmNewSession(tabCount) {
+    document.getElementById('new-session-description').textContent =
+        `The ${tabCount} browser tabs in this window will be saved as logical tabs in the previous session and unloaded from this window.`;
+    // Escape closes without submitting the form; reset a previous dialog's result.
+    newSessionDialog.returnValue = '';
+    return new Promise(resolve => {
+        newSessionDialog.addEventListener('close', () => resolve(newSessionDialog.returnValue === 'create'), { once: true });
+        newSessionDialog.showModal();
+    });
+}
+
+async function onCreateEmptySession() {
+    if (!currentSession || newSessionBtn.disabled) return;
+    const request = { type: 'CREATE_EMPTY_SESSION', windowId: currentWindowId, sourceSessionId: currentSession.sessionId };
+    newSessionBtn.disabled = true;
+    try {
+        for (;;) {
+            const result = await chrome.runtime.sendMessage(request);
+            if (result?.success) break;
+            if (!result?.confirmationRequired) throw new Error(result?.error || 'No response from InfiniTabs');
+            if (!await confirmNewSession(result.confirmationRequired.length)) return;
+            request.confirmedTabIds = result.confirmationRequired;
+        }
+        await loadSessionsList();
+        await refreshCurrentSession();
+    } catch (error) {
+        console.error('Failed to create empty session', error);
+        alert(`Could not create an empty session: ${error.message}`);
+    } finally {
+        newSessionBtn.disabled = false;
+        newSessionBtn.focus();
     }
 }
 

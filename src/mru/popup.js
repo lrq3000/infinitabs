@@ -12,9 +12,10 @@ applyTheme();
 window.addEventListener('storage', applyTheme);
 
 if (parameters.has('bridge')) {
+    const emptySession = location.hash === '#new-session';
     document.querySelector('.mru-popup-header').hidden = false;
-    document.getElementById('popup-title').textContent = 'Opening saved session…';
-    root.textContent = 'Only the selected logical tab will be mounted.';
+    document.getElementById('popup-title').textContent = emptySession ? 'New empty session' : 'Opening saved session…';
+    root.textContent = emptySession ? 'Open a browser tab to begin.' : 'Only the selected logical tab will be mounted.';
 } else {
     const client = new MruClient(chrome, { dismissSwitcherOnActivate: true });
     const registry = new HotkeyRegistry({ chrome });

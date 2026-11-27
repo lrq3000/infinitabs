@@ -40,6 +40,12 @@ export class MruChromeAdapter {
         const prefix = this.chrome.runtime.getURL?.('mru/');
         return Boolean(prefix && [tab?.url, tab?.pendingUrl].some(url => url?.startsWith(prefix)));
     }
+
+    isWorkspaceBridgeTab(tab) {
+        const url = this.chrome.runtime.getURL?.('mru/popup.html?bridge=workspace');
+        return Boolean(url && [tab?.url, tab?.pendingUrl].some(candidate => candidate?.split('#', 1)[0] === url));
+    }
+
     isInternalWindowId(id) { return this.internalWindows.has(id); }
 
     async isInternalWindow(window) {
@@ -182,10 +188,9 @@ export class MruChromeAdapter {
         this.assertNormalWindow(window);
         const sourceSessionId = this.getState().windowToSession[window.id];
         window.tabs ||= await this.chrome.tabs.query({ windowId: window.id });
-        const workspaceUrl = this.chrome.runtime.getURL?.('mru/popup.html?bridge=workspace');
         // A bound normal workspace bridge is a valid MRU SOURCE before any saved tab mounts. Keep it classified as internal for creation/import listeners; popup switchers and unbound bridges must remain excluded.
         const workspaceSource = this.getState().sessionsById[sourceSessionId]?.windowId === window.id &&
-            window.tabs.every(tab => tab.url === workspaceUrl || tab.pendingUrl === workspaceUrl);
+            window.tabs.every(tab => this.isWorkspaceBridgeTab(tab));
         if (await this.isInternalWindow(window) && !workspaceSource) throw new Error('Choose a browsing window first');
         if (!sourceSessionId) throw new Error('Source session is no longer available');
         const key = `mru.window.${window.id}`;
