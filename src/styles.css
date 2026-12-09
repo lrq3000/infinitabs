@@ -319,6 +319,18 @@ body.dark-mode .top-level-tab.active {
   box-shadow: 0 0 0 1px var(--active-border);
 }
 
+/* Windows High Contrast (forced-colors) replaces the surface with the system canvas and forces
+   box-shadow to none, which would erase the signal again. Restate it as the palette's own "selected"
+   color: Highlight is guaranteed to be distinguishable from CanvasText by the theme in use, it needs
+   no width, padding or outline change, and it therefore cannot move the row or shadow the native
+   focus ring. */
+@media (forced-colors: active) {
+  .sidebar-search-input:not(:placeholder-shown),
+  .mru-search:not(:placeholder-shown) {
+    border-color: Highlight;
+  }
+}
+
 #search-clear {
   position: absolute;
   right: 0;

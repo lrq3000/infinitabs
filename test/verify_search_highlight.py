@@ -114,6 +114,18 @@ def read_surface(page, selector: str) -> dict:
     )
 
 
+def write_query(page, selector: str, value: str) -> dict:
+    """Set the field's value, drop focus, and return its surface.
+
+    Focus must be released before measuring: in forced-colors mode Chrome paints the border of a
+    focused input with the palette's Highlight, which would mask whether our own rule is what keeps
+    the signal. It is also the state a user sees while reading the tab list.
+    """
+    page.locator(selector).fill(value)
+    page.evaluate("() => document.activeElement?.blur()")
+    return read_surface(page, selector)
+
+
 def remove_highlight_rules(page) -> int:
     """Delete the content-dependent rules from CSSOM.
 
@@ -160,11 +172,8 @@ def prepare(state: dict, surface_index: int) -> None:
 def check_surface(page, surface: dict) -> dict:
     """Exercise the empty -> filled -> cleared cycle for one surface in the current theme."""
     selector = surface["selector"]
-    page.locator(selector).fill("")
-
-    empty = read_surface(page, selector)
-    page.locator(selector).fill(QUERY)
-    filled = read_surface(page, selector)
+    empty = write_query(page, selector, "")
+    filled = write_query(page, selector, QUERY)
 
     # Highlight present, and only as a surface change: an identical box keeps the search row stable.
     assert filled["borderTopColor"] != empty["borderTopColor"], f"{surface['name']}: query has no accent border"
@@ -179,8 +188,7 @@ def check_surface(page, surface: dict) -> dict:
     assert value_contrast >= 4.5, f"{surface['name']}: query text contrast {value_contrast:.2f} < 4.5"
 
     # Clearing must return the field to the exact empty look, not merely to "some" neutral surface.
-    page.locator(selector).fill("")
-    cleared = read_surface(page, selector)
+    cleared = write_query(page, selector, "")
     assert cleared == empty, f"{surface['name']}: clearing the query did not restore the empty look"
 
     return {"value_contrast": round(value_contrast, 2)}
@@ -190,10 +198,10 @@ def check_clear_button(page, surface: dict) -> dict:
     """The clear glyph shares the highlighted surface, so it must keep control-level contrast there."""
     if not surface["sidebar"]:
         return {}
-    page.locator(surface["selector"]).fill(QUERY)
+    filled = write_query(page, surface["selector"], QUERY)
     glyph = page.eval_on_selector("#search-clear", "button => getComputedStyle(button).color")
-    ratio = contrast_ratio(glyph, read_surface(page, surface["selector"])["backgroundColor"])
-    page.locator(surface["selector"]).fill("")
+    ratio = contrast_ratio(glyph, filled["backgroundColor"])
+    write_query(page, surface["selector"], "")
     assert ratio >= 3, f"clear button contrast {ratio:.2f} < 3 on the highlighted field"
     return {"clear_contrast": round(ratio, 2)}
 
@@ -241,17 +249,14 @@ def main() -> None:
                     for index, surface in enumerate(SURFACES):
                         prepare(state, index)
                         selector = surface["selector"]
-                        page.locator(selector).fill("")
-                        with_rules = read_surface(page, selector)
-                        page.locator(selector).fill(QUERY)
-                        filled_with_rules = read_surface(page, selector)
+                        with_rules = write_query(page, selector, "")
+                        filled_with_rules = write_query(page, selector, QUERY)
                         assert filled_with_rules != with_rules, (
                             f"{surface['name']} ({theme}): a query is not highlighted by the shipped rules")
 
                         assert remove_highlight_rules(page) >= 1, "The content-dependent highlight rule is missing from the shipped CSS"
-                        without_rules = read_surface(page, selector)
-                        page.locator(selector).fill(QUERY)
-                        filled_without_rules = read_surface(page, selector)
+                        without_rules = write_query(page, selector, "")
+                        filled_without_rules = write_query(page, selector, QUERY)
 
                         assert with_rules == without_rules, (
                             f"{surface['name']} ({theme}): the highlight rule changed the empty field, "
@@ -260,6 +265,28 @@ def main() -> None:
                             f"{surface['name']} ({theme}): a filled field is only highlighted by the removed rule")
                         evidence["neutral_baseline"][theme][surface["name"]] = without_rules
 
+                # 3. Forced-colors (Windows High Contrast) replaces the surface with the system canvas and
+                #    forces box-shadow to none, so the signal is restated with the palette's Highlight color.
+                #    Only our own rule is asserted here: the media feature is emulated, the forced palette is
+                #    Chrome's, so the comparison is between the empty and the filled field of the same mode.
+                evidence["forced_colors"] = {}
+                for index, surface in enumerate(SURFACES):
+                    prepare(state, index)
+                    selector = surface["selector"]
+                    normal_empty = write_query(page, selector, "")
+                    page.emulate_media(forced_colors="active")
+                    forced_empty = write_query(page, selector, "")
+                    forced_active = write_query(page, selector, QUERY)
+                    page.emulate_media(forced_colors="none")
+                    normal_active = write_query(page, selector, QUERY)
+
+                    assert forced_active["borderTopColor"] != forced_empty["borderTopColor"], (
+                        f"{surface['name']}: forced colors lose the query highlight")
+                    assert forced_active["box"] == normal_active["box"] == normal_empty["box"], (
+                        f"{surface['name']}: the forced-colors highlight resized the field")
+                    evidence["forced_colors"][surface["name"]] = {
+                        "empty": forced_empty["borderTopColor"], "query": forced_active["borderTopColor"]}
+
                 if artifacts:
                     # Capture the persistent (unfocused) state the user sees while reading the tab list,
                     # plus the focused state, because the browser's native focus ring draws on top.
@@ -267,15 +294,15 @@ def main() -> None:
                         state["theme"] = theme
                         prepare(state, 0)
                         page.locator("#search-input").fill(QUERY)
-                        page.screenshot(path=str(artifacts / f"search-highlight-{theme}.png"),
+                        page.screenshot(path=str(artifacts / f"search-highlight-focused-{theme}.png"),
                                         clip={"x": 0, "y": 40, "width": 420, "height": 140})
                         page.evaluate("() => document.activeElement.blur()")
-                        page.screenshot(path=str(artifacts / f"search-highlight-unfocused-{theme}.png"),
+                        page.screenshot(path=str(artifacts / f"search-highlight-{theme}.png"),
                                         clip={"x": 0, "y": 40, "width": 420, "height": 140})
                         page.locator("#search-input").fill("")
                         page.evaluate("() => document.activeElement.blur()")
-                        # The real sidebar hides the clear glyph when the field is empty; the check above
-                        # forces it visible, so restore the shipped state before capturing the evidence.
+                        # The real sidebar hides the clear glyph when the field is empty; the checks above
+                        # force it visible, so restore the shipped state before capturing the evidence.
                         page.eval_on_selector("#search-clear", "button => button.style.display = 'none'")
                         page.screenshot(path=str(artifacts / f"search-empty-{theme}.png"),
                                         clip={"x": 0, "y": 40, "width": 420, "height": 140})
@@ -286,6 +313,7 @@ def main() -> None:
                         f"{name} value-contrast={data['value_contrast']}"
                         + (f" clear-contrast={data['clear_contrast']}" if "clear_contrast" in data else "")
                         for name, data in evidence[theme].items()), flush=True)
+                print(f"  forced-colors border: {evidence['forced_colors']}", flush=True)
                 if artifacts:
                     print(f"artifacts: {artifacts}", flush=True)
             finally:
