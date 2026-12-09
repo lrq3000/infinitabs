@@ -304,6 +304,33 @@ body.dark-mode .top-level-tab.active {
   /* Allow text selection in input */
 }
 
+/* A query left in the search box silently hides most tabs until it is cleared, so a non-empty field
+   must announce itself without being touched. `:placeholder-shown` is the only "is the field empty?"
+   test CSS can read, which lets the empty field keep its exact current, deliberately quiet look while
+   any typed (or restored) value takes the app's existing "active" token pair. Reusing
+   --active-border/--active-bg instead of new colors keeps the typed value readable in light and dark
+   mode and speaks the same visual language as active tabs, Live Only and Recent. The highlight is one
+   border-color change plus a 1px box-shadow ring: no width, padding or font change, so the row cannot
+   shift, and the ring stays a box-shadow so the native focus outline remains independent of it. */
+.sidebar-search-input:not(:placeholder-shown),
+.mru-search:not(:placeholder-shown) {
+  border-color: var(--active-border);
+  background-color: var(--active-bg);
+  box-shadow: 0 0 0 1px var(--active-border);
+}
+
+/* Windows High Contrast (forced-colors) replaces the surface with the system canvas and forces
+   box-shadow to none, which would erase the signal again. Restate it as the palette's own "selected"
+   color: Highlight is guaranteed to be distinguishable from CanvasText by the theme in use, it needs
+   no width, padding or outline change, and it therefore cannot move the row or shadow the native
+   focus ring. */
+@media (forced-colors: active) {
+  .sidebar-search-input:not(:placeholder-shown),
+  .mru-search:not(:placeholder-shown) {
+    border-color: Highlight;
+  }
+}
+
 #search-clear {
   position: absolute;
   right: 0;
@@ -314,7 +341,9 @@ body.dark-mode .top-level-tab.active {
   background: transparent;
   border: none;
   cursor: pointer;
-  color: #888;
+  /* Secondary-text token rather than a fixed light gray: the glyph also sits on the accent
+     background of an active query, where #888 would lose too much contrast in dark mode. */
+  color: var(--group-text);
   font-size: 18px;
   padding: 0;
   display: none;

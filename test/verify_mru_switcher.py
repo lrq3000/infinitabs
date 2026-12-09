@@ -11,6 +11,7 @@ from threading import Thread
 from playwright.sync_api import sync_playwright, expect, Error as PlaywrightError
 from verify_move_logical_tabs import MovementCheck
 from verify_active_tab_reload import FixtureHandler, ActiveTabReloadCheck
+from verify_search_highlight import contrast_ratio
 from native_shortcut_driver import NativeShortcutDriver
 
 
@@ -559,9 +560,14 @@ class MruCheck(MovementCheck):
                 self.sidebar.locator("#theme-toggle-btn").click()
             for width in (420, 320):
                 self.sidebar.set_viewport_size({"width": width, "height": 780})
+                # The query highlight is content-dependent, so the shared row styling can only be
+                # compared in the same content state: capture the neutral (empty) surface here, then
+                # clear the Recent input below before comparing. search_query_highlight() separately
+                # asserts the highlighted state of both modes and of the popup.
+                normal_input.fill("")
+                empty_normal_style = self.appearance("#search-input")
                 normal_input.fill("PR40 active")
                 normal_bounds = normal_input.bounding_box()
-                normal_style = self.appearance("#search-input")
                 self.sidebar.screenshot(path=str(self.artifacts / f"toolbar-normal-{'dark' if dark else 'light'}-{width}.png"))
                 recent_button.click()
                 expect(recent_input).to_be_visible()
@@ -571,7 +577,8 @@ class MruCheck(MovementCheck):
                 expect(self.sidebar.locator(".search-input-wrapper input:visible")).to_have_count(1)
                 recent_bounds = recent_input.bounding_box()
                 assert recent_bounds == normal_bounds, f"Recent search moved or resized: normal={normal_bounds}, recent={recent_bounds}"
-                assert self.appearance(".search-input-wrapper .mru-search") == normal_style, "Recent search style differs from normal search"
+                recent_input.fill("")
+                assert self.appearance(".search-input-wrapper .mru-search") == empty_normal_style, "Recent search style differs from normal search"
                 expect(arrow).to_be_visible()
                 expect(arrow).to_have_text("↗")
                 expect(arrow).to_have_attribute("title", "Open recent tabs switcher in a separate window")
@@ -662,6 +669,81 @@ class MruCheck(MovementCheck):
         self.sidebar.set_viewport_size({"width": 1100, "height": 800})
         self.evidence["flows"].append({"name": "shared-sidebar-toolbar-layout-navigation-and-mode-state", "status": "pass", "widths": [320, 420], "themes": ["light", "dark"]})
 
+    def search_query_highlight(self):
+        """A forgotten query must announce itself in both sidebar modes, in the popup and in both themes.
+
+        The empty field is deliberately quiet, so every assertion compares the two content states of
+        the same field: the neutral surface it keeps while empty, and the accent surface it must adopt
+        as soon as it holds a single character. Contrast is measured on the real computed colors, so a
+        future theme change cannot silently make the typed value unreadable.
+        """
+        normal_input = self.sidebar.locator("#search-input")
+        recent_button = self.sidebar.locator("#recent-tabs-btn")
+        recent_input = self.sidebar.get_by_role("combobox", name="Search recent tabs")
+
+        def surface(page, selector):
+            return page.locator(selector).evaluate("""element => {
+                const style = getComputedStyle(element);
+                const box = element.getBoundingClientRect();
+                return {border: style.borderTopColor, fill: style.backgroundColor, ring: style.boxShadow,
+                        color: style.color, box: [box.width, box.height]};
+            }""")
+
+        def assert_highlighted(page, selector, label, neutral):
+            active = surface(page, selector)
+            assert active["border"] != neutral["border"], f"{label}: a query has no accent border"
+            assert active["fill"] != neutral["fill"], f"{label}: a query has no accent surface"
+            assert active["ring"] != neutral["ring"], f"{label}: a query has no accent ring"
+            assert active["box"] == neutral["box"], f"{label}: the highlight moved or resized the search row"
+            contrast = contrast_ratio(active["color"], active["fill"])
+            assert contrast >= 4.5, f"{label}: typed query contrast {contrast:.2f} < 4.5"
+            return round(contrast, 2)
+
+        evidence = {}
+        for theme in ("light", "dark"):
+            if self.sidebar.locator("body").evaluate("body => body.classList.contains('dark-mode')") != (theme == "dark"):
+                self.sidebar.locator("#theme-toggle-btn").click()
+            # Read both modes' neutral surfaces first: the Recent input reuses the normal input's row
+            # style, so an empty field in either mode must report the same baseline.
+            if self.sidebar.locator("#recent-tabs-container").is_hidden():
+                recent_button.click()
+            recent_input.fill("")
+            recent_neutral = surface(self.sidebar, ".search-input-wrapper .mru-search")
+            recent_button.click()
+            normal_input.fill("")
+            normal_neutral = surface(self.sidebar, "#search-input")
+            assert normal_neutral == recent_neutral, f"{theme}: Recent search no longer shares the normal search baseline"
+            normal_input.fill("highlight probe")
+            evidence[f"normal-{theme}"] = assert_highlighted(self.sidebar, "#search-input", f"normal search ({theme})", normal_neutral)
+            # Clearing must restore the neutral surface exactly, not merely some unhighlighted surface.
+            normal_input.fill("")
+            assert surface(self.sidebar, "#search-input") == normal_neutral, f"{theme}: clearing the query did not restore the quiet field"
+            recent_button.click()
+            recent_input.fill("highlight probe")
+            evidence[f"recent-{theme}"] = assert_highlighted(self.sidebar, ".search-input-wrapper .mru-search", f"recent search ({theme})", recent_neutral)
+            recent_input.fill("")
+            # The popup is a separate document with its own input instance, so it is checked live too
+            # instead of relying on the shared classes alone.
+            popup = self.open_popup()
+            popup_search = popup.get_by_role("combobox", name="Search recent tabs")
+            popup_search.fill("")
+            popup_neutral = surface(popup, ".mru-search")
+            popup_search.fill("highlight probe")
+            evidence[f"popup-{theme}"] = assert_highlighted(popup, ".mru-search", f"popup search ({theme})", popup_neutral)
+            popup.screenshot(path=str(self.artifacts / f"popup-search-highlight-{theme}.png"))
+            popup.close()
+            recent_button.click()
+        # Restore the light, wide, unfiltered Recent state the following scenarios start from.
+        if self.sidebar.locator("body").evaluate("body => body.classList.contains('dark-mode')"):
+            self.sidebar.locator("#theme-toggle-btn").click()
+        self.sidebar.set_viewport_size({"width": 1100, "height": 800})
+        if self.sidebar.locator("#recent-tabs-container").is_hidden():
+            recent_button.click()
+        expect(normal_input).to_have_value("")
+        expect(recent_input).to_have_value("")
+        self.evidence["search_query_highlight"] = evidence
+        self.evidence["flows"].append({"name": "search-query-highlight-both-modes-popup-both-themes", "status": "pass", "value_contrast": evidence})
+
     def current_navigation(self):
         rows = self.sidebar.locator("#recent-tabs-container [role=option]")
         current = self.sidebar.locator('#recent-tabs-container [aria-current="page"]')
@@ -695,6 +777,7 @@ class MruCheck(MovementCheck):
         self.select_native("B")
         self.select_native("C")
         self.sidebar_toolbar()
+        self.search_query_highlight()
         self.current_navigation()
         expect(self.sidebar.locator("#recent-tabs-btn")).to_be_visible()
         expect(self.sidebar.locator("#recent-tabs-container")).to_be_visible()
