@@ -1487,7 +1487,7 @@ test('dynamic import seams log module-not-found/evaluation failures and missing 
     }
 });
 
-test('RESOLVE_BOOKMARK_CONFLICT delete-logical captures MRU before resolve and closes tab/group/session native tabs with cleanup', async () => {
+test('RESOLVE_BOOKMARK_CONFLICT delete-logical captures MRU before resolve, closes tab/session native tabs, and leaves group child tabs open', async () => {
     const seedConflictSession = async (runtime, name) => {
         const receipt = await runtime.repository.createSession({ name });
         await receipt.materialized;
@@ -1569,7 +1569,7 @@ test('RESOLVE_BOOKMARK_CONFLICT delete-logical captures MRU before resolve and c
         assert.ok(await runtime.repository.getNode(tabReceipt.value.logicalId), 'unconfirmed rejection leaves logical node intact');
     }
 
-    // Group/folder conflict: capture live native tabs from all nested group descendants.
+    // Group/folder conflict: surviving child tabs keep their logical nodes and native tabs open.
     {
         const chrome = new FakeChrome({ windows: [] });
         const coordinator = createFakeShadowCoordinator({ enabled: false });
@@ -1593,9 +1593,13 @@ test('RESOLVE_BOOKMARK_CONFLICT delete-logical captures MRU before resolve and c
         await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
             tx.put('shadowConflicts', { conflictId: 'folder-conflict', type: 'folder', logicalId: outer.value.logicalId, bookmarkId: 'bm-folder', status: 'pending', createdAt: 1 });
         });
+        let captures = 0;
+        runtime.mru.captureLogicalDeletion = async () => { captures += 1; };
         const response = await runtime.handleMessage({ type: 'RESOLVE_BOOKMARK_CONFLICT', conflictId: 'folder-conflict', choice: 'delete-logical', confirmed: true });
         assert.equal(response.ok, true);
-        assert.ok(chrome.removedTabIds.includes(711) && chrome.removedTabIds.includes(712));
+        assert.equal(captures, 0, 'surviving group children are not MRU-captured');
+        assert.equal(chrome.removedTabIds.includes(711), false, 'surviving child A native tab stays open');
+        assert.equal(chrome.removedTabIds.includes(712), false, 'surviving child B native tab stays open');
     }
 
     // Session-folder conflict: deletes session, closes regular native tab, retains protected/internal tabs,
@@ -1808,4 +1812,568 @@ test('onMessage listener returns true immediately, shares one core init across c
     assert.equal(thrownResponses.length, 1, 'throwing handler calls sendResponse exactly once');
     assert.deepEqual(thrownResponses[0], { error: 'listener boom' });
     assert.ok(logs.some(([level, message, error]) => level === 'error' && /Message handler error/.test(String(message)) && error?.message === 'listener boom'));
+});
+
+test('RESOLVE_BOOKMARK_CONFLICT session-folder delete-logical captures MRU snapshots for all live tabs before resolve', async () => {
+    const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { enabled: false } } });
+    const { runtime } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    runtime.liveSync.stop();
+    const seedSession = async name => {
+        const receipt = await runtime.repository.createSession({ name });
+        await receipt.materialized;
+        return receipt.value.sessionId;
+    };
+    const sessionId = await seedSession('Session Capture');
+    const otherSessionId = await seedSession('Other Session');
+    const createLiveTab = async (nativeId, windowId, title, url) => {
+        const receipt = await runtime.repository.createTab({ sessionId, containerId: sessionId, url, title });
+        await receipt.materialized;
+        chrome.addTab({ id: nativeId, windowId, url, title, active: windowId === 1 });
+        const link = await runtime.repository.attachLive({
+            nativeTabId: nativeId,
+            windowId,
+            nativeGroupId: -1,
+            lastKnownIndex: 0,
+            lastKnownUrl: url,
+            lastKnownTitle: title
+        }, receipt.value.logicalId);
+        await link.materialized;
+        return receipt.value.logicalId;
+    };
+    const liveBound = await createLiveTab(901, 1, 'Live Bound', 'https://live-bound.test/');
+    const liveInOtherWindow = await createLiveTab(902, 2, 'Live Other Window', 'https://live-other.test/');
+    const savedReceipt = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: 'https://saved.test/', title: 'Saved Only' });
+    await savedReceipt.materialized;
+    await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false, scheduleShadow: false });
+    await runtime.sessionService.bindWindowToSession(2, otherSessionId, { syncLive: false, scheduleShadow: false });
+    await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+        tx.put('shadowConflicts', {
+            conflictId: 'session-capture',
+            type: 'session-folder',
+            logicalId: sessionId,
+            bookmarkId: 'bm-session-capture',
+            status: 'pending',
+            createdAt: 1
+        });
+    });
+    const events = [];
+    runtime.mru.captureLogicalDeletion = async snapshots => { events.push(['capture', clone(snapshots)]); };
+    const originalResolve = runtime.shadowCoordinator.resolveConflict.bind(runtime.shadowCoordinator);
+    runtime.shadowCoordinator.resolveConflict = async (...args) => {
+        events.push(['resolve']);
+        return originalResolve(...args);
+    };
+    const originalRemove = chrome.tabs.remove;
+    chrome.tabs.remove = async ids => {
+        events.push(['remove', clone(ids)]);
+        return originalRemove(ids);
+    };
+    const response = await runtime.handleMessage({
+        type: 'RESOLVE_BOOKMARK_CONFLICT',
+        conflictId: 'session-capture',
+        choice: 'delete-logical',
+        confirmed: true
+    });
+    assert.equal(response.ok, true);
+    assert.equal(response.result.status, 'resolved');
+    assert.deepEqual(events.map(entry => entry[0]), ['capture', 'resolve', 'remove']);
+    const captured = [...events[0][1]].sort((left, right) => left.logicalId.localeCompare(right.logicalId));
+    const expected = [
+        { logicalId: liveBound, title: 'Live Bound', url: 'https://live-bound.test/', sessionId },
+        { logicalId: liveInOtherWindow, title: 'Live Other Window', url: 'https://live-other.test/', sessionId }
+    ].sort((left, right) => left.logicalId.localeCompare(right.logicalId));
+    assert.deepEqual(captured, expected, 'captures every live tab of the deleted session including unbound-window links');
+    assert.equal(captured.some(snapshot => snapshot.logicalId === savedReceipt.value.logicalId), false, 'saved-only tabs are not captured');
+    assert.deepEqual(events[2][1].slice().sort((a, b) => a - b), [901, 902]);
+    assert.ok(chrome.removedTabIds.includes(901) && chrome.removedTabIds.includes(902));
+    assert.equal(await runtime.repository.getSession(sessionId), null);
+    assert.equal(runtime.sessionService.getWindowSession(1), null);
+    assert.equal(runtime.sessionService.getWindowSession(2), otherSessionId);
+});
+
+test('RESOLVE_BOOKMARK_CONFLICT session-folder edge cases skip capture for resolved/zero-live conflicts and reject unconfirmed', async () => {
+    const setup = async (name, { live = true } = {}) => {
+        const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { enabled: false } } });
+        const { runtime } = createRuntime({ chrome });
+        await runtime.init({ isInstallation: true });
+        runtime.liveSync.stop();
+        const receipt = await runtime.repository.createSession({ name });
+        await receipt.materialized;
+        const sessionId = receipt.value.sessionId;
+        const tab = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: `https://${name}.test/`, title: name });
+        await tab.materialized;
+        if (live) {
+            chrome.addTab({ id: 911, windowId: 1, url: tab.value.url, title: tab.value.title, active: true });
+            const link = await runtime.repository.attachLive({
+                nativeTabId: 911,
+                windowId: 1,
+                nativeGroupId: -1,
+                lastKnownIndex: 0,
+                lastKnownUrl: tab.value.url,
+                lastKnownTitle: tab.value.title
+            }, tab.value.logicalId);
+            await link.materialized;
+        }
+        await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false, scheduleShadow: false });
+        return { chrome, runtime, sessionId, tabLogicalId: tab.value.logicalId };
+    };
+
+    // Already-resolved conflict: no capture, no close, no binding cleanup.
+    {
+        const { chrome, runtime, sessionId } = await setup('AlreadyResolved');
+        await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+            tx.put('shadowConflicts', {
+                conflictId: 'session-resolved',
+                type: 'session-folder',
+                logicalId: sessionId,
+                bookmarkId: 'bm-resolved',
+                status: 'resolved',
+                resolution: 'delete-logical',
+                createdAt: 1
+            });
+        });
+        let captures = 0;
+        runtime.mru.captureLogicalDeletion = async () => { captures += 1; };
+        const response = await runtime.handleMessage({
+            type: 'RESOLVE_BOOKMARK_CONFLICT',
+            conflictId: 'session-resolved',
+            choice: 'delete-logical',
+            confirmed: true
+        });
+        assert.equal(response.ok, true);
+        assert.equal(response.result.alreadyResolved, true);
+        assert.equal(captures, 0);
+        assert.equal(chrome.removedTabIds.includes(911), false);
+        assert.ok(chrome._tabs.has(911));
+        assert.ok(await runtime.repository.getSession(sessionId));
+        assert.equal(runtime.sessionService.getWindowSession(1), sessionId);
+    }
+
+    // Zero live tabs: no capture, session still deleted.
+    {
+        const { runtime, sessionId } = await setup('ZeroLive', { live: false });
+        await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+            tx.put('shadowConflicts', {
+                conflictId: 'session-zero-live',
+                type: 'session-folder',
+                logicalId: sessionId,
+                bookmarkId: 'bm-zero',
+                status: 'pending',
+                createdAt: 1
+            });
+        });
+        let captures = 0;
+        runtime.mru.captureLogicalDeletion = async () => { captures += 1; };
+        const response = await runtime.handleMessage({
+            type: 'RESOLVE_BOOKMARK_CONFLICT',
+            conflictId: 'session-zero-live',
+            choice: 'delete-logical',
+            confirmed: true
+        });
+        assert.equal(response.ok, true);
+        assert.equal(captures, 0);
+        assert.equal(await runtime.repository.getSession(sessionId), null);
+        assert.equal(runtime.sessionService.getWindowSession(1), null);
+    }
+
+    // Unconfirmed or missing confirmed: coded envelope, no capture/close/clear.
+    {
+        const { chrome, runtime, sessionId, tabLogicalId } = await setup('SessionUnconfirmed');
+        await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+            tx.put('shadowConflicts', {
+                conflictId: 'session-unconfirmed',
+                type: 'session-folder',
+                logicalId: sessionId,
+                bookmarkId: 'bm-unconfirmed',
+                status: 'pending',
+                createdAt: 1
+            });
+        });
+        let captures = 0;
+        runtime.mru.captureLogicalDeletion = async () => { captures += 1; };
+        for (const request of [
+            { conflictId: 'session-unconfirmed', choice: 'delete-logical' },
+            { conflictId: 'session-unconfirmed', choice: 'delete-logical', confirmed: false }
+        ]) {
+            const response = await runtime.handleMessage({ type: 'RESOLVE_BOOKMARK_CONFLICT', ...request });
+            assert.equal(response.ok, false);
+            assert.equal(response.code, 'CONFIRMATION_REQUIRED');
+            assert.match(String(response.error), /confirmed: true/);
+        }
+        assert.equal(captures, 0);
+        assert.ok(chrome._tabs.has(911));
+        assert.ok(await runtime.repository.getSession(sessionId));
+        assert.ok(await runtime.repository.getNode(tabLogicalId));
+        assert.equal(runtime.sessionService.getWindowSession(1), sessionId);
+    }
+});
+
+test('RESOLVE_BOOKMARK_CONFLICT folder/group conflict keeps surviving child logical tabs and native tabs open', async () => {
+    const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { enabled: false } } });
+    const { runtime } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    runtime.liveSync.stop();
+    const sessionReceipt = await runtime.repository.createSession({ name: 'Folder Conflict' });
+    await sessionReceipt.materialized;
+    const sessionId = sessionReceipt.value.sessionId;
+    const outer = await runtime.repository.createGroup({ sessionId, containerId: sessionId, name: 'Outer', color: 'blue' });
+    await outer.materialized;
+    const inner = await runtime.repository.createGroup({ sessionId, containerId: outer.value.logicalId, name: 'Inner', color: 'red' });
+    await inner.materialized;
+    const liveChild = await runtime.repository.createTab({ sessionId, containerId: inner.value.logicalId, url: 'https://child.test/', title: 'Live Child' });
+    await liveChild.materialized;
+    const savedChild = await runtime.repository.createTab({ sessionId, containerId: outer.value.logicalId, url: 'https://saved-child.test/', title: 'Saved Child' });
+    await savedChild.materialized;
+    chrome.addWindow({ id: 1 });
+    chrome.addTab({ id: 921, windowId: 1, url: 'https://child.test/', title: 'Live Child', active: true });
+    const linkReceipt = await runtime.repository.attachLive({
+        nativeTabId: 921,
+        windowId: 1,
+        nativeGroupId: -1,
+        lastKnownIndex: 0,
+        lastKnownUrl: 'https://child.test/',
+        lastKnownTitle: 'Live Child'
+    }, liveChild.value.logicalId);
+    await linkReceipt.materialized;
+    await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false, scheduleShadow: false });
+    await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+        tx.put('shadowConflicts', {
+            conflictId: 'folder-real',
+            type: 'folder',
+            logicalId: outer.value.logicalId,
+            bookmarkId: 'bm-folder-real',
+            status: 'pending',
+            createdAt: 1
+        });
+    });
+    let captures = 0;
+    runtime.mru.captureLogicalDeletion = async () => { captures += 1; };
+    const response = await runtime.handleMessage({
+        type: 'RESOLVE_BOOKMARK_CONFLICT',
+        conflictId: 'folder-real',
+        choice: 'delete-logical',
+        confirmed: true
+    });
+    assert.equal(response.ok, true);
+    assert.equal(await runtime.repository.getNode(outer.value.logicalId), null, 'group container deleted');
+    const reparentedInner = await runtime.repository.getNode(inner.value.logicalId);
+    assert.ok(reparentedInner, 'nested group survives');
+    assert.equal(reparentedInner.containerId, sessionId, 'nested group reparented to session root');
+    const survivingLiveChild = await runtime.repository.getNode(liveChild.value.logicalId);
+    assert.ok(survivingLiveChild, 'live child logical tab survives');
+    assert.equal(survivingLiveChild.containerId, inner.value.logicalId);
+    assert.ok(await runtime.repository.getNode(savedChild.value.logicalId), 'saved child logical tab survives');
+    assert.equal((await runtime.repository.getLiveLinksForLogical(liveChild.value.logicalId)).length, 1, 'surviving child live link retained');
+    assert.equal(chrome.removedTabIds.includes(921), false, 'surviving child native tab is not closed');
+    assert.ok(chrome._tabs.has(921));
+    assert.equal(captures, 0);
+});
+
+test('RESOLVE_BOOKMARK_CONFLICT warns when pre-capture materializePending fails and continues resolution', async () => {
+    const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { enabled: false } } });
+    const { runtime, logs } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    runtime.liveSync.stop();
+    const sessionReceipt = await runtime.repository.createSession({ name: 'Warn Materialize' });
+    await sessionReceipt.materialized;
+    const sessionId = sessionReceipt.value.sessionId;
+    const tab = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: 'https://warn.test/', title: 'Warn Tab' });
+    await tab.materialized;
+    chrome.addWindow({ id: 1 });
+    chrome.addTab({ id: 931, windowId: 1, url: tab.value.url, title: tab.value.title, active: true });
+    const link = await runtime.repository.attachLive({
+        nativeTabId: 931,
+        windowId: 1,
+        nativeGroupId: -1,
+        lastKnownIndex: 0,
+        lastKnownUrl: tab.value.url,
+        lastKnownTitle: tab.value.title
+    }, tab.value.logicalId);
+    await link.materialized;
+    await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false, scheduleShadow: false });
+    await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+        tx.put('shadowConflicts', {
+            conflictId: 'session-warn',
+            type: 'session-folder',
+            logicalId: sessionId,
+            bookmarkId: 'bm-warn',
+            status: 'pending',
+            createdAt: 1
+        });
+    });
+    let captures = 0;
+    runtime.mru.captureLogicalDeletion = async () => { captures += 1; };
+    const originalMaterialize = runtime.repository.materializePending.bind(runtime.repository);
+    let materializeCalls = 0;
+    runtime.repository.materializePending = async (...args) => {
+        materializeCalls += 1;
+        if (materializeCalls === 1) throw new Error('capture materialize boom');
+        return originalMaterialize(...args);
+    };
+    const response = await runtime.handleMessage({
+        type: 'RESOLVE_BOOKMARK_CONFLICT',
+        conflictId: 'session-warn',
+        choice: 'delete-logical',
+        confirmed: true
+    });
+    assert.equal(response.ok, true);
+    assert.ok(materializeCalls >= 2, 'coordinator retries materialization after capture warning');
+    assert.ok(logs.some(([level, message, error]) => level === 'warn'
+        && /materialize/i.test(String(message))
+        && error?.message === 'capture materialize boom'));
+    assert.equal(captures, 1);
+    assert.ok(chrome.removedTabIds.includes(931));
+    assert.equal(await runtime.repository.getSession(sessionId), null);
+});
+
+test('RESOLVE_BOOKMARK_CONFLICT logs MRU capture failure and still resolves deletion', async () => {
+    const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { enabled: false } } });
+    const { runtime, logs } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    runtime.liveSync.stop();
+    const sessionReceipt = await runtime.repository.createSession({ name: 'Capture Failure' });
+    await sessionReceipt.materialized;
+    const sessionId = sessionReceipt.value.sessionId;
+    const tab = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: 'https://capture-fail.test/', title: 'Capture Fail Tab' });
+    await tab.materialized;
+    chrome.addWindow({ id: 1 });
+    chrome.addTab({ id: 932, windowId: 1, url: tab.value.url, title: tab.value.title, active: true });
+    const link = await runtime.repository.attachLive({
+        nativeTabId: 932,
+        windowId: 1,
+        nativeGroupId: -1,
+        lastKnownIndex: 0,
+        lastKnownUrl: tab.value.url,
+        lastKnownTitle: tab.value.title
+    }, tab.value.logicalId);
+    await link.materialized;
+    await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false, scheduleShadow: false });
+    await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+        tx.put('shadowConflicts', {
+            conflictId: 'session-capture-fail',
+            type: 'session-folder',
+            logicalId: sessionId,
+            bookmarkId: 'bm-capture-fail',
+            status: 'pending',
+            createdAt: 1
+        });
+    });
+    runtime.mru.captureLogicalDeletion = async () => { throw new Error('mru capture boom'); };
+    const response = await runtime.handleMessage({
+        type: 'RESOLVE_BOOKMARK_CONFLICT',
+        conflictId: 'session-capture-fail',
+        choice: 'delete-logical',
+        confirmed: true
+    });
+    assert.equal(response.ok, true);
+    assert.equal(response.result.status, 'resolved');
+    assert.ok(logs.some(([level, message, error]) => level === 'warn'
+        && /capture/i.test(String(message))
+        && error?.message === 'mru capture boom'));
+    assert.equal(await runtime.repository.getSession(sessionId), null);
+    assert.ok(chrome.removedTabIds.includes(932));
+});
+
+test('RESOLVE_BOOKMARK_CONFLICT session-folder deletion prunes deleted session from memory and stored workspace snapshots', async () => {
+    const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { enabled: false } } });
+    const { runtime } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    runtime.liveSync.stop();
+    const seedSession = async name => {
+        const receipt = await runtime.repository.createSession({ name });
+        await receipt.materialized;
+        return receipt.value.sessionId;
+    };
+    const sessionId = await seedSession('Deleted Workspace Session');
+    const otherSessionId = await seedSession('Kept Workspace Session');
+    const tab = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: 'https://workspace.test/', title: 'Workspace Tab' });
+    await tab.materialized;
+    chrome.addWindow({ id: 1 });
+    chrome.addWindow({ id: 2 });
+    chrome.addTab({ id: 941, windowId: 1, url: tab.value.url, title: tab.value.title, active: true });
+    const link = await runtime.repository.attachLive({
+        nativeTabId: 941,
+        windowId: 1,
+        nativeGroupId: -1,
+        lastKnownIndex: 0,
+        lastKnownUrl: tab.value.url,
+        lastKnownTitle: tab.value.title
+    }, tab.value.logicalId);
+    await link.materialized;
+    await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false, scheduleShadow: false });
+    await runtime.sessionService.bindWindowToSession(2, otherSessionId, { syncLive: false, scheduleShadow: false });
+    const initialHistory = [{
+        id: 'hist-1',
+        name: 'Mixed History',
+        timestamp: 111,
+        sessions: [{ sessionId, windowId: 1 }, { sessionId: otherSessionId, windowId: 2 }],
+        windowCount: 2,
+        sessionCount: 2
+    }];
+    const initialFavorites = [
+        {
+            id: 'fav-deleted',
+            name: 'Deleted Only',
+            timestamp: 222,
+            sessions: [{ sessionId, windowId: 1 }],
+            windowCount: 1,
+            sessionCount: 1
+        },
+        {
+            id: 'fav-mixed',
+            name: 'Mixed Favorite',
+            timestamp: 333,
+            sessions: [{ sessionId, windowId: 1 }, { sessionId: otherSessionId, windowId: 2 }],
+            windowCount: 2,
+            sessionCount: 2
+        }
+    ];
+    const initialLastKnown = {
+        id: 'last-1',
+        timestamp: 444,
+        sessions: [{ sessionId, windowId: 1 }, { sessionId: otherSessionId, windowId: 2 }],
+        windowCount: 2,
+        sessionCount: 2,
+        isTrivial: false
+    };
+    await chrome.storage.local.set({
+        workspaceHistory: initialHistory,
+        favoriteWorkspaces: initialFavorites,
+        lastKnownWorkspace: initialLastKnown
+    });
+    runtime.sessionService.workspaceHistory = clone(initialHistory);
+    runtime.sessionService.favoriteWorkspaces = clone(initialFavorites);
+    runtime.sessionService.lastKnownWorkspace = clone(initialLastKnown);
+    await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+        tx.put('shadowConflicts', {
+            conflictId: 'session-workspaces',
+            type: 'session-folder',
+            logicalId: sessionId,
+            bookmarkId: 'bm-workspaces',
+            status: 'pending',
+            createdAt: 1
+        });
+    });
+    runtime.mru.captureLogicalDeletion = async () => {};
+    const response = await runtime.handleMessage({
+        type: 'RESOLVE_BOOKMARK_CONFLICT',
+        conflictId: 'session-workspaces',
+        choice: 'delete-logical',
+        confirmed: true
+    });
+    assert.equal(response.ok, true);
+    const expectedHistory = {
+        ...initialHistory[0],
+        sessions: [{ sessionId: otherSessionId, windowId: 2 }],
+        windowCount: 1,
+        sessionCount: 1
+    };
+    const expectedFavorite = {
+        ...initialFavorites[1],
+        sessions: [{ sessionId: otherSessionId, windowId: 2 }],
+        windowCount: 1,
+        sessionCount: 1
+    };
+    const expectedLastKnown = {
+        ...initialLastKnown,
+        sessions: [{ sessionId: otherSessionId, windowId: 2 }],
+        windowCount: 1,
+        sessionCount: 1
+    };
+    assert.deepEqual(runtime.sessionService.workspaceHistory, [expectedHistory]);
+    assert.deepEqual(runtime.sessionService.favoriteWorkspaces, [expectedFavorite]);
+    assert.deepEqual(runtime.sessionService.lastKnownWorkspace, expectedLastKnown);
+    const stored = await chrome.storage.local.get(['workspaceHistory', 'favoriteWorkspaces', 'lastKnownWorkspace', 'windowToSession']);
+    assert.deepEqual(stored.workspaceHistory, [expectedHistory]);
+    assert.deepEqual(stored.favoriteWorkspaces, [expectedFavorite]);
+    assert.deepEqual(stored.lastKnownWorkspace, expectedLastKnown);
+    assert.deepEqual(stored.windowToSession, { 2: otherSessionId });
+    assert.equal(JSON.stringify(stored).includes(sessionId), false, 'stored workspace snapshots no longer reference deleted session');
+});
+
+test('ADD_NEW_TAB anchor before/after keeps native and logical order aligned', async () => {
+    const chrome = new FakeChrome({
+        windows: [{ id: 1 }],
+        tabs: [
+            { id: 11, windowId: 1, url: 'https://a.test/', title: 'A', active: true, groupId: -1, index: 0 },
+            { id: 12, windowId: 1, url: 'https://b.test/', title: 'B', active: false, groupId: -1, index: 1 }
+        ]
+    });
+    const { runtime } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    const sessionId = runtime.sessionService.getWindowSession(1);
+    const idA = runtime.repository.liveByNativeTabId.get(11);
+    const idB = runtime.repository.liveByNativeTabId.get(12);
+    assert.ok(idA && idB, 'startup imports native tabs A and B');
+    const before = await runtime.handleMessage({
+        type: 'ADD_NEW_TAB',
+        windowId: 1,
+        url: 'https://before.test/',
+        title: 'Before',
+        anchorLogicalId: idB,
+        relation: 'before'
+    });
+    assert.equal(before.success, true);
+    assert.ok(before.logicalId);
+    const nativeOrderAfterBefore = (await chrome.tabs.query({ windowId: 1 }))
+        .sort((left, right) => left.index - right.index)
+        .map(tab => tab.id);
+    assert.deepEqual(nativeOrderAfterBefore, [11, before.tabId, 12], 'native tab inserted before anchor');
+    let logicalOrder = (await runtime.repository.getContainerPage(sessionId, { limit: 20 })).items.map(item => item.logicalId);
+    assert.deepEqual(logicalOrder, [idA, before.logicalId, idB], 'logical tab matches native before placement');
+    assert.equal((await runtime.repository.getNode(before.logicalId)).url, 'https://before.test/');
+
+    const after = await runtime.handleMessage({
+        type: 'ADD_NEW_TAB',
+        windowId: 1,
+        url: 'https://after.test/',
+        title: 'After',
+        anchorLogicalId: idB,
+        relation: 'after'
+    });
+    assert.equal(after.success, true);
+    assert.ok(after.logicalId);
+    const nativeOrderAfterAfter = (await chrome.tabs.query({ windowId: 1 }))
+        .sort((left, right) => left.index - right.index)
+        .map(tab => tab.id);
+    assert.deepEqual(nativeOrderAfterAfter, [11, before.tabId, 12, after.tabId], 'native tab inserted after anchor');
+    logicalOrder = (await runtime.repository.getContainerPage(sessionId, { limit: 20 })).items.map(item => item.logicalId);
+    assert.deepEqual(logicalOrder, [idA, before.logicalId, idB, after.logicalId], 'logical tab matches native after placement');
+    assert.equal((await runtime.repository.getNode(after.logicalId)).url, 'https://after.test/');
+});
+
+test('ADD_NEW_TAB explicit group container joins the existing native group and logical group', async () => {
+    const chrome = new FakeChrome({
+        windows: [{ id: 1 }],
+        tabs: [
+            { id: 21, windowId: 1, url: 'https://root.test/', title: 'Root', active: true, groupId: -1, index: 0 },
+            { id: 22, windowId: 1, url: 'https://grouped.test/', title: 'Grouped', active: false, groupId: 777, index: 1 }
+        ]
+    });
+    chrome.groups.set(777, { id: 777, windowId: 1, title: 'Existing', color: 'blue' });
+    const { runtime } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    let nativeLinks = await runtime.repository.getNativeGroupLinks(1);
+    if (nativeLinks.length === 0) {
+        const sessionId = runtime.sessionService.getWindowSession(1);
+        if (sessionId) await runtime.liveSync.syncWindowToSession(1, sessionId);
+        nativeLinks = await runtime.repository.getNativeGroupLinks(1);
+    }
+    assert.ok(nativeLinks.some(link => link.nativeGroupId === 777), 'native group link exists for group 777');
+    const targetGroupId = nativeLinks.find(link => link.nativeGroupId === 777).logicalGroupId;
+    const response = await runtime.handleMessage({
+        type: 'ADD_NEW_TAB',
+        windowId: 1,
+        url: 'https://into-group.test/',
+        title: 'In Group',
+        containerId: targetGroupId
+    });
+    assert.equal(response.success, true);
+    assert.ok(response.logicalId);
+    const native = await chrome.tabs.get(response.tabId);
+    assert.equal(native.groupId, 777, 'native tab joins target native group');
+    const node = await runtime.repository.getNode(response.logicalId);
+    assert.equal(node.containerId, targetGroupId, 'logical tab joins target logical group container');
+    assert.equal(node.url, 'https://into-group.test/');
 });

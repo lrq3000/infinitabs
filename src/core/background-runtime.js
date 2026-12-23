@@ -1214,6 +1214,9 @@ export class BackgroundRuntime {
         const url = rawUrl.length > 0 ? rawUrl : 'chrome://newtab/';
         const ctrlKey = Boolean(message.ctrlKey);
         const placement = await this.#resolveAddNewTabLogicalPlacement(message, sessionId);
+        const targetNativeGroupId = placement.targetContainerId && placement.targetContainerId !== sessionId
+            ? await this.#resolveNativeGroupIdForLogicalContainer(windowId, placement.targetContainerId)
+            : undefined;
         const activeTabs = await this.chrome.tabs.query({ windowId, active: true });
         const activeTab = activeTabs.length > 0 ? activeTabs[0] : null;
         let insertIndex;
@@ -1221,13 +1224,16 @@ export class BackgroundRuntime {
         let anchoredNative = false;
         if (placement.anchorLogicalId) {
             // Anchor placement is bounded: prefer the anchor's live native tab in this window so the
-            // native insertion and resulting logical import both land directly after the anchor.
+            // native insertion and resulting logical import both land on the requested side of the anchor.
             const anchorNativeId = await this.#firstLiveNativeTabIdForLogical(placement.anchorLogicalId);
             if (anchorNativeId !== null) {
                 try {
                     const anchorTab = await this.chrome.tabs.get(anchorNativeId);
                     if (anchorTab && anchorTab.windowId === windowId && Number.isInteger(anchorTab.index)) {
-                        insertIndex = anchorTab.index + 1;
+                        const relation = placement.position.relation === 'before' ? 'before' : 'after';
+                        insertIndex = relation === 'before'
+                            ? Math.max(0, anchorTab.index)
+                            : anchorTab.index + 1;
                         if (anchorTab.groupId !== undefined && anchorTab.groupId !== -1) groupId = anchorTab.groupId;
                         anchoredNative = true;
                     }
@@ -1237,7 +1243,9 @@ export class BackgroundRuntime {
         if (!anchoredNative && activeTab) {
             if (!ctrlKey) {
                 insertIndex = activeTab.index + 1;
-                groupId = activeTab.groupId !== undefined && activeTab.groupId !== -1 ? activeTab.groupId : undefined;
+                if (targetNativeGroupId === undefined && activeTab.groupId !== undefined && activeTab.groupId !== -1) {
+                    groupId = activeTab.groupId;
+                }
             } else if (activeTab.groupId !== undefined && activeTab.groupId !== -1) {
                 const allTabs = await this.chrome.tabs.query({ windowId });
                 let highestIndex = -1;
@@ -1246,8 +1254,22 @@ export class BackgroundRuntime {
                     if (tab.index > highestIndex) highestIndex = tab.index;
                 }
                 insertIndex = highestIndex + 1;
-                groupId = activeTab.groupId;
+                if (targetNativeGroupId === undefined) groupId = activeTab.groupId;
             }
+        }
+        if (targetNativeGroupId !== undefined && !anchoredNative) {
+            // Explicit target group container: place the native tab at the group's end when the
+            // group already has live members, then join it to the mapped native group below.
+            try {
+                const allTabs = await this.chrome.tabs.query({ windowId });
+                let highestGroupIndex = -1;
+                for (const tab of allTabs) {
+                    if (tab.groupId !== targetNativeGroupId || !Number.isInteger(tab.index)) continue;
+                    if (tab.index > highestGroupIndex) highestGroupIndex = tab.index;
+                }
+                if (highestGroupIndex >= 0) insertIndex = highestGroupIndex + 1;
+            } catch { /* Keep active-tab index; the explicit group call still joins the target group. */ }
+            groupId = undefined;
         }
         const createProps = { windowId, url, active: true };
         if (insertIndex !== undefined) createProps.index = insertIndex;
@@ -1255,8 +1277,9 @@ export class BackgroundRuntime {
         if (!newTab || newTab.id === undefined || newTab.id === null) {
             throw makeCodedError('TAB_CREATE_FAILED', 'chrome.tabs.create did not return a native tab id');
         }
-        if (groupId !== undefined) {
-            await this.chrome.tabs.group({ tabIds: newTab.id, groupId });
+        const joinGroupId = groupId ?? targetNativeGroupId;
+        if (joinGroupId !== undefined) {
+            await this.chrome.tabs.group({ tabIds: newTab.id, groupId: joinGroupId });
         }
         let logicalId = await this.#waitForNativeLogicalMapping(newTab.id);
         if (!logicalId && sessionId) {
@@ -1344,6 +1367,21 @@ export class BackgroundRuntime {
             position,
             shouldReposition: Boolean(anchorLogicalId || explicitContainer)
         };
+    }
+
+    /** Resolves the live native group mapped to one logical group container in a window, if any. */
+    async #resolveNativeGroupIdForLogicalContainer(windowId, logicalContainerId) {
+        if (!logicalContainerId) return undefined;
+        try {
+            const links = await this.repository.getNativeGroupLinks(windowId);
+            const match = (Array.isArray(links) ? links : [])
+                .find(link => link?.logicalGroupId === logicalContainerId && Number.isInteger(link?.nativeGroupId));
+            if (!match) return undefined;
+            const exists = await this.#nativeGroupExists(match.nativeGroupId);
+            return exists ? match.nativeGroupId : undefined;
+        } catch {
+            return undefined;
+        }
     }
 
     async #firstLiveNativeTabIdForLogical(logicalId) {
@@ -2101,15 +2139,17 @@ export class BackgroundRuntime {
 
     /**
      * Collects bounded conflict-deletion effects before the coordinator mutates IDB:
-     * - MRU snapshot(s) for a deleted tab conflict (captured before deleteNodes)
-     * - live native tab IDs for tab, group subtree, and session-folder conflicts so native tabs can be
-     *   closed only after resolveConflict succeeds.
+     * - MRU snapshots for tab conflicts and all live tabs of a deleted session-folder conflict
+     * - live native tab IDs for tab and session-folder conflicts so native tabs can be closed only
+     *   after resolveConflict succeeds
+     * Already-resolved conflicts collect nothing, and group/folder conflicts preserve surviving
+     * child tabs in parent containers so their nodes, live links and native tabs stay open.
      */
     async #collectConflictResolutionDetails(conflict) {
         const nativeTabIds = new Set();
         const mruSnapshots = [];
         let deletedSessionId = null;
-        if (!conflict || typeof conflict !== 'object') {
+        if (!conflict || typeof conflict !== 'object' || conflict.status === 'resolved') {
             return { nativeTabIds, mruSnapshots, deletedSessionId };
         }
         if (conflict.type === 'session-folder') {
@@ -2118,11 +2158,32 @@ export class BackgroundRuntime {
                 : null;
             if (deletedSessionId) {
                 // The coordinator materializes pending moves before reading the deleted session tree;
-                // do the same here so a pending move-in live link is captured before deleteSession.
+                // do the same here so pending move-in live links are captured before deleteSession.
+                // Capture failures stay visible but non-fatal: resolution still proceeds on current live state.
                 if (typeof this.repository.materializePending === 'function') {
-                    await this.repository.materializePending().catch(() => {});
+                    try {
+                        await this.repository.materializePending();
+                    } catch (error) {
+                        this.logger.warn('[InfiniTabs] Failed to materialize pending writes before bookmark conflict capture; using current live state', error);
+                    }
                 }
-                await this.#addSessionNativeTabIds(deletedSessionId, nativeTabIds);
+                const liveLinks = await this.#collectSessionLiveLinks(deletedSessionId);
+                for (const link of liveLinks) {
+                    if (!Number.isSafeInteger(link.nativeTabId)) continue;
+                    nativeTabIds.add(link.nativeTabId);
+                    const logicalId = typeof link.logicalId === 'string' && link.logicalId.length > 0 ? link.logicalId : null;
+                    let node = null;
+                    if (logicalId) node = await this.repository.getNode(logicalId).catch(() => null);
+                    if (node && node.kind && node.kind !== 'tab') continue;
+                    const snapshotLogicalId = node?.logicalId ?? logicalId;
+                    if (!snapshotLogicalId) continue;
+                    mruSnapshots.push({
+                        logicalId: snapshotLogicalId,
+                        title: node?.title ?? link.lastKnownTitle ?? link.lastKnownUrl ?? '',
+                        url: node?.url ?? link.lastKnownUrl ?? '',
+                        sessionId: deletedSessionId
+                    });
+                }
             }
             return { nativeTabIds, mruSnapshots, deletedSessionId };
         }
@@ -2140,14 +2201,9 @@ export class BackgroundRuntime {
                 sessionId: node.sessionId
             });
             await this.#addLogicalNativeTabIds(node.logicalId, nativeTabIds);
-        } else if (node.kind === 'group') {
-            // deleteNodes([group]) preserves children in the parent container, but all live native tabs in
-            // the resolved folder conflict's subtree still belong to the affected group being deleted.
-            const { tabNodes } = await this.#collectGroupSubtree(node.logicalId);
-            for (const tabNode of tabNodes) {
-                await this.#addLogicalNativeTabIds(tabNode.logicalId, nativeTabIds);
-            }
         }
+        // Folder/group conflicts delete only the group container; deleteNodes preserves children in
+        // the parent container, so descendant child tabs are not captured or closed here.
         return { nativeTabIds, mruSnapshots, deletedSessionId };
     }
 
@@ -2171,19 +2227,59 @@ export class BackgroundRuntime {
         } catch { /* Native tab cleanup remains best effort after a successful conflict resolution. */ }
     }
 
-    async #addSessionNativeTabIds(sessionId, target) {
-        if (!sessionId) return;
+    /**
+     * Collects the live links belonging to one session in O(M live tabs) without scanning all
+     * session nodes. Repository live-map lookups are primary (including links for unbound windows),
+     * with bounded store-index and window-binding fallbacks for reduced test mocks.
+     */
+    async #collectSessionLiveLinks(sessionId) {
+        const links = [];
+        const seenNativeIds = new Set();
+        const addRow = row => {
+            if (!row || typeof row !== 'object') return;
+            const nativeTabId = row.nativeTabId;
+            if (!Number.isSafeInteger(nativeTabId) || seenNativeIds.has(nativeTabId)) return;
+            if (row.sessionId !== undefined && row.sessionId !== null && String(row.sessionId) !== String(sessionId)) return;
+            seenNativeIds.add(nativeTabId);
+            links.push(row);
+        };
         if (typeof this.repository.getLiveLogicalIdsForSession === 'function') {
-            const logicalIds = await this.repository.getLiveLogicalIdsForSession(sessionId).catch(() => new Set());
-            for (const logicalId of logicalIds) await this.#addLogicalNativeTabIds(logicalId, target);
-            return;
-        }
-        try {
-            const rows = await this.repository.store?.getAllByIndex?.('liveLinks', 'bySessionId', sessionId);
-            for (const row of Array.isArray(rows) ? rows : []) {
-                if (Number.isSafeInteger(row?.nativeTabId)) target.add(row.nativeTabId);
+            let logicalIds = new Set();
+            try {
+                logicalIds = await this.repository.getLiveLogicalIdsForSession(sessionId);
+            } catch {
+                logicalIds = new Set();
             }
-        } catch { /* Fallback store index unavailable; no native ids captured. */ }
+            if (typeof this.repository.getLiveLinksForLogical === 'function') {
+                for (const logicalId of logicalIds) {
+                    try {
+                        const rows = await this.repository.getLiveLinksForLogical(logicalId);
+                        for (const row of Array.isArray(rows) ? rows : []) addRow(row);
+                    } catch { /* Continue with other links / bounded fallbacks. */ }
+                }
+            }
+        }
+        if (links.length === 0) {
+            try {
+                const rows = await this.repository.store?.getAllByIndex?.('liveLinks', 'bySessionId', sessionId);
+                for (const row of Array.isArray(rows) ? rows : []) addRow(row);
+            } catch { /* Fall through to bound-window fallback. */ }
+        }
+        if (links.length === 0 && typeof this.repository.getLiveLinksForWindow === 'function') {
+            const map = this.sessionService?.windowToSession;
+            if (map && typeof map === 'object') {
+                for (const [key, value] of Object.entries(map)) {
+                    if (String(value) !== String(sessionId)) continue;
+                    const windowId = Number(key);
+                    if (!Number.isSafeInteger(windowId)) continue;
+                    try {
+                        const rows = await this.repository.getLiveLinksForWindow(windowId);
+                        for (const row of Array.isArray(rows) ? rows : []) addRow(row);
+                    } catch { /* Bounded window fallback is best effort. */ }
+                }
+            }
+        }
+        return links;
     }
 
     #shouldPreserveNativeTab(tab, tabId) {
@@ -2224,8 +2320,47 @@ export class BackgroundRuntime {
         }
     }
 
+    /** Capture MRU recovery snapshots best-effort; recovery failures must not abort conflict resolution. */
+    async #captureConflictDeletionSnapshots(snapshots) {
+        if (!Array.isArray(snapshots) || snapshots.length === 0) return;
+        try {
+            await this.mru.captureLogicalDeletion?.(snapshots);
+        } catch (error) {
+            this.logger.warn('[InfiniTabs] Failed to capture MRU deletion snapshots before bookmark conflict resolution', error);
+        }
+    }
+
+    /** Filters one deleted session out of a workspace snapshot, updating bounded window/session counters. */
+    #pruneDeletedSessionFromWorkspaceSnapshot(sessionId, snapshot) {
+        if (!snapshot || typeof snapshot !== 'object' || !Array.isArray(snapshot.sessions)) {
+            return { changed: false, value: snapshot };
+        }
+        const sessions = snapshot.sessions.filter(entry => String(entry?.sessionId ?? '') !== String(sessionId));
+        if (sessions.length === snapshot.sessions.length) return { changed: false, value: snapshot };
+        if (sessions.length === 0) return { changed: true, value: null };
+        const updated = clone(snapshot);
+        updated.sessions = clone(sessions);
+        updated.windowCount = sessions.length;
+        updated.sessionCount = sessions.length;
+        return { changed: true, value: updated };
+    }
+
+    /** Prunes deleted-session references from a workspace snapshot array, dropping snapshots left empty. */
+    #pruneDeletedSessionFromWorkspaceArray(sessionId, snapshots) {
+        if (!Array.isArray(snapshots)) return { changed: false, value: snapshots };
+        const next = [];
+        let changed = false;
+        for (const snapshot of snapshots) {
+            const result = this.#pruneDeletedSessionFromWorkspaceSnapshot(sessionId, snapshot);
+            if (result.changed) changed = true;
+            if (result.value !== null) next.push(result.value);
+        }
+        return changed ? { changed: true, value: next } : { changed: false, value: snapshots };
+    }
+
     async #clearDeletedSessionBindings(sessionId) {
         if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+        const updates = {};
         const map = this.sessionService?.windowToSession;
         const clearedWindowIds = [];
         if (map && typeof map === 'object') {
@@ -2235,15 +2370,33 @@ export class BackgroundRuntime {
                 const numeric = Number(key);
                 clearedWindowIds.push(Number.isSafeInteger(numeric) ? numeric : key);
             }
-            if (clearedWindowIds.length > 0) {
-                try {
-                    const persist = this.sessionService?.storage?.set
-                        ? this.sessionService.storage.set.bind(this.sessionService.storage)
-                        : this.chrome.storage?.local?.set?.bind(this.chrome.storage.local);
-                    await persist?.({ windowToSession: { ...map } });
-                } catch (error) {
-                    this.logger.warn('[InfiniTabs] Failed to persist windowToSession after deleting conflicted session', error);
-                }
+            if (clearedWindowIds.length > 0) updates.windowToSession = { ...map };
+        }
+        if (this.sessionService) {
+            const history = this.#pruneDeletedSessionFromWorkspaceArray(sessionId, this.sessionService.workspaceHistory);
+            if (history.changed) {
+                this.sessionService.workspaceHistory = history.value;
+                updates.workspaceHistory = clone(history.value);
+            }
+            const favorites = this.#pruneDeletedSessionFromWorkspaceArray(sessionId, this.sessionService.favoriteWorkspaces);
+            if (favorites.changed) {
+                this.sessionService.favoriteWorkspaces = favorites.value;
+                updates.favoriteWorkspaces = clone(favorites.value);
+            }
+            const lastKnown = this.#pruneDeletedSessionFromWorkspaceSnapshot(sessionId, this.sessionService.lastKnownWorkspace);
+            if (lastKnown.changed) {
+                this.sessionService.lastKnownWorkspace = lastKnown.value;
+                updates.lastKnownWorkspace = clone(lastKnown.value);
+            }
+        }
+        if (Object.keys(updates).length > 0) {
+            try {
+                const persist = this.sessionService?.storage?.set
+                    ? this.sessionService.storage.set.bind(this.sessionService.storage)
+                    : this.chrome.storage?.local?.set?.bind(this.chrome.storage.local);
+                await persist?.(updates);
+            } catch (error) {
+                this.logger.warn('[InfiniTabs] Failed to persist cleared deleted-session bindings/workspaces', error);
             }
         }
         try {
@@ -2275,8 +2428,8 @@ export class BackgroundRuntime {
             // and is rejected by the coordinator without closing native tabs.
             const conflict = await this.repository.store.read('shadowConflicts', message.conflictId);
             details = await this.#collectConflictResolutionDetails(conflict);
-            if (details.mruSnapshots.length > 0 && conflict?.status !== 'resolved') {
-                await this.mru.captureLogicalDeletion?.(details.mruSnapshots);
+            if (conflict?.status !== 'resolved') {
+                await this.#captureConflictDeletionSnapshots(details.mruSnapshots);
             }
         }
         const result = await this.shadowCoordinator.resolveConflict(message.conflictId, message.choice, {

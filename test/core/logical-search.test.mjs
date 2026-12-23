@@ -255,6 +255,13 @@ test('search validates explicit containerId and cursor frame ownership by sessio
         /does not belong to session/
     );
     assert.equal(h.pageRequests.length, 0, 'foreign cursor frame is rejected before scanning pages');
+    // Without an explicit containerId the cursor frame ownership check must independently reject it.
+    h.resetPageRequests();
+    await assert.rejects(
+        () => h.search.search({ sessionId: sessionA.sessionId, query: 'needle', containerId: null, cursor: forgedCursor }),
+        /does not belong to session/
+    );
+    assert.equal(h.pageRequests.length, 0, 'foreign cursor frame rejected with containerId null before scanning pages');
 
     // Cursor traversal frames legitimately include nested same-session group containers.
     let page = await h.search.search({ sessionId: sessionA.sessionId, query: 'needle', limit: 1, containerId: groupA.logicalId });
