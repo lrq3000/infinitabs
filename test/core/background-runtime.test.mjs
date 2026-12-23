@@ -785,7 +785,7 @@ test('MOVE_LOGICAL_TABS moves repository nodes and live native tabs, preserves g
     assert.equal(sumBookmarkCalls(chrome), 0);
 });
 
-test('group action messages map to repository group methods and preserve children on group deletion', async () => {
+test('group action messages map to repository group methods and delete group descendants per B3 UX', async () => {
     const chrome = new FakeChrome({ windows: [] });
     const { runtime } = createRuntime({ chrome });
     await runtime.init({ isInstallation: true });
@@ -805,12 +805,181 @@ test('group action messages map to repository group methods and preserve childre
     const deleted = await runtime.handleMessage({ type: 'DELETE_LOGICAL_GROUP', windowId: 1, groupId: created.groupId });
     assert.equal(deleted.success, true);
     assert.equal(deleted.deleted, true);
-    assert.equal(await runtime.repository.getNode(created.groupId), null);
-    const child = await runtime.repository.getNode(childReceipt.value.logicalId);
-    assert.ok(child, 'deleting a group preserves its children');
-    assert.equal(child.containerId, sessionId);
+    assert.equal(await runtime.repository.getNode(created.groupId), null, 'group container deleted');
+    assert.equal(await runtime.repository.getNode(childReceipt.value.logicalId), null, 'group descendants deleted per normal group delete UX');
+    assert.deepEqual(new Set(deleted.deletedLogicalIds), new Set([created.groupId, childReceipt.value.logicalId]));
     const list = await runtime.handleMessage({ type: 'GET_SESSION_LIST' });
-    assert.equal(list.sessions.length, 1);
+    assert.equal(list.sessions.length, 1, 'deleting a group never deletes the session');
+    assert.equal(sumBookmarkCalls(chrome), 0);
+});
+
+test('DELETE_LOGICAL_GROUP captures MRU recovery before durable delete of nested descendants and closes native tabs', async () => {
+    const chrome = new FakeChrome({ windows: [] });
+    const events = [];
+    const wiring = {
+        createMruChromeAdapter() {
+            return {
+                start() {},
+                handleMessage: async () => null,
+                isInternalTab: () => false,
+                isWorkspaceBridgeTab: () => false,
+                isInternalWindow: async () => false,
+                isInternalWindowId: () => false,
+                windowRemoved: () => false,
+                stateChanged() {},
+                observeLogicalVisit() {},
+                async captureLogicalDeletion(snapshots) { events.push({ kind: 'capture', snapshots: clone(snapshots) }); },
+                async refreshWorkingSetCatalog() {}
+            };
+        }
+    };
+    const { runtime } = createRuntime({ chrome, mruWiring: wiring });
+    await runtime.init({ isInstallation: true });
+    const sessionReceipt = await runtime.repository.createSession({ name: 'DeleteGroup' });
+    await sessionReceipt.materialized;
+    const sessionId = sessionReceipt.value.sessionId;
+    chrome.addWindow({ id: 1 });
+    await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false });
+    const groupReceipt = await runtime.repository.createGroup({ sessionId, containerId: sessionId, name: 'Outer', color: 'blue' });
+    await groupReceipt.materialized;
+    const nestedGroupReceipt = await runtime.repository.createGroup({ sessionId, containerId: groupReceipt.value.logicalId, name: 'Inner', color: 'red' });
+    await nestedGroupReceipt.materialized;
+    const liveTabReceipt = await runtime.repository.createTab({ sessionId, containerId: nestedGroupReceipt.value.logicalId, url: 'https://live.test/', title: 'Live Tab' });
+    await liveTabReceipt.materialized;
+    const savedTabReceipt = await runtime.repository.createTab({ sessionId, containerId: groupReceipt.value.logicalId, url: 'https://saved.test/', title: 'Saved Tab' });
+    await savedTabReceipt.materialized;
+    const outerNativeGroupId = 901;
+    const innerNativeGroupId = 902;
+    chrome.groups.set(outerNativeGroupId, { id: outerNativeGroupId, windowId: 1, title: 'Outer', color: 'blue' });
+    chrome.groups.set(innerNativeGroupId, { id: innerNativeGroupId, windowId: 1, title: 'Inner', color: 'red' });
+    const liveNative = chrome.addTab({ id: 501, windowId: 1, url: 'https://live.test/', title: 'Live Tab', active: true, groupId: innerNativeGroupId });
+    await runtime.repository.attachLive({ nativeTabId: liveNative.id, windowId: 1, nativeGroupId: innerNativeGroupId, lastKnownIndex: 0, lastKnownUrl: liveNative.url, lastKnownTitle: liveNative.title }, liveTabReceipt.value.logicalId);
+    await runtime.repository.upsertNativeGroupLink({ windowId: 1, nativeGroupId: outerNativeGroupId, sessionId, logicalGroupId: groupReceipt.value.logicalId, updatedAt: 1 });
+    await runtime.repository.upsertNativeGroupLink({ windowId: 1, nativeGroupId: innerNativeGroupId, sessionId, logicalGroupId: nestedGroupReceipt.value.logicalId, updatedAt: 1 });
+    const originalDelete = runtime.repository.deleteGroupIncludingChildren.bind(runtime.repository);
+    runtime.repository.deleteGroupIncludingChildren = async groupId => {
+        events.push({ kind: 'deleteGroup', groupId });
+        const receipt = await originalDelete(groupId);
+        await receipt.durable;
+        events.push({ kind: 'durable' });
+        return receipt;
+    };
+    const result = await runtime.handleMessage({ type: 'DELETE_LOGICAL_GROUP', windowId: 1, groupId: groupReceipt.value.logicalId });
+    assert.equal(result.success, true);
+    assert.equal(events[0].kind, 'capture', 'MRU capture must run before repository deletion');
+    assert.equal(events[1].kind, 'deleteGroup');
+    assert.equal(events[2].kind, 'durable');
+    const capturedIds = events[0].snapshots.map(snapshot => snapshot.logicalId).sort();
+    assert.deepEqual(capturedIds, [liveTabReceipt.value.logicalId, savedTabReceipt.value.logicalId].sort(), 'all descendant logical tabs captured for recovery');
+    assert.equal(await runtime.repository.getNode(groupReceipt.value.logicalId), null);
+    assert.equal(await runtime.repository.getNode(nestedGroupReceipt.value.logicalId), null);
+    assert.equal(await runtime.repository.getNode(liveTabReceipt.value.logicalId), null);
+    assert.equal(await runtime.repository.getNode(savedTabReceipt.value.logicalId), null);
+    assert.ok(chrome.removedTabIds.includes(liveNative.id), 'live native tab closed');
+    assert.equal((await runtime.repository.getNativeGroupLinks(1)).length, 0, 'native group links removed');
+    assert.equal(sumBookmarkCalls(chrome), 0);
+});
+
+test('DELETE_MOUNTED_TABS_IN_GROUP deletes recursive live tabs only and preserves saved tabs and containers', async () => {
+    const chrome = new FakeChrome({ windows: [] });
+    const events = [];
+    const wiring = {
+        createMruChromeAdapter() {
+            return {
+                start() {}, handleMessage: async () => null,
+                isInternalTab: () => false, isWorkspaceBridgeTab: () => false,
+                isInternalWindow: async () => false, isInternalWindowId: () => false,
+                windowRemoved: () => false, stateChanged() {}, observeLogicalVisit() {},
+                async captureLogicalDeletion(snapshots) { events.push({ kind: 'capture', snapshots: clone(snapshots) }); },
+                async refreshWorkingSetCatalog() {}
+            };
+        }
+    };
+    const { runtime } = createRuntime({ chrome, mruWiring: wiring });
+    await runtime.init({ isInstallation: true });
+    const sessionReceipt = await runtime.repository.createSession({ name: 'MountedOnly' });
+    await sessionReceipt.materialized;
+    const sessionId = sessionReceipt.value.sessionId;
+    chrome.addWindow({ id: 1 });
+    await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false });
+    const outer = await runtime.repository.createGroup({ sessionId, containerId: sessionId, name: 'Outer', color: 'blue' });
+    await outer.materialized;
+    const inner = await runtime.repository.createGroup({ sessionId, containerId: outer.value.logicalId, name: 'Inner', color: 'red' });
+    await inner.materialized;
+    const liveOuter = await runtime.repository.createTab({ sessionId, containerId: outer.value.logicalId, url: 'https://lo.test/', title: 'Live Outer' });
+    await liveOuter.materialized;
+    const liveInner = await runtime.repository.createTab({ sessionId, containerId: inner.value.logicalId, url: 'https://li.test/', title: 'Live Inner' });
+    await liveInner.materialized;
+    const savedInner = await runtime.repository.createTab({ sessionId, containerId: inner.value.logicalId, url: 'https://si.test/', title: 'Saved Inner' });
+    await savedInner.materialized;
+    const nativeOuter = chrome.addTab({ id: 601, windowId: 1, url: 'https://lo.test/', title: 'Live Outer', active: true });
+    const nativeInner = chrome.addTab({ id: 602, windowId: 1, url: 'https://li.test/', title: 'Live Inner', active: false });
+    await runtime.repository.attachLive({ nativeTabId: nativeOuter.id, windowId: 1, nativeGroupId: -1, lastKnownIndex: 0, lastKnownUrl: nativeOuter.url, lastKnownTitle: nativeOuter.title }, liveOuter.value.logicalId);
+    await runtime.repository.attachLive({ nativeTabId: nativeInner.id, windowId: 1, nativeGroupId: -1, lastKnownIndex: 1, lastKnownUrl: nativeInner.url, lastKnownTitle: nativeInner.title }, liveInner.value.logicalId);
+    const result = await runtime.handleMessage({ type: 'DELETE_MOUNTED_TABS_IN_GROUP', windowId: 1, groupId: outer.value.logicalId });
+    assert.equal(result.success, true);
+    assert.deepEqual(new Set(result.deletedLogicalIds), new Set([liveOuter.value.logicalId, liveInner.value.logicalId]));
+    assert.equal(events[0].kind, 'capture');
+    assert.deepEqual(new Set(events[0].snapshots.map(snapshot => snapshot.logicalId)), new Set([liveOuter.value.logicalId, liveInner.value.logicalId]));
+    assert.equal(await runtime.repository.getNode(liveOuter.value.logicalId), null);
+    assert.equal(await runtime.repository.getNode(liveInner.value.logicalId), null);
+    assert.ok(await runtime.repository.getNode(savedInner.value.logicalId), 'saved-only child preserved');
+    assert.equal((await runtime.repository.getNode(savedInner.value.logicalId)).containerId, inner.value.logicalId);
+    assert.ok(await runtime.repository.getNode(outer.value.logicalId), 'outer group container preserved');
+    assert.ok(await runtime.repository.getNode(inner.value.logicalId), 'nested group container preserved');
+    assert.ok(chrome.removedTabIds.includes(nativeOuter.id) && chrome.removedTabIds.includes(nativeInner.id), 'live native tabs closed');
+    assert.equal(sumBookmarkCalls(chrome), 0);
+});
+
+test('MOVE_LOGICAL_TABS prefers B3 semantic anchor fields and accepts groupId/targetContainerId fallbacks', async () => {
+    const chrome = new FakeChrome({ windows: [] });
+    const { runtime } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    const sessionReceipt = await runtime.repository.createSession({ name: 'SemanticMove' });
+    await sessionReceipt.materialized;
+    const sessionId = sessionReceipt.value.sessionId;
+    chrome.addWindow({ id: 1 });
+    await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false });
+    const group = await runtime.handleMessage({ type: 'CREATE_LOGICAL_GROUP', windowId: 1, sessionId, containerId: sessionId, name: 'Dest', color: 'blue' });
+    // Seed tabs directly in the repository for semantic move testing.
+    const A = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: 'https://sem/a', title: 'A' });
+    await A.materialized;
+    const B = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: 'https://sem/b', title: 'B' });
+    await B.materialized;
+    const C = await runtime.repository.createTab({ sessionId, containerId: group.groupId, url: 'https://sem/c', title: 'C' });
+    await C.materialized;
+    // B3 sends targetContainerId + anchorLogicalId + relation for group drops.
+    let response = await runtime.handleMessage({
+        type: 'MOVE_LOGICAL_TABS', windowId: 1,
+        logicalIds: [A.value.logicalId, B.value.logicalId],
+        targetLogicalId: C.value.logicalId,
+        targetContainerId: group.groupId,
+        anchorLogicalId: C.value.logicalId,
+        relation: 'after',
+        position: 'after',
+        groupId: group.groupId
+    });
+    assert.equal(response.success, true, JSON.stringify(response));
+    let groupPage = await runtime.repository.getContainerPage(group.groupId, { limit: 20 });
+    assert.deepEqual(groupPage.items.map(item => item.title), ['C', 'A', 'B']);
+    // groupId fallback when targetContainerId is omitted, relation before anchor.
+    response = await runtime.handleMessage({
+        type: 'MOVE_LOGICAL_TABS', windowId: 1,
+        logicalIds: [B.value.logicalId],
+        targetLogicalId: A.value.logicalId,
+        anchorLogicalId: A.value.logicalId,
+        relation: 'before',
+        position: 'before',
+        groupId: group.groupId
+    });
+    assert.equal(response.success, true, JSON.stringify(response));
+    groupPage = await runtime.repository.getContainerPage(group.groupId, { limit: 20 });
+    assert.deepEqual(groupPage.items.map(item => item.title), ['C', 'B', 'A']);
+    // Legacy targetLogicalId-only path with relation null derives relation from position.
+    response = await runtime.handleMessage({ type: 'MOVE_LOGICAL_TABS', windowId: 1, logicalIds: [B.value.logicalId], targetLogicalId: C.value.logicalId, position: 'before', relation: null });
+    assert.equal(response.success, true, JSON.stringify(response));
+    groupPage = await runtime.repository.getContainerPage(group.groupId, { limit: 20 });
+    assert.deepEqual(groupPage.items.map(item => item.title), ['B', 'C', 'A']);
     assert.equal(sumBookmarkCalls(chrome), 0);
 });
 

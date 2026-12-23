@@ -29,7 +29,7 @@ async function main() {
     await f.start();
     f.mock.resetBookmarkCallCounts();
 
-    await suite.check('DELETE_LOGICAL_GROUP preserves children in parent and ungroups native members', async () => {
+    await suite.check('DELETE_LOGICAL_GROUP deletes group and all descendant tabs, closing live native members', async () => {
         const sessionId = f.sessions.get(1);
         const A = await f.createTab(1, -1, { title: 'A', url: 'https://example.test/a', active: true });
         const B = await f.createTab(1, -1, { title: 'B', url: 'https://example.test/b' });
@@ -42,22 +42,23 @@ async function main() {
         const ids = new Map(before.logicalTabs.map(tab => [tab.title, tab.logicalId]));
         const response = await f.send({ type: 'DELETE_LOGICAL_GROUP', windowId: 1, groupId: logicalGroupId });
         assert.equal(response.success, true, JSON.stringify(response));
+        assert.equal(response.deleted, true);
         const after = await f.session(1);
         assert.equal(after.groups[logicalGroupId], undefined, 'group container removed');
+        const remainingTitles = after.logicalTabs.map(tab => tab.title).sort();
+        assert.deepEqual(remainingTitles, ['A', 'B'], 'all descendant tabs removed while unrelated tabs remain');
         const byTitle = new Map(after.logicalTabs.map(tab => [tab.title, tab]));
-        for (const title of ['A', 'B', 'C', 'D']) {
-            assert.equal(byTitle.get(title).logicalId, ids.get(title));
-            assert.equal(byTitle.get(title).groupId, null, `${title} reparented to session root`);
-        }
+        assert.equal(byTitle.get('A').logicalId, ids.get('A'));
+        assert.equal(byTitle.get('B').logicalId, ids.get('B'));
         const flat = await f.flatten(sessionId);
-        const savedRow = flat.find(row => row.logicalId === saved.logicalId);
-        assert.ok(savedRow, 'saved-only child preserved');
-        assert.equal(savedRow.containerId, sessionId, 'saved-only child moved to parent container');
-        assert.equal((await chrome.tabs.get(C.id)).groupId, -1);
-        assert.equal((await chrome.tabs.get(D.id)).groupId, -1);
+        for (const deletedId of [logicalGroupId, saved.logicalId, ids.get('C'), ids.get('D')]) {
+            assert.equal(await f.runtime.repository.getNode(deletedId), null, `logical node ${deletedId} deleted`);
+        }
+        assert.ok(!flat.some(row => row.logicalId === saved.logicalId), 'saved-only child deleted with group');
+        assert.equal(f.tabs.has(C.id), false, 'live C native tab closed');
+        assert.equal(f.tabs.has(D.id), false, 'live D native tab closed');
+        assert.ok(f.tabs.has(A.id) && f.tabs.has(B.id), 'unrelated native tabs remain');
         assert.equal((await f.runtime.repository.getNativeGroupLinks(1)).length, 0);
-        assert.equal((await f.logical(C)).logicalId, ids.get('C'));
-        assert.deepEqual((await f.logical(C)).liveTabIds, [C.id]);
         void nativeGroupId;
         assert.equal(f.bookmarkCallTotal(), 0);
     });

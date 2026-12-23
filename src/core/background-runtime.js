@@ -1234,39 +1234,14 @@ export class BackgroundRuntime {
         return { success: true, groupId, group: clone(receipt.value) };
     }
 
-    async #handleDeleteLogicalGroup(message) {
-        const windowId = Number(message.windowId);
-        const groupId = message.groupId ?? message.logicalId;
-        const node = await this.repository.getNode(groupId);
-        if (!node || node.kind !== 'group') return { success: true, groupId, deleted: false };
-        const receipt = await this.repository.deleteNodes([groupId], { childrenBehavior: 'preserve-in-parent' });
-        if (receipt?.durable) await receipt.durable;
-        // Ungroup live native members when the logical group disappears so native group feedback
-        // cannot immediately recreate a logical group container for the old native group.
-        try {
-            const nativeGroupLinks = await this.repository.getNativeGroupLinks(windowId);
-            for (const link of nativeGroupLinks.filter(entry => entry.logicalGroupId === groupId)) {
-                const tabs = await this.chrome.tabs.query({ windowId, groupId: link.nativeGroupId }).catch(() => []);
-                const memberIds = (Array.isArray(tabs) ? tabs : []).map(tab => tab.id).filter(id => Number.isInteger(id));
-                if (memberIds.length > 0) await this.chrome.tabs.ungroup?.(memberIds).catch(() => null);
-                await this.repository.deleteNativeGroupLink(windowId, link.nativeGroupId).catch(() => null);
-            }
-        } catch (error) {
-            this.logger.warn('[InfiniTabs] Failed to ungroup native members for deleted logical group', error);
-        }
-        return { success: true, groupId, deleted: true };
-    }
-
-    async #handleDeleteMountedTabsInGroup(message) {
-        const windowId = Number(message.windowId);
-        const groupId = message.groupId ?? message.logicalId;
-        const group = await this.repository.getNode(groupId);
-        if (!group || group.kind !== 'group') return { success: true, groupId, deletedLogicalIds: [] };
-        const sessionId = group.sessionId;
-        const liveLinks = await this.repository.getLiveLinksForWindow(windowId);
-        const liveByLogical = new Map(liveLinks.filter(link => link.sessionId === sessionId).map(link => [link.logicalId, link]));
-        // Walk the group subtree using bounded container pages; only live tab nodes are deleted.
-        const targets = [];
+    /**
+     * Walks a logical group container tree with bounded container pages (no N-item arrays) and
+     * returns nested group nodes and tab nodes for explicit group deletion / mounted-only group
+     * cleanup handlers.
+     */
+    async #collectGroupSubtree(groupId) {
+        const groupNodes = [];
+        const tabNodes = [];
         const stack = [groupId];
         const visited = new Set();
         while (stack.length > 0) {
@@ -1278,22 +1253,84 @@ export class BackgroundRuntime {
                 const page = await this.repository.getContainerPage(containerId, { afterLabel, limit: 200 });
                 const items = Array.isArray(page.items) ? page.items : [];
                 for (const item of items) {
-                    if (item.kind === 'group') stack.push(item.logicalId);
-                    else if (liveByLogical.has(item.logicalId)) targets.push(item);
+                    if (!item || typeof item !== 'object') continue;
+                    if (item.kind === 'group') {
+                        groupNodes.push(item);
+                        stack.push(item.logicalId);
+                    } else if (item.kind === 'tab') {
+                        tabNodes.push(item);
+                    }
                 }
                 const last = items[items.length - 1];
-                if (!last || page.hasMoreAfter !== true || last.label === afterLabel) break;
+                if (!last || page.hasMoreAfter !== true || !Number.isSafeInteger(last.label) || last.label === afterLabel) break;
                 afterLabel = last.label;
             }
         }
-        if (targets.length === 0) return { success: true, groupId, deletedLogicalIds: [] };
-        await this.mru.captureLogicalDeletion?.(targets.map(node => ({
+        return { groupNodes, tabNodes };
+    }
+
+    #mruDeletionSnapshots(tabNodes) {
+        return tabNodes.map(node => ({
             logicalId: node.logicalId,
             title: node.title,
             url: node.url,
             sessionId: node.sessionId
-        })));
+        }));
+    }
+
+    async #handleDeleteLogicalGroup(message) {
+        const windowId = Number(message.windowId);
+        const groupId = message.groupId ?? message.logicalId;
+        const group = await this.repository.getNode(groupId);
+        if (!group || group.kind !== 'group') return { success: true, groupId, deleted: false, deletedLogicalIds: [] };
+        const { groupNodes, tabNodes } = await this.#collectGroupSubtree(groupId);
+        const nativeIds = tabNodes.flatMap(node => [...(this.repository.liveByLogicalId?.get?.(node.logicalId) ?? [])]);
+        await this.#activatePreviousIfClosingActive(windowId, tabNodes.map(node => node.logicalId));
+        // Explicit group deletion UX removes the group and every contained logical tab. Capture
+        // MRU recovery snapshots before the durable repository delete so deleted tabs remain
+        // recoverable according to the MRU recovery consent policy.
+        await this.mru.captureLogicalDeletion?.(this.#mruDeletionSnapshots(tabNodes));
+        const receipt = await this.repository.deleteGroupIncludingChildren(groupId);
+        if (receipt?.durable) await receipt.durable;
+        // Remove native group links and ungroup surviving native members before closing tabs so
+        // native group feedback cannot immediately recreate a logical container for this group.
+        const deletedGroupIds = new Set([groupId, ...groupNodes.map(node => node.logicalId)]);
+        try {
+            const nativeGroupLinks = await this.repository.getNativeGroupLinks(windowId);
+            for (const link of nativeGroupLinks.filter(entry => deletedGroupIds.has(entry.logicalGroupId))) {
+                const tabs = await this.chrome.tabs.query({ windowId, groupId: link.nativeGroupId }).catch(() => []);
+                const memberIds = (Array.isArray(tabs) ? tabs : []).map(tab => tab.id).filter(id => Number.isInteger(id));
+                if (memberIds.length > 0 && typeof this.chrome.tabs.ungroup === 'function') {
+                    try { await this.chrome.tabs.ungroup(memberIds); } catch { /* Native tabs are closing below. */ }
+                }
+                await this.repository.deleteNativeGroupLink(windowId, link.nativeGroupId).catch(() => null);
+            }
+        } catch (error) {
+            this.logger.warn('[InfiniTabs] Failed to remove native links for deleted logical group', error);
+        }
+        if (nativeIds.length > 0) {
+            await this.chrome.tabs.remove(nativeIds).catch(error => this.logger.warn('[InfiniTabs] Failed to close native tabs in deleted group', error));
+        }
+        const deletedLogicalIds = [groupId, ...groupNodes.map(node => node.logicalId), ...tabNodes.map(node => node.logicalId)];
+        return { success: true, groupId, deleted: true, deletedLogicalIds };
+    }
+
+    async #handleDeleteMountedTabsInGroup(message) {
+        const windowId = Number(message.windowId);
+        const groupId = message.groupId ?? message.logicalId;
+        const group = await this.repository.getNode(groupId);
+        if (!group || group.kind !== 'group') return { success: true, groupId, deletedLogicalIds: [] };
+        const { tabNodes } = await this.#collectGroupSubtree(groupId);
+        // Only mounted/logical tabs with a current live attachment are deleted; saved-only tabs
+        // and every group container (group node + nested groups) stay intact.
+        const targets = tabNodes.filter(node => {
+            const live = this.repository.liveByLogicalId?.get?.(node.logicalId);
+            return Boolean(live && typeof live[Symbol.iterator] === 'function' && [...live].length > 0);
+        });
+        if (targets.length === 0) return { success: true, groupId, deletedLogicalIds: [] };
         const nativeIds = targets.flatMap(node => [...(this.repository.liveByLogicalId?.get?.(node.logicalId) ?? [])]);
+        await this.#activatePreviousIfClosingActive(windowId, targets.map(node => node.logicalId));
+        await this.mru.captureLogicalDeletion?.(this.#mruDeletionSnapshots(targets));
         const receipt = await this.repository.deleteNodes(targets.map(node => node.logicalId), { childrenBehavior: 'preserve-in-parent' });
         if (receipt?.durable) await receipt.durable;
         if (nativeIds.length > 0) {
@@ -1312,31 +1349,36 @@ export class BackgroundRuntime {
         const sessionId = this.sessionService.getWindowSession(message.windowId);
         if (!sessionId) throw makeCodedError('SESSION_NOT_FOUND', `No session bound for window ${message.windowId}`);
         const requestedPosition = message.position ?? null;
-        const relation = message.relation ?? (requestedPosition === 'before' ? 'before' : 'after');
+        // Semantic anchor fields from Lane B3: relation is 'before' | 'after' | null while
+        // position keeps legacy 'before' | 'after' | 'inside' (inside = target group container).
+        const semanticRelation = message.relation === 'before' || message.relation === 'after' ? message.relation : null;
+        const fallbackRelation = requestedPosition === 'before' ? 'before' : 'after';
+        const relation = semanticRelation ?? fallbackRelation;
         const explicitContainer = message.targetContainerId ?? message.groupId ?? null;
+        const targetLogicalId = message.targetLogicalId ?? null;
         if (explicitContainer) {
-            return {
-                targetContainerId: explicitContainer,
-                position: message.anchorLogicalId
-                    ? { anchorLogicalId: message.anchorLogicalId, relation }
-                    : { endOfContainer: true }
-            };
+            let anchorLogicalId = message.anchorLogicalId ?? null;
+            if (!anchorLogicalId && targetLogicalId && targetLogicalId !== explicitContainer && targetLogicalId !== sessionId) {
+                // Legacy targetLogicalId can identify an item inside the explicit destination
+                // container (for example before/after a tab inside a group). Use it as anchor
+                // only when it actually lives in that destination container.
+                const candidate = await this.repository.getNode(targetLogicalId).catch(() => null);
+                if (candidate && candidate.containerId === explicitContainer) anchorLogicalId = candidate.logicalId;
+            }
+            if (anchorLogicalId) {
+                return { targetContainerId: explicitContainer, position: { anchorLogicalId, relation } };
+            }
+            return { targetContainerId: explicitContainer, position: { endOfContainer: true } };
         }
-        const targetLogicalId = message.targetLogicalId;
-        if (targetLogicalId === undefined || targetLogicalId === null) {
-            return {
-                targetContainerId: sessionId,
-                position: message.anchorLogicalId
-                    ? { anchorLogicalId: message.anchorLogicalId, relation }
-                    : { endOfContainer: true }
-            };
-        }
-        if (targetLogicalId === sessionId) {
+        if (targetLogicalId === null || targetLogicalId === undefined || targetLogicalId === sessionId) {
+            if (message.anchorLogicalId) {
+                return { targetContainerId: sessionId, position: { anchorLogicalId: message.anchorLogicalId, relation } };
+            }
             return { targetContainerId: sessionId, position: { endOfContainer: true } };
         }
         const target = await this.repository.getNode(targetLogicalId);
         if (!target) throw makeCodedError('NODE_NOT_FOUND', `Move target not found: ${targetLogicalId}`);
-        if (requestedPosition === 'inside' || relation === 'inside') {
+        if (requestedPosition === 'inside') {
             if (target.kind !== 'group') throw new TypeError('position "inside" requires a group target');
             return {
                 targetContainerId: target.logicalId,
@@ -1345,12 +1387,9 @@ export class BackgroundRuntime {
                     : { endOfContainer: true }
             };
         }
-        const normalizedRelation = requestedPosition === 'before' || requestedPosition === 'after'
-            ? requestedPosition
-            : (relation === 'before' ? 'before' : 'after');
         return {
             targetContainerId: target.containerId,
-            position: { anchorLogicalId: target.logicalId, relation: normalizedRelation }
+            position: { anchorLogicalId: message.anchorLogicalId ?? target.logicalId, relation }
         };
     }
 
