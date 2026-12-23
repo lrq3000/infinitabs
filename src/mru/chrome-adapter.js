@@ -86,6 +86,43 @@ export class MruChromeAdapter {
         return Boolean(url && [tab?.url, tab?.pendingUrl].some(candidate => candidate?.split('#', 1)[0] === url));
     }
 
+    /** Matches any internal popup bridge URL, including workspace bridges with extra parameters or a legacy bridge=1. */
+    isBridgeTab(tab) {
+        if (!tab) return false;
+        if (this.isWorkspaceBridgeTab(tab)) return true;
+        const popupPrefix = this.chrome.runtime.getURL?.('mru/popup.html?');
+        if (!popupPrefix) return false;
+        return [tab.url, tab.pendingUrl].some(candidate => {
+            if (typeof candidate !== 'string') return false;
+            const withoutHash = candidate.split('#', 1)[0];
+            if (!withoutHash.startsWith(popupPrefix)) return false;
+            return /(?:^|[?&])bridge=/.test(withoutHash.slice(withoutHash.indexOf('?') + 1));
+        });
+    }
+
+    addBridgeProtection(tabIds) {
+        for (const id of tabIds || []) {
+            if (!Number.isSafeInteger(id)) continue;
+            for (const owner of [this.liveSync, this.sessionService]) {
+                try { owner?.addProtectedTabId?.(id); } catch (error) { this.logger?.warn?.('InfiniTabs MRU: bridge protection hook failed:', error?.message || error); }
+            }
+        }
+    }
+
+    releaseBridgeProtection(tabIds) {
+        for (const id of tabIds || []) {
+            if (!Number.isSafeInteger(id)) continue;
+            for (const owner of [this.liveSync, this.sessionService]) {
+                try { owner?.removeProtectedTabId?.(id); } catch (error) { this.logger?.warn?.('InfiniTabs MRU: bridge release hook failed:', error?.message || error); }
+            }
+        }
+    }
+
+    async #windowTabs(windowId) {
+        if (!this.chrome.tabs || typeof this.chrome.tabs.query !== 'function') return null;
+        try { return await this.chrome.tabs.query({ windowId }) || []; } catch { return null; }
+    }
+
     isInternalWindowId(id) { return this.internalWindows.has(id); }
 
     async isInternalWindow(window) {
@@ -159,6 +196,11 @@ export class MruChromeAdapter {
             }
             const saved = await this.chrome.storage.session?.get('mru.switcher');
             this.popupContext = saved?.['mru.switcher'] || null;
+            if (this.popupContext && !this.popupWindowId) {
+                // A cold worker with no live switcher window must purge stale persisted context instead of adopting an orphaned record.
+                this.popupContext = null;
+                await this.chrome.storage.session?.remove?.('mru.switcher')?.catch?.(() => {});
+            }
             if (this.popupWindowId && this.popupContext) {
                 const source = windows.find(window => window.id === this.popupContext.sourceWindowId);
                 const sourceSessionId = source ? await this.resolveWindowSessionId(source.id) : null;
@@ -608,10 +650,14 @@ export class MruChromeAdapter {
     }
 
     async closeSwitcher() {
-        const id = this.popupWindowId;
+        const id = Number.isSafeInteger(this.popupWindowId) ? this.popupWindowId : null;
         this.popupWindowId = null; this.popupContext = null;
-        // Start native removal immediately; slow persistence must not keep the UI visible. Both operations are initiated in this turn before a newer popup can persist its context.
-        await Promise.all([id ? this.chrome.windows.remove(id).catch(() => {}) : undefined, this.chrome.storage.session?.remove('mru.switcher')]);
+        // Start native removal immediately; slow persistence must not keep the UI visible. Both operations are initiated in this turn before a newer popup can persist its context; a missing popup window still clears the persisted context without calling windows.remove with an invalid id.
+        const removeWindow = id === null ? Promise.resolve() : Promise.resolve(this.chrome.windows.remove(id)).catch(() => {});
+        const removeContext = this.chrome.storage.session?.remove
+            ? Promise.resolve(this.chrome.storage.session.remove('mru.switcher')).catch(() => {})
+            : Promise.resolve();
+        await Promise.all([removeWindow, removeContext]);
     }
 
     async dismissOnFocusLoss() {
@@ -690,37 +736,56 @@ export class MruChromeAdapter {
             const id = Number(key);
             if (windowMap[key] === candidate.sessionId && nativeWindows.has(id)) { windowId = id; break; }
         }
-        let bridgeIds = [];
+        let createdWindowId = null;
+        let createdBridgeIds = [];
         if (windowId === null) {
             // The internal bridge URL identifies the new window from its FIRST event, before windows.create resolves. Binding imports no bridge bookmark and never suppresses unrelated windows.
             const window = await this.chrome.windows.create({ url: this.chrome.runtime.getURL('mru/popup.html?bridge=workspace'), type: 'normal', focused: false });
             windowId = window.id;
-            bridgeIds = (window.tabs || await this.chrome.tabs.query({ windowId })).filter(tab => this.isInternalTab(tab)).map(tab => tab.id);
-            await this.bindWindowSession(windowId, candidate.sessionId);
-        }
-        const window = await this.chrome.windows.get(windowId);
-        this.assertNormalWindow(window);
-        await this.validateSource(request);
-        // Reacquire canonical identity after binding: logical IDs are stable, but the target may have been deleted or moved to another session in the meantime.
-        const node = await this.#getNode(logicalId);
-        if (!node || node.kind === 'group' || node.sessionId !== sessionId) throw new Error('This logical tab is no longer available');
-        const mountResult = await this.focusOrMountLogical(windowId, logicalId);
-        let native = null;
-        if (mountResult && Number.isSafeInteger(mountResult.tabId)) native = await this.chrome.tabs.get(mountResult.tabId).catch(() => null);
-        if (!native) {
-            const liveIds = await this.resolveLiveTabIdsForLogical(logicalId);
-            for (const tabId of liveIds) {
-                native = await this.chrome.tabs.get(tabId).catch(() => null);
-                if (native) break;
+            createdWindowId = windowId;
+            const windowTabs = window.tabs || await this.#windowTabs(windowId) || [];
+            createdBridgeIds = windowTabs.filter(tab => this.isBridgeTab(tab) || this.isInternalTab(tab)).map(tab => tab.id);
+            this.addBridgeProtection(createdBridgeIds);
+            try {
+                await this.bindWindowSession(windowId, candidate.sessionId);
+            } catch (error) {
+                await this.cleanupFailedCreatedWindow(createdWindowId, createdBridgeIds);
+                throw error;
             }
         }
-        if (!native) throw new Error('Tab could not be mounted; retry from its session');
-        // Chrome tabs.create({active:true}) selects within a window but does not focus an unfocused window. The existing helper supplies focus only in its already-mounted branch.
-        const destinationWindowId = native.windowId ?? windowId;
-        await this.chrome.windows.update(destinationWindowId, { focused: true });
-        if (bridgeIds.length) await this.closeBridgeTabsSafely(windowId, bridgeIds);
-        await this.observeCurrent(destinationWindowId);
-        return { success: true };
+        try {
+            const window = await this.chrome.windows.get(windowId);
+            this.assertNormalWindow(window);
+            await this.validateSource(request);
+            // Reacquire canonical identity after binding: logical IDs are stable, but the target may have been deleted or moved to another session in the meantime.
+            const node = await this.#getNode(logicalId);
+            if (!node || node.kind === 'group' || node.sessionId !== sessionId) throw new Error('This logical tab is no longer available');
+            const mountResult = await this.focusOrMountLogical(windowId, logicalId);
+            let native = null;
+            if (mountResult && Number.isSafeInteger(mountResult.tabId)) native = await this.chrome.tabs.get(mountResult.tabId).catch(() => null);
+            if (!native) {
+                const liveIds = await this.resolveLiveTabIdsForLogical(logicalId);
+                for (const tabId of liveIds) {
+                    native = await this.chrome.tabs.get(tabId).catch(() => null);
+                    if (native) break;
+                }
+            }
+            if (!native) throw new Error('Tab could not be mounted; retry from its session');
+            // Chrome tabs.create({active:true}) selects within a window but does not focus an unfocused window. The existing helper supplies focus only in its already-mounted branch.
+            const destinationWindowId = native.windowId ?? windowId;
+            await this.chrome.windows.update(destinationWindowId, { focused: true });
+            if (createdWindowId !== null && destinationWindowId !== createdWindowId) {
+                // focusOrMount resolved to a projection in another window; the freshly bound bridge window has no target and must not remain bridge-only.
+                await this.cleanupFailedCreatedWindow(createdWindowId, createdBridgeIds);
+            }
+            // Close any bridge tabs currently in the destination window, including orphaned bridges left by an earlier failed activation or retry where this call captured no bridgeIds.
+            await this.closeBridgeTabsSafely(destinationWindowId, destinationWindowId === createdWindowId ? createdBridgeIds : []);
+            await this.observeCurrent(destinationWindowId);
+            return { success: true };
+        } catch (error) {
+            if (createdWindowId !== null) await this.cleanupFailedCreatedWindow(createdWindowId, createdBridgeIds);
+            throw error;
+        }
     }
 
     async bindWindowSession(windowId, sessionId) {
@@ -735,15 +800,47 @@ export class MruChromeAdapter {
         throw new Error('Logical tab focusing is not available');
     }
 
-    async closeBridgeTabsSafely(windowId, bridgeIds) {
-        const bridgeSet = new Set(bridgeIds);
-        if (this.chrome.tabs && typeof this.chrome.tabs.query === 'function') {
-            let tabs = [];
-            try { tabs = await this.chrome.tabs.query({ windowId }) || []; } catch { tabs = []; }
-            // Never close the last native tab of a window: Chrome would destroy the window before the mounted target can be used.
-            if (!tabs.some(tab => !bridgeSet.has(tab.id))) return;
+    async cleanupFailedCreatedWindow(windowId, bridgeTabIds = []) {
+        const tabs = await this.#windowTabs(windowId);
+        if (tabs === null) return;
+        const extra = new Set(bridgeTabIds.filter(Number.isSafeInteger));
+        const bridgeIds = new Set();
+        for (const tab of tabs) {
+            if (this.isBridgeTab(tab) || (extra.has(tab.id) && this.isInternalTab(tab))) bridgeIds.add(tab.id);
         }
-        await this.chrome.tabs.remove(bridgeIds).catch(error => console.warn('InfiniTabs MRU:', error?.message || error));
+        const remaining = tabs.filter(tab => !bridgeIds.has(tab.id));
+        if (remaining.length === 0) {
+            // The just-created window contains only bridge/internal tabs (and no mounted target): close the whole window atomically and release protection so no empty bridge-only window remains.
+            const ids = [...bridgeIds];
+            try { await this.chrome.windows.remove(windowId); }
+            catch (error) { console.warn('InfiniTabs MRU:', error?.message || error); }
+            finally { this.releaseBridgeProtection(ids); }
+            return;
+        }
+        // A non-internal tab survives (for example a partially mounted target): keep the window alive and close only its bridge tabs.
+        await this.closeBridgeTabsSafely(windowId, [...bridgeIds]);
+    }
+
+    async closeBridgeTabsSafely(windowId, extraTabIds = []) {
+        const tabs = await this.#windowTabs(windowId);
+        if (tabs === null) return false;
+        const extra = new Set((extraTabIds || []).filter(Number.isSafeInteger));
+        const bridgeIds = tabs
+            .filter(tab => this.isBridgeTab(tab) || (extra.has(tab.id) && this.isInternalTab(tab)))
+            .map(tab => tab.id);
+        if (!bridgeIds.length) return true;
+        const closing = new Set(bridgeIds);
+        const remaining = tabs.filter(tab => !closing.has(tab.id));
+        // Never close the last native tab of a window: Chrome would destroy the window before the mounted target can be used.
+        if (!remaining.length) return false;
+        try {
+            await this.chrome.tabs.remove(bridgeIds);
+            this.releaseBridgeProtection(bridgeIds);
+            return true;
+        } catch (error) {
+            console.warn('InfiniTabs MRU:', error?.message || error);
+            return false;
+        }
     }
 
     async focusMountedCandidate(candidate, request) {
@@ -1020,9 +1117,9 @@ export class MruChromeAdapter {
             return this.popupContext || await this.context(message.sourceWindowId);
         }
         if (message.type === 'MRU_CLOSE') {
-            // Explicit close works even when the source window disappeared; worker-owned cleanup removes the switcher window and persisted context together.
+            // Explicit close works even when the source window disappeared or the native popup window was already removed; worker-owned cleanup always removes persisted context.
             await this.ready();
-            if (this.popupWindowId) await this.closeSwitcher();
+            await this.closeSwitcher();
             return { success: true };
         }
         const context = await this.context(message.sourceWindowId);

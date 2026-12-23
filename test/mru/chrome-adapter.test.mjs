@@ -143,6 +143,135 @@ test('non-MRU messages are left unhandled by the MRU adapter', async () => {
     assert.equal(await adapter.handleMessage(null), undefined);
 });
 
+test('MRU_CLOSE after native popup removal clears persisted switcher context', async () => {
+    const { browser, adapter } = await fixture();
+    await adapter.openSwitcher({ sourceWindowId: 1 });
+    const popupId = adapter.popupWindowId;
+    assert.ok(browser.chrome.storage.session.values['mru.switcher']);
+    await browser.chrome.windows.remove(popupId);
+    adapter.windowRemoved(popupId);
+    assert.equal(adapter.popupWindowId, null);
+    assert.equal(adapter.popupContext, null);
+    assert.ok(browser.chrome.storage.session.values['mru.switcher'], 'native removal alone leaves persistence for explicit close/ready cleanup');
+    const result = await adapter.handleMessage({ type: 'MRU_CLOSE', sourceWindowId: 1 });
+    assert.deepEqual(result, { success: true });
+    assert.equal(browser.chrome.storage.session.values['mru.switcher'], undefined);
+    assert.equal(adapter.popupContext, null);
+});
+
+test('cold ready purges stale persisted switcher context when the popup window no longer exists', async () => {
+    const { browser, adapter } = await fixture();
+    await adapter.openSwitcher({ sourceWindowId: 1 });
+    const popupId = adapter.popupWindowId;
+    await browser.chrome.windows.remove(popupId);
+    assert.ok(browser.chrome.storage.session.values['mru.switcher']);
+    const cold = new MruChromeAdapter(browser.options());
+    await cold.ready();
+    assert.equal(cold.popupWindowId, null);
+    assert.equal(cold.popupContext, null);
+    assert.equal(browser.chrome.storage.session.values['mru.switcher'], undefined);
+});
+
+test('a failed mount closes the just-created bridge-only window, clears activation state, and retry mounts without orphan internal tabs', async () => {
+    const { browser, adapter } = await fixture();
+    const mount = adapter.focusOrMount;
+    let attempts = 0;
+    adapter.focusOrMount = async (windowId, logicalId) => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('mount failed');
+        return mount(windowId, logicalId);
+    };
+    const request = { sourceWindowId: 1, sourceSessionId: 'session-s', key: KEY('d') };
+    await assert.rejects(adapter.activate(request), /mount failed/);
+    assert.equal(adapter.activations.size, 0, 'failed activation must not leave a stale activation entry');
+    assert.equal(adapter.sessionActivations.size, 0, 'failed activation must not leave a stale per-session entry');
+    assert.equal(browser.windows.size, 2, 'bridge-only failed window must be closed');
+    assert.equal([...browser.tabs.values()].some(tab => adapter.isInternalTab(tab)), false);
+    assert.equal(browser.liveSync.protectedTabIds.size, 0, 'bridge protection must be released after closing the failed window');
+    const result = await adapter.activate(request);
+    assert.equal(result.success, true);
+    assert.equal(browser.windows.size, 3);
+    const destination = [...browser.windows.keys()].find(id => browser.windowToSession[id] === 'session-closed');
+    assert.ok(destination);
+    const destinationTabs = [...browser.tabs.values()].filter(tab => tab.windowId === destination);
+    assert.equal(destinationTabs.length, 1);
+    assert.equal(destinationTabs[0].url, 'https://d.test');
+    assert.equal(destinationTabs.some(tab => adapter.isInternalTab(tab)), false);
+    assert.equal([...browser.tabs.values()].some(tab => adapter.isInternalTab(tab)), false);
+    assert.equal(browser.liveSync.protectedTabIds.size, 0);
+    assert.equal(adapter.activations.size, 0);
+    assert.equal(adapter.sessionActivations.size, 0);
+});
+
+test('a bind failure after windows.create removes the bridge-only window and retry binds and mounts cleanly', async () => {
+    const { browser, adapter } = await fixture();
+    const bind = adapter.bindSession;
+    let attempts = 0;
+    adapter.bindSession = async (windowId, sessionId) => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('bind failed');
+        return bind(windowId, sessionId);
+    };
+    const request = { sourceWindowId: 1, sourceSessionId: 'session-s', key: KEY('d') };
+    await assert.rejects(adapter.activate(request), /bind failed/);
+    assert.equal(browser.windows.size, 2, 'bridge-only window must not remain after bind failure');
+    assert.equal([...browser.tabs.values()].some(tab => adapter.isInternalTab(tab)), false);
+    assert.equal(browser.liveSync.protectedTabIds.size, 0);
+    assert.equal(adapter.activations.size, 0);
+    assert.equal(adapter.sessionActivations.size, 0);
+    const result = await adapter.activate(request);
+    assert.equal(result.success, true);
+    assert.equal(browser.windows.size, 3);
+    const destination = [...browser.windows.keys()].find(id => browser.windowToSession[id] === 'session-closed');
+    assert.ok(destination);
+    const destinationTabs = [...browser.tabs.values()].filter(tab => tab.windowId === destination);
+    assert.deepEqual(destinationTabs.map(tab => tab.url), ['https://d.test']);
+    assert.equal(destinationTabs.some(tab => adapter.isInternalTab(tab)), false);
+    assert.equal(browser.liveSync.protectedTabIds.size, 0);
+});
+
+test('a pre-existing bound bridge-only window has its stale bridge closed only after the target mounts', async () => {
+    const { browser, adapter } = await fixture();
+    const created = await browser.chrome.windows.create({ url: browser.chrome.runtime.getURL('mru/popup.html?bridge=workspace'), type: 'normal', focused: false });
+    const staleBridgeTab = created.tabs[0];
+    browser.liveSync.addProtectedTabId(staleBridgeTab.id);
+    await browser.bind(created.id, 'session-closed');
+    assert.ok(adapter.isInternalTab(staleBridgeTab));
+    const result = await adapter.activate({ sourceWindowId: 1, sourceSessionId: 'session-s', key: KEY('d') });
+    assert.equal(result.success, true);
+    assert.equal(browser.windows.size, 3);
+    const destinationTabs = [...browser.tabs.values()].filter(tab => tab.windowId === created.id);
+    assert.deepEqual(destinationTabs.map(tab => tab.url), ['https://d.test']);
+    assert.equal(destinationTabs.some(tab => adapter.isInternalTab(tab)), false);
+    assert.equal(browser.liveSync.protectedTabIds.size, 0);
+});
+
+test('normal new-window activation never removes the last tab from a window while closing its bridge tabs', async () => {
+    const { browser, adapter } = await fixture();
+    const violations = [];
+    const removed = [];
+    const nativeRemove = browser.chrome.tabs.remove.bind(browser.chrome.tabs);
+    browser.chrome.tabs.remove = async ids => {
+        const list = [ids].flat();
+        for (const tabId of list) {
+            const tab = browser.tabs.get(tabId);
+            if (!tab) continue;
+            const remaining = [...browser.tabs.values()].filter(candidate => candidate.windowId === tab.windowId && !list.includes(candidate.id));
+            removed.push({ tabId, windowId: tab.windowId, remaining: remaining.length });
+            if (remaining.length === 0) violations.push({ tabId, windowId: tab.windowId });
+        }
+        return nativeRemove(ids);
+    };
+    const result = await adapter.activate({ sourceWindowId: 1, sourceSessionId: 'session-s', key: KEY('d') });
+    assert.equal(result.success, true);
+    assert.deepEqual(violations, [], 'no window may drop to zero native tabs');
+    const destination = [...browser.windows.keys()].find(id => browser.windowToSession[id] === 'session-closed');
+    assert.ok(removed.some(entry => entry.windowId === destination && entry.remaining === 1), 'bridge closed only with the mounted target left');
+    const destinationTabs = [...browser.tabs.values()].filter(tab => tab.windowId === destination);
+    assert.deepEqual(destinationTabs.map(tab => tab.url), ['https://d.test']);
+    assert.equal(destinationTabs.some(tab => adapter.isInternalTab(tab)), false);
+});
+
 test('a delayed activation cannot dismiss a replacement popup for the same source session', async () => {
     const { browser, adapter } = await fixture();
     await adapter.openSwitcher({ sourceWindowId: 1 });

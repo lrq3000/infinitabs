@@ -68,7 +68,14 @@ export class BrowserFixture {
                     this.tabs.set(tab.id, tab);
                     return { ...this.windows.get(id), tabs: [{ ...tab }] };
                 },
-                remove: async id => { this.windows.delete(id); for (const tab of [...this.tabs.values()]) if (tab.windowId === id) this.tabs.delete(tab.id); },
+                remove: async id => {
+                    this.windows.delete(id);
+                    for (const tab of [...this.tabs.values()]) if (tab.windowId === id) this.tabs.delete(tab.id);
+                    // Mirror background windows.onRemoved cleanup: a removed window cannot leave a stale live binding behind.
+                    if (this.windowToSession && Object.prototype.hasOwnProperty.call(this.windowToSession, String(id))) delete this.windowToSession[String(id)];
+                    if (Object.prototype.hasOwnProperty.call(this.windowToSession, id)) delete this.windowToSession[id];
+                    for (const listener of this.listeners['windows-removed'] || []) { try { listener(id); } catch { /* Fixture listener errors do not affect remove semantics. */ } }
+                },
                 onFocusChanged: event('focus'),
                 onRemoved: event('windows-removed')
             },
@@ -120,6 +127,9 @@ export class BrowserFixture {
         await this.attach(11, this.logicalIds.a);
         await this.attach(22, this.logicalIds.c);
         this.liveSync = {
+            protectedTabIds: new Set(),
+            addProtectedTabId(nativeTabId) { this.protectedTabIds.add(nativeTabId); },
+            removeProtectedTabId(nativeTabId) { this.protectedTabIds.delete(nativeTabId); },
             focusOrMountLogicalTab: (windowId, logicalId) => this.mount(windowId, logicalId),
             unmountLogicalIds: logicalIds => this.unmountLogicalIds(logicalIds)
         };
