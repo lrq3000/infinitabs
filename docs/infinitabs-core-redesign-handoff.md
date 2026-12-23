@@ -1501,3 +1501,67 @@ The following are mandatory for implementers, in addition to Task 4 in Part VI:
 5. Use `receipt.durable` as the unmount/delete durability barrier, with strict journal durability. Do not revert to waiting for full `nodes` materialization.
 6. Serialize `BookmarkShadowCoordinator` behind `materializePending()` before outbox reads. Keep bookmark network/API calls outside all IndexedDB transactions.
 7. Test every crash boundary explicitly, including: before journal commit, after journal commit before materialization, mid-materialization transaction abort, during batch isolation after a poison command, and during startup replay with newly arriving native events.
+
+
+---
+
+## Part X — Verified foundation interfaces and Phase-2 domain-port contract
+
+This section records the exact interfaces verified in the combined integration tree (storage/pipeline merge `c1fb126cfaf92f04871ad4aacc24f33241843c21`, bookmark merge `999a3398178ba448ec0b84fe6ab61a5a4ec40c4f`). Where earlier prose showed a generic `enqueue({ kind, ... })` signature, this section supersedes it.
+
+### Implemented foundation APIs (verified)
+
+- `new MutationPipeline({ store, maxBatchSize = 64, strictByDefault = false })`
+  - `pipeline.ready: Promise<void>` resolves once sequence watermarks and existing `opJournal` rows are loaded and validated, before replay finishes. `await pipeline.init()` also works.
+  - **Pre-ready synchronous enqueue rule:** `enqueueWrites` before `await pipeline.ready` throws a clear error naming `await pipeline.ready`. Once `ready` resolves, synchronous `enqueueWrites` during replay allocates sequence numbers above all existing/pending journal rows and executes after replay. Startup handlers must either await `ready`/`init()` first or hold on a readiness promise.
+  - `enqueueWrites(writes, { strict = false } = {}) -> { seq, durable, materialized }` is synchronous and accepts only precomputed `write-set` records `{ store, key, op: 'put'|'delete', value? }`. It does not execute `kind: 'command'` rows in the generic pipeline; cold domain operations are resolved by `LogicalRepository` (read base after `materializePending`) into precomputed write sets before calling `enqueueWrites`.
+  - `materializePending(): Promise<void>` waits until all operations enqueued before the call have materialized and their `opJournal` rows deleted, or rejects on terminal failure.
+  - `getPendingCount()`, `getHealth()`, `close()`.
+  - Caller write sets may not target `opJournal` or `meta` sequence keys, and `nodes` puts require positive safe-integer labels.
+- `LogicalStore` provides `open()`, `close()`, `read(store, key)`, `readAll(store)`, `getByIndex(store, index, key)` (single match), `getAllByIndex(store, index, key)` (all matches), `queryContainerPage(containerId, options)`, and `runTransaction(storeNames, mode, scopeFn, { durability = 'default' })`.
+- **Avoid `tx.get` inside precomputed write-set code:** production `tx.get` returns a raw `IDBRequest`, while `MemoryLogicalDriver` returns synchronous cloned values. Domain reducer code must read base/outbox/counter state through `store.read` / `store.getAllByIndex` **before** opening or calling `enqueueWrites`, never depend on `tx.get` return values inside materialization.
+- Init/journal failures are terminal for that pipeline instance; a fresh pipeline instance created by a fresh repository/session lifecycle replays retained journal rows.
+
+### Repository hot/cold write convention
+
+- `LogicalRepository` owns an in-memory hot cache (bounded by configured node count) and small live maps. Write methods are `async` and return `Promise<MutationReceipt<T>>` where `MutationReceipt = { seq, value, durable, materialized }` (some may complete planning without awaiting IDB if all base values are cached, so callers can always `await` the returned promise safely).
+- Inside each write method, repository reads any uncached base/outbox/counter state before calling `pipeline.enqueueWrites`, then calls `enqueueWrites` synchronously after ensuring `await pipeline.ready` once at repository `init()`. It returns `{ seq, value, durable: r.durable, materialized: r.materialized }` immediately after planning.
+- Reducer applies the hot in-memory cache update before returning and emits domain deltas with `durabilityState: 'pending-journal'`. If `durable` rejects, callers doing destructive operations abort them; repository exposes a reconciliation method to reload cache from committed IDB and requeue/replay durable state.
+- Mount/unmount operations update `liveLinks` and `lastPersistedUrl`/`lastPersistedTitle` markers in write sets so markers advance only when the corresponding node values materialize. Because write sets apply `nodes` and `liveLinks` in the same transaction, markers and node content stay consistent.
+
+### Exact `ShadowDomainPort` implemented by `LogicalRepository` and consumed by `BookmarkShadowCoordinator`
+
+`BookmarkShadowCoordinator` constructor:
+
+```javascript
+new BookmarkShadowCoordinator({ gateway, domain, settings, timers = globalThis })
+// settings: initial bookmarkShadow settings object; coordinator exposes setSettings(partial) and getSettings()
+// timers: optional injected { setTimeout, clearTimeout } for deterministic scheduling tests
+```
+
+`domain` is a `ShadowDomainPort` with these exact async methods:
+
+1. Materialization and reads:
+   - `materializePending(): Promise<void>`
+   - `getNode(logicalId): Promise<NodeRecord | null>`
+   - `getNodesByIds(logicalIds): Promise<NodeRecord[]>` (bounded to at most 500 per call; coordinator batches larger sets)
+   - `getContainerPage(containerId, { afterLabel = null, beforeLabel = null, limit = 100 } = {}): Promise<Page>`
+   - `getAdjacentInContainer(containerId, label, direction, excludeLogicalIds = new Set()): Promise<NodeRecord | null>`
+   - `getLiveLinksForLogical(logicalId): Promise<LiveLink[]>`
+2. Normal local domain writes (may write outbox flags; return receipt after planning, coordinator awaits `receipt.materialized` when it needs materialized outbox state):
+   - `createTab({ sessionId, containerId, url, title, anchorLogicalId = null, relation = 'after' }) -> Promise<MutationReceipt<NodeRecord>>`
+   - `createGroup({ sessionId, containerId, name, color, anchorLogicalId = null, relation = 'after' }) -> Promise<MutationReceipt<NodeRecord>>`
+   - `moveNodes(logicalIds, targetContainerId, position) -> Promise<MutationReceipt<void>>`
+   - `updateTabMetadata(logicalId, { url, title, favIconUrl }) -> Promise<MutationReceipt<NodeRecord | null>>`
+   - `updateGroupMeta(logicalId, { name, color }) -> Promise<MutationReceipt<NodeRecord | null>>`
+   - `deleteNodes(logicalIds, options = {}) -> Promise<MutationReceipt<Array<{ logicalId, bookmarkId }>>>`
+3. External-import writes (must NOT create `dirtyContent`/`dirtyPosition`/`dirtyGroupMeta` outbox flags; preserve unrelated existing outbox dirty flags on the same logicalId; resolve after `materialized`):
+   - `applyExternalTabMetadata(logicalId, { title, url }): Promise<void>` (increments node revision)
+   - `applyExternalGroupMetadata(logicalId, { name, color }): Promise<void>` (increments node revision)
+   - `applyExternalMove(logicalId, targetContainerId, { anchorLogicalId = null, relation = 'after' }): Promise<void>` (increments node revision, updates sessionId when target belongs to another session, no child outbox on group moves)
+   - `applyExternalContainerOrder(containerId, orderedLogicalIds): Promise<void>` (assigns fresh spaced labels matching the supplied order without domain revision or outbox changes; preserves any omitted container items at the end in their prior relative order)
+   - `importExternalTab({ sessionId, containerId, url, title, anchorLogicalId = null, relation = 'after' }): Promise<NodeRecord>` (creates logical node without outbox row)
+4. Administrative initial import (used only by initial recovery, legacy migration, and confirmed explicit restore—never ordinary operations):
+   - `importBookmarkPlan(plan): Promise<{ sessionId: string, nodeCount: number }>` where `plan` is the exact `{ sessionPlan, groupNodes, tabNodes, links }` shape returned by `buildSessionImportPlan` in `src/core/bookmark-importer.js`. It writes `sessions` and `nodes` records directly in bounded `store.runTransaction` batches (default 200 records per batch), computes counters exactly from the plan, does not create `exportOutbox` rows, and first removes any partial prior IDB session with that same `sessionId` so interrupted imports are safely restartable. It does not write `shadowLinks` or `shadowContainers` (the importer/coordinator owns those shadow tables).
+
+Bookmark shadow coordinator and importer own `shadowLinks`, `shadowContainers`, `exportOutbox` lifecycle (via domain writes or coordinator outbox reconciliation), and `shadowConflicts`. For direct shadow table updates coordinator/importer may use an injected `shadowStore` (defaults to `domain.store` when exposed by repository); they never write `nodes` or `liveLinks` directly.
