@@ -1,0 +1,539 @@
+// Persistent serial mutation pipeline backed by the opJournal write-ahead log. Producers submit precomputed write sets synchronously; one serial consumer commits journal rows durably and later folds/materializes them atomically with journal-row deletion.
+
+import { STORE_DEFINITION_BY_NAME } from './logical-store.js';
+
+const DEFAULT_MAX_BATCH_SIZE = 64;
+const RING_COMPACT_THRESHOLD = 64;
+
+/** Minimal O(1)-amortized FIFO ring used instead of Array.shift so queueing large bursts never copies the unread tail. */
+export class MutationRingBuffer {
+    #buffer = [];
+    #head = 0;
+
+    get length() {
+        return this.#buffer.length - this.#head;
+    }
+
+    push(value) {
+        this.#buffer.push(value);
+    }
+
+    /** Removes at most maxItems entries from the head in one slice and advances the head pointer. */
+    dequeueBatch(maxItems) {
+        if (this.length === 0 || maxItems <= 0) return [];
+        const end = Math.min(this.#head + maxItems, this.#buffer.length);
+        const batch = this.#buffer.slice(this.#head, end);
+        this.#head = end;
+        this.#compactIfNeeded();
+        return batch;
+    }
+
+    /** Returns unread entries without mutating queue state; used when terminal failure must reject everything queued. */
+    toArray() {
+        return this.#buffer.slice(this.#head);
+    }
+
+    clear() {
+        this.#buffer = [];
+        this.#head = 0;
+    }
+
+    #compactIfNeeded() {
+        if (this.#head === this.#buffer.length) {
+            this.#buffer = [];
+            this.#head = 0;
+            return;
+        }
+        // Periodically drop the consumed prefix; doubling the head condition keeps total copying amortized O(1) per entry.
+        if (this.#head >= RING_COMPACT_THRESHOLD && this.#head * 2 >= this.#buffer.length) {
+            this.#buffer = this.#buffer.slice(this.#head);
+            this.#head = 0;
+        }
+    }
+}
+
+const normalizeKey = key => {
+    if (Array.isArray(key)) return key.map(normalizeKey);
+    if (typeof key === 'number') {
+        if (!Number.isFinite(key)) throw new TypeError('Write key numbers must be finite');
+        return Object.is(key, -0) ? 0 : key;
+    }
+    if (typeof key === 'string') return key;
+    throw new TypeError('Write keys must be strings, finite numbers, or compound arrays of those key types');
+};
+
+const encodeKey = key => JSON.stringify(normalizeKey(key));
+const writeIdentity = (store, key) => `${store}\u0000${encodeKey(key)}`;
+
+const deepFreeze = value => {
+    if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
+    if (Array.isArray(value)) {
+        for (const item of value) deepFreeze(item);
+        Object.freeze(value);
+        return value;
+    }
+    for (const key of Object.keys(value)) deepFreeze(value[key]);
+    Object.freeze(value);
+    return value;
+};
+
+const expectedPrimaryKey = (definition, record) => {
+    if (Array.isArray(definition.keyPath)) {
+        const parts = definition.keyPath.map(path => record?.[path]);
+        if (parts.some(part => part === undefined || part === null)) {
+            throw new TypeError(`Write value for store "${definition.name}" is missing a primary key path component`);
+        }
+        return parts.map(normalizeKey);
+    }
+    const key = record?.[definition.keyPath];
+    if (key === undefined || key === null) {
+        throw new TypeError(`Write value for store "${definition.name}" is missing primary key "${definition.keyPath}"`);
+    }
+    return normalizeKey(key);
+};
+
+const validateWriteEntry = entry => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new TypeError('Each write entry must be an object');
+    }
+    const { store, key, op, value } = entry;
+    if (typeof store !== 'string' || !STORE_DEFINITION_BY_NAME.has(store) || store === 'opJournal') {
+        throw new TypeError(`Unsupported write target store "${String(store)}"`);
+    }
+    const normalizedKey = normalizeKey(key);
+    if (op !== 'put' && op !== 'delete') {
+        throw new TypeError(`Write operation for "${store}" must be "put" or "delete"`);
+    }
+    if (op === 'delete') {
+        return { store, key: normalizedKey, op };
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new TypeError(`Put write for "${store}" requires a record object value`);
+    }
+    const definition = STORE_DEFINITION_BY_NAME.get(store);
+    const primaryKey = expectedPrimaryKey(definition, value);
+    if (encodeKey(primaryKey) !== encodeKey(normalizedKey)) {
+        throw new TypeError(`Write key for store "${store}" must match the record primary key`);
+    }
+    return { store, key: normalizedKey, op, value };
+};
+
+const prepareWrites = writes => {
+    if (!Array.isArray(writes)) throw new TypeError('writes must be an array');
+    let cloned;
+    try {
+        cloned = structuredClone(writes);
+    } catch (error) {
+        throw new TypeError(`writes must be structured-cloneable: ${error.message}`);
+    }
+    const normalized = cloned.map(validateWriteEntry);
+    return deepFreeze(normalized);
+};
+
+const createDeferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    // Callers may await only durable or only materialized; suppressing the unused branch's unhandled-rejection warning keeps both barriers independently observable.
+    promise.catch(() => {});
+    return { promise, resolve, reject, settled: false };
+};
+
+const settleDeferred = (deferred, method, value) => {
+    if (deferred.settled) return;
+    deferred.settled = true;
+    deferred[method](value);
+};
+
+const readSeqValue = record => {
+    if (record && Number.isSafeInteger(record.value) && record.value >= 0) return record.value;
+    return 0;
+};
+
+/**
+ * MutationPipeline serializes precomputed write sets through opJournal.
+ * enqueueWrites returns two independent barriers: durable resolves at journal commit, materialized resolves after domain writes and journal deletion commit atomically.
+ */
+export class MutationPipeline {
+    #store;
+    #maxBatchSize;
+    #strictByDefault;
+    #ring = new MutationRingBuffer();
+    #inFlight = [];
+    #initialized = false;
+    #sequenceReady = false;
+    #replaying = false;
+    #closing = false;
+    #closed = false;
+    #nextSeq = 1;
+    #lastAllocatedSeq = 0;
+    #lastMaterializedSeq = 0;
+    #terminalError = null;
+    #initPromise = null;
+    #closePromise = null;
+    #consumerPromise = null;
+    #consumerRunning = false;
+    #consumerScheduled = false;
+    #barrierWaiters = [];
+    #drainWaiters = [];
+    #strictRequests = 0;
+    #strictDurabilitySupported = true;
+
+    constructor({ store, maxBatchSize = DEFAULT_MAX_BATCH_SIZE, strictByDefault = false } = {}) {
+        if (!store || typeof store.read !== 'function' || typeof store.readAll !== 'function' || typeof store.runTransaction !== 'function') {
+            throw new TypeError('MutationPipeline requires a LogicalStore-compatible store with read, readAll, and runTransaction');
+        }
+        if (!Number.isSafeInteger(maxBatchSize) || maxBatchSize < 1) {
+            throw new RangeError('maxBatchSize must be a positive safe integer');
+        }
+        this.#store = store;
+        this.#maxBatchSize = maxBatchSize;
+        this.#strictByDefault = Boolean(strictByDefault);
+    }
+
+    /**
+     * Opens the store when needed, loads sequence watermarks, and replays every pending opJournal row in seq order before resolving.
+     * New enqueues accepted during replay receive higher seq values and remain queued until replay finishes.
+     */
+    async init() {
+        if (this.#closed) throw new Error('MutationPipeline is closed');
+        if (!this.#initPromise) {
+            this.#initPromise = this.#initialize();
+            this.#initPromise.catch(() => {});
+        }
+        return this.#initPromise;
+    }
+
+    async #initialize() {
+        if (typeof this.#store.open === 'function') {
+            await this.#store.open();
+        }
+        const [allocatedRecord, materializedRecord, pendingRecords] = await Promise.all([
+            this.#store.read('meta', 'lastAllocatedSeq'),
+            this.#store.read('meta', 'lastMaterializedSeq'),
+            this.#store.readAll('opJournal')
+        ]);
+        const pendingRows = Array.isArray(pendingRecords) ? [...pendingRecords].sort((left, right) => Number(left?.seq) - Number(right?.seq)) : [];
+        let highestPendingSeq = 0;
+        for (const row of pendingRows) {
+            if (!row || !Number.isSafeInteger(row.seq) || row.seq < 1) {
+                throw new Error('opJournal contains a row without a positive integer seq');
+            }
+            if (row.kind !== 'write-set') {
+                throw new Error(`Unsupported opJournal row kind "${String(row.kind)}" at seq ${row.seq}`);
+            }
+            if (!Array.isArray(row.writes)) {
+                throw new Error(`opJournal row at seq ${row.seq} is missing its writes array`);
+            }
+            highestPendingSeq = Math.max(highestPendingSeq, row.seq);
+        }
+        const metaAllocatedSeq = readSeqValue(allocatedRecord);
+        const metaMaterializedSeq = readSeqValue(materializedRecord);
+        const highestKnownSeq = Math.max(metaAllocatedSeq, metaMaterializedSeq, highestPendingSeq);
+        this.#lastAllocatedSeq = highestKnownSeq;
+        this.#lastMaterializedSeq = metaMaterializedSeq;
+        this.#nextSeq = highestKnownSeq + 1;
+        // Sequence state is now known; enqueues arriving during replay allocate above every pending journal row.
+        this.#sequenceReady = true;
+        if (pendingRows.length > 0) {
+            this.#replaying = true;
+            try {
+                for (let offset = 0; offset < pendingRows.length; offset += this.#maxBatchSize) {
+                    const batchRows = pendingRows.slice(offset, offset + this.#maxBatchSize);
+                    const entries = batchRows.map(row => ({
+                        seq: row.seq,
+                        writes: prepareWrites(row.writes)
+                    }));
+                    const materializedThrough = await this.#materializeEntries(entries);
+                    this.#lastMaterializedSeq = Math.max(this.#lastMaterializedSeq, materializedThrough);
+                }
+            } catch (error) {
+                this.#replaying = false;
+                this.#terminalError = error instanceof Error ? error : new Error(String(error));
+                this.#rejectQueuedEntries(this.#terminalError);
+                this.#rejectBarriers(this.#terminalError);
+                this.#resolveDrainWaitersIfIdle();
+                throw this.#terminalError;
+            }
+            this.#replaying = false;
+        }
+        this.#initialized = true;
+        this.#scheduleConsumer();
+        this.#resolveDrainWaitersIfIdle();
+    }
+
+    /**
+     * Synchronously validates, deep-clones/freezes the bounded write set, allocates seq, and queues it for the serial consumer.
+     * No promise is awaited before returning; durable and materialized expose distinct persistence stages.
+     */
+    enqueueWrites(writes, options = {}) {
+        if (this.#closed || this.#closing) throw new Error('MutationPipeline is closed');
+        if (!this.#sequenceReady) {
+            throw new Error('MutationPipeline sequence state is not loaded; call init() and enqueue once replay begins or after init resolves');
+        }
+        if (this.#terminalError) throw this.#terminalError;
+        if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+            throw new TypeError('enqueueWrites options must be an object');
+        }
+        const strict = options.strict === undefined ? this.#strictByDefault : Boolean(options.strict);
+        const validatedWrites = prepareWrites(writes);
+        const seq = this.#nextSeq;
+        this.#nextSeq += 1;
+        this.#lastAllocatedSeq = Math.max(this.#lastAllocatedSeq, seq);
+        if (strict) this.#strictRequests += 1;
+        const entry = {
+            seq,
+            writes: validatedWrites,
+            strict,
+            createdAt: Date.now(),
+            durable: createDeferred(),
+            materialized: createDeferred()
+        };
+        this.#ring.push(entry);
+        this.#scheduleConsumer();
+        return {
+            seq,
+            durable: entry.durable.promise,
+            materialized: entry.materialized.promise
+        };
+    }
+
+    /**
+     * Resolves after every journal row submitted before this call has been materialized and deleted.
+     * Rejects when the pipeline has hit a terminal journal or materialization failure.
+     */
+    async materializePending() {
+        if (!this.#initPromise) {
+            throw new Error('MutationPipeline.init() must be called before materializePending()');
+        }
+        await this.#initPromise;
+        if (this.#terminalError) throw this.#terminalError;
+        const hasPendingInMemory = this.#ring.length > 0 || this.#inFlight.length > 0 || this.#consumerRunning;
+        if (!hasPendingInMemory) return;
+        const targetSeq = this.#lastAllocatedSeq;
+        if (targetSeq <= this.#lastMaterializedSeq) return;
+        return new Promise((resolve, reject) => {
+            this.#barrierWaiters.push({ targetSeq, resolve, reject });
+            this.#notifyBarriers();
+        });
+    }
+
+    /** Number of in-memory operations accepted but not yet materialized (includes the active batch). */
+    getPendingCount() {
+        return this.#ring.length + this.#inFlight.length;
+    }
+
+    /** Snapshot of pipeline durability health and sequence watermarks for verification and diagnostics. */
+    getHealth() {
+        return Object.freeze({
+            initialized: this.#initialized,
+            closed: this.#closed,
+            pendingCount: this.getPendingCount(),
+            lastAllocatedSeq: this.#lastAllocatedSeq,
+            lastMaterializedSeq: this.#lastMaterializedSeq,
+            strictDurabilitySupported: this.#strictDurabilitySupported && this.#store.strictDurabilitySupported !== false,
+            strictDurabilityRequests: this.#strictRequests,
+            terminalError: this.#terminalError
+        });
+    }
+
+    /**
+     * Gracefully stops accepting new operations and waits for already queued work to drain or fail.
+     * The underlying store stays open because LogicalRepository queries may share it; callers close the store separately.
+     */
+    async close() {
+        if (this.#closed) return;
+        if (this.#closePromise) return this.#closePromise;
+        this.#closing = true;
+        this.#closePromise = (async () => {
+            if (this.#initPromise) {
+                try { await this.#initPromise; } catch { /* A failed init leaves terminalError; close still releases callers. */ }
+            }
+            if (this.#sequenceReady && !this.#terminalError) {
+                if (this.#ring.length > 0) this.#scheduleConsumer();
+                if (this.#consumerRunning || this.#ring.length > 0 || this.#replaying) {
+                    await new Promise(resolve => this.#drainWaiters.push(resolve));
+                }
+            }
+            this.#closed = true;
+            this.#resolveDrainWaitersIfIdle();
+        })();
+        return this.#closePromise;
+    }
+
+    #scheduleConsumer() {
+        if (this.#consumerScheduled || this.#consumerRunning || this.#replaying || !this.#initialized || this.#closed || this.#terminalError) return;
+        if (this.#ring.length === 0) return;
+        this.#consumerScheduled = true;
+        // A microtask lets a synchronous burst of enqueues collect into one group-commit batch while still keeping enqueueWrites fully synchronous.
+        queueMicrotask(() => {
+            this.#consumerScheduled = false;
+            this.#runConsumer();
+        });
+    }
+
+    #runConsumer() {
+        if (this.#consumerRunning) return this.#consumerPromise;
+        this.#consumerRunning = true;
+        this.#consumerPromise = (async () => {
+            try {
+                while (!this.#terminalError && !this.#replaying && this.#ring.length > 0) {
+                    const batch = this.#ring.dequeueBatch(this.#maxBatchSize);
+                    if (batch.length === 0) break;
+                    this.#inFlight = batch;
+                    await this.#processBatch(batch);
+                    this.#inFlight = [];
+                }
+            } catch (error) {
+                const terminal = error instanceof Error ? error : new Error(String(error));
+                this.#terminalError ??= terminal;
+                for (const entry of this.#inFlight) {
+                    settleDeferred(entry.durable, 'reject', this.#terminalError);
+                    settleDeferred(entry.materialized, 'reject', this.#terminalError);
+                }
+                this.#rejectQueuedEntries(this.#terminalError);
+                this.#rejectBarriers(this.#terminalError);
+            } finally {
+                this.#consumerRunning = false;
+                this.#inFlight = [];
+                this.#resolveDrainWaitersIfIdle();
+                if (this.#ring.length > 0 && !this.#terminalError && !this.#closed && !this.#replaying) this.#scheduleConsumer();
+            }
+        })();
+        return this.#consumerPromise;
+    }
+
+    async #processBatch(batch) {
+        const batchLastSeq = batch[batch.length - 1].seq;
+        const durability = batch.some(entry => entry.strict) ? 'strict' : 'default';
+        const journalRows = batch.map(entry => ({
+            seq: entry.seq,
+            kind: 'write-set',
+            writes: entry.writes,
+            createdAt: entry.createdAt
+        }));
+        try {
+            await this.#store.runTransaction(['opJournal', 'meta'], 'readwrite', tx => {
+                for (const row of journalRows) tx.put('opJournal', row);
+                tx.put('meta', { key: 'lastAllocatedSeq', value: Math.max(this.#lastAllocatedSeq, batchLastSeq) });
+            }, { durability });
+        } catch (error) {
+            const terminal = error instanceof Error ? error : new Error(String(error));
+            this.#terminalError = terminal;
+            this.#strictDurabilitySupported = this.#store.strictDurabilitySupported !== false && this.#strictDurabilitySupported;
+            for (const entry of batch) {
+                settleDeferred(entry.durable, 'reject', terminal);
+                settleDeferred(entry.materialized, 'reject', terminal);
+            }
+            this.#rejectQueuedEntries(terminal);
+            this.#rejectBarriers(terminal);
+            this.#resolveDrainWaitersIfIdle();
+            return;
+        }
+        this.#strictDurabilitySupported = this.#store.strictDurabilitySupported !== false && this.#strictDurabilitySupported;
+        // Journal durability is now proven; resolve the durable barrier for every seq committed in this group transaction.
+        for (const entry of batch) {
+            settleDeferred(entry.durable, 'resolve', undefined);
+        }
+        try {
+            const materializedThrough = await this.#materializeEntries(batch);
+            this.#lastMaterializedSeq = Math.max(this.#lastMaterializedSeq, materializedThrough);
+        } catch (error) {
+            const terminal = error instanceof Error ? error : new Error(String(error));
+            this.#terminalError = terminal;
+            for (const entry of batch) {
+                settleDeferred(entry.materialized, 'reject', terminal);
+            }
+            this.#rejectQueuedEntries(terminal);
+            this.#rejectBarriers(terminal);
+            this.#resolveDrainWaitersIfIdle();
+            return;
+        }
+        for (const entry of batch) {
+            settleDeferred(entry.materialized, 'resolve', undefined);
+        }
+        this.#notifyBarriers();
+    }
+
+    /** Folds writes by (store,key) in seq order and atomically applies final records plus journal-row deletion. */
+    async #materializeEntries(entries) {
+        const folded = new Map();
+        for (const entry of entries) {
+            for (const write of entry.writes) {
+                // Map.set replaces the prior value for the same identity while retaining insertion order; the last put/delete in seq order wins.
+                folded.set(writeIdentity(write.store, write.key), write);
+            }
+        }
+        const nodePuts = [];
+        const nodeDeletes = [];
+        const otherPuts = [];
+        const otherDeletes = [];
+        const touchedStores = new Set(['opJournal', 'meta']);
+        for (const write of folded.values()) {
+            touchedStores.add(write.store);
+            if (write.store === 'nodes') {
+                if (write.op === 'put') nodePuts.push(write);
+                else nodeDeletes.push(write);
+            } else if (write.op === 'put') {
+                otherPuts.push(write);
+            } else {
+                otherDeletes.push(write);
+            }
+        }
+        const seqs = entries.map(entry => entry.seq);
+        const batchLastSeq = seqs.length > 0 ? seqs[seqs.length - 1] : 0;
+        const nextMaterializedSeq = Math.max(this.#lastMaterializedSeq, batchLastSeq);
+        await this.#store.runTransaction([...touchedStores], 'readwrite', tx => {
+            // First pass removes deleted records and temporarily moves every changed node onto unique negative labels, freeing old positive (containerId,label) index keys.
+            for (const write of nodeDeletes) tx.delete('nodes', write.key);
+            for (const write of otherDeletes) tx.delete(write.store, write.key);
+            nodePuts.forEach((write, index) => {
+                tx.put('nodes', { ...write.value, label: -(index + 1) });
+            });
+            // Second pass writes final positive-label nodes and all other final records; no intermediate state can escape because the whole transaction commits or aborts once.
+            for (const write of nodePuts) tx.put('nodes', write.value);
+            for (const write of otherPuts) tx.put(write.store, write.value);
+            for (const seq of seqs) tx.delete('opJournal', seq);
+            tx.put('meta', { key: 'lastMaterializedSeq', value: nextMaterializedSeq });
+        });
+        return nextMaterializedSeq;
+    }
+
+    #rejectQueuedEntries(error) {
+        const queued = this.#ring.toArray();
+        this.#ring.clear();
+        for (const entry of queued) {
+            settleDeferred(entry.durable, 'reject', error);
+            settleDeferred(entry.materialized, 'reject', error);
+        }
+    }
+
+    #rejectBarriers(error) {
+        const waiters = this.#barrierWaiters;
+        this.#barrierWaiters = [];
+        for (const waiter of waiters) waiter.reject(error);
+    }
+
+    #notifyBarriers() {
+        if (this.#barrierWaiters.length === 0) return;
+        const remaining = [];
+        for (const waiter of this.#barrierWaiters) {
+            if (this.#terminalError) waiter.reject(this.#terminalError);
+            else if (waiter.targetSeq <= this.#lastMaterializedSeq) waiter.resolve();
+            else remaining.push(waiter);
+        }
+        this.#barrierWaiters = remaining;
+    }
+
+    #resolveDrainWaitersIfIdle() {
+        if (!this.#terminalError && (this.#consumerRunning || this.#ring.length > 0 || this.#replaying || !this.#initialized)) return;
+        const waiters = this.#drainWaiters;
+        this.#drainWaiters = [];
+        for (const resolve of waiters) resolve();
+    }
+}
+
+export default MutationPipeline;
