@@ -45,9 +45,10 @@ const summarizeSessionListEntry = session => ({
 
 const normalizeMaxPageSize = value => {
     // Section 12 pages must stay bounded regardless of a caller-supplied cap: clamp to [1, 200] while preserving smaller custom caps.
-    const numeric = Number(value);
-    const floored = Number.isFinite(numeric) ? Math.floor(numeric) : NaN;
-    return Math.min(DEFAULT_MAX_PAGE_SIZE, Math.max(1, floored || DEFAULT_MAX_PAGE_SIZE));
+    // The explicit finite check separates non-numeric fallback (200) from zero/fractional inputs, which clamp to 1 rather than falling back to 200.
+    const n = Number(value);
+    if (!Number.isFinite(n)) return DEFAULT_MAX_PAGE_SIZE;
+    return Math.min(DEFAULT_MAX_PAGE_SIZE, Math.max(1, Math.floor(n)));
 };
 
 export class SessionEventBridge {

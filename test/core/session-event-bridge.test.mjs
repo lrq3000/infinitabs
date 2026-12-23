@@ -593,6 +593,23 @@ test('GET_SESSION_META always includes activeNativeTabId from the active tab que
     assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 999 }), null);
 });
 
+test('event bridge clamps maxPageSize to a floored range of 1 through 200', async () => {
+    const harness = await createHarness();
+    const cases = [
+        { input: 0, expected: 1 },
+        { input: -5, expected: 1 },
+        { input: 0.5, expected: 1 },
+        { input: undefined, expected: 200 },
+        { input: 100000, expected: 200 }
+    ];
+    for (const { input, expected } of cases) {
+        const bridge = new SessionEventBridge({ repository: harness.repo, maxPageSize: input });
+        assert.equal(bridge.maxPageSize, expected, `maxPageSize ${String(input)} must clamp to ${expected}`);
+    }
+    const defaulted = new SessionEventBridge({ repository: harness.repo });
+    assert.equal(defaulted.maxPageSize, 200);
+});
+
 test('event bridge caps oversized maxPageSize at 200 while preserving smaller custom caps', async () => {
     const capped = await createHarness({ maxPageSize: 100000 });
     assert.equal(capped.bridge.maxPageSize, 200);
