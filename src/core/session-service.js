@@ -1123,11 +1123,45 @@ export class SessionService {
     }
 
     /**
-     * Prunes protected bridge ids that are absent from the window's current native tab snapshot and confirmed absent
-     * from Chrome (tabs.get rejects). A retained protected bridge from an earlier failed switch can be closed
-     * externally by the user before the next switch; keeping its id in protectedBridgeTabIds or liveSync's protected
-     * set would make LiveTabSync classify a later unrelated native tab with that recycled id as internal. IDs that
-     * are still present in this window, or still alive in another window, keep their protection untouched.
+     * Returns true only when Chrome affirmatively confirms the native tab no longer exists. A transient tabs.get
+     * rejection (for example while Chrome tears down or moves a tab) is not absence, so it falls through to a single
+     * global chrome.tabs.query({}) check mirroring LiveTabSync's liveness convention. If both reads fail or return
+     * unusable results, liveness is uncertain and false is returned so callers keep bridge protection intact.
+     */
+    async #isBridgeTabConfirmedAbsent(tabId) {
+        if (typeof this.chrome?.tabs?.get === 'function') {
+            try {
+                const result = await this.chrome.tabs.get(tabId);
+                if (Array.isArray(result)) {
+                    if (result.length > 0) return false;
+                } else if (result && typeof result === 'object') {
+                    return false;
+                }
+            } catch {
+                // Transient rejection: confirm absence through the authoritative global tab list below.
+            }
+        }
+        if (typeof this.chrome?.tabs?.query === 'function') {
+            try {
+                const allTabs = await this.chrome.tabs.query({});
+                if (Array.isArray(allTabs)) {
+                    return !allTabs.some(tab => tab && tab.id === tabId);
+                }
+            } catch {
+                // Global query failed too: liveness remains uncertain and protection is kept below.
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Prunes protected bridge ids that are absent from the window's current native tab snapshot and affirmatively
+     * confirmed absent from Chrome. A transient tabs.get rejection alone never establishes absence: only a successful
+     * global chrome.tabs.query({}) omitting the id confirms closure, matching LiveTabSync's liveness convention. A
+     * retained protected bridge from an earlier failed switch can be closed externally by the user before the next
+     * switch; keeping its id in protectedBridgeTabIds or liveSync's protected set would make LiveTabSync classify a
+     * later unrelated native tab with that recycled id as internal. IDs that are still present in this window, still
+     * alive in another window, or whose liveness is uncertain keep their protection untouched.
      */
     async #pruneDeadBridgeProtection(nativeTabs) {
         const windowTabIds = new Set();
@@ -1145,19 +1179,12 @@ export class SessionService {
         }
         for (const tabId of candidateIds) {
             if (windowTabIds.has(tabId)) continue;
-            // Without tabs.get liveness cannot be confirmed; keeping protection is safer than releasing a live id.
-            if (typeof this.chrome?.tabs?.get !== 'function') continue;
-            let stillExists = false;
-            try {
-                await this.chrome.tabs.get(tabId);
-                stillExists = true;
-            } catch {
-                stillExists = false;
-            }
-            if (!stillExists) {
+            // Release only on confirmed absence; uncertain liveness keeps protection so a live id is never unprotected.
+            const confirmedAbsent = await this.#isBridgeTabConfirmedAbsent(tabId);
+            if (confirmedAbsent) {
                 this.#releaseBridgeProtection(tabId);
             } else if (!this.protectedBridgeTabIds.has(tabId)) {
-                // A live protected id in another window must stay protected in both trackers consistently.
+                // A live or uncertain protected id must stay tracked consistently in both protection sets.
                 this.#ensureBridgeProtection(tabId);
             }
         }

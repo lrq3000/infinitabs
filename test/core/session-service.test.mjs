@@ -1195,6 +1195,158 @@ test('switchSession retry reuses and closes protected bridge 101 left by a faile
     assert.equal(chromeMock.getBookmarkAccessCount(), 0);
 });
 
+test('switchSession keeps a live protected bridge moved to another window when tabs.get succeeds', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionA = await createSession(harness, 'Healthy Moved Source');
+    const sessionB = await createSession(harness, 'Healthy Moved Target');
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://healthy-moved-target.test/', title: 'Healthy Moved Target' }]);
+    const bridgeUrl = chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace');
+    chromeMock.addWindow({ id: 1, tabs: [{ id: 100, url: 'https://healthy-moved-source.test/', title: 'Healthy Moved Source' }] });
+    // Protected bridge 101 moved to another live window: it is absent from window 1 but tabs.get confirms it is alive.
+    chromeMock.addWindow({ id: 2, tabs: [{ id: 101, url: bridgeUrl, title: 'Healthy Protected Bridge 101' }] });
+    await service.bindWindowToSession(1, sessionA.sessionId);
+    service.protectedBridgeTabIds.add(101);
+    liveSync.protectedTabIds.add(101);
+    const removedProtectedIds = [];
+    const originalRemoveProtectedTabId = liveSync.removeProtectedTabId.bind(liveSync);
+    liveSync.removeProtectedTabId = tabId => {
+        removedProtectedIds.push(tabId);
+        return originalRemoveProtectedTabId(tabId);
+    };
+
+    const result = await service.switchSession(1, sessionB.sessionId, { mountTarget: false });
+
+    assert.equal(result.sessionId, sessionB.sessionId);
+    assert.equal(service.protectedBridgeTabIds.has(101), true);
+    assert.equal(liveSync.protectedTabIds.has(101), true);
+    assert.equal(removedProtectedIds.includes(101), false, 'healthy moved bridge 101 must not be released');
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+});
+
+test('switchSession keeps a live protected bridge moved to another window when tabs.get rejects but global tabs.query confirms it', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionA = await createSession(harness, 'Moved Bridge Source');
+    const sessionB = await createSession(harness, 'Moved Bridge Target');
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://moved-bridge-target.test/', title: 'Moved Bridge Target' }]);
+    const bridgeUrl = chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace');
+    chromeMock.addWindow({ id: 1, tabs: [{ id: 100, url: 'https://moved-bridge-source.test/', title: 'Moved Bridge Source' }] });
+    // Reviewer witness: bridge 101 is alive in window 2, so window 1's snapshot omits it while the global query still returns it.
+    chromeMock.addWindow({ id: 2, tabs: [{ id: 101, url: bridgeUrl, title: 'Moved Protected Bridge 101' }] });
+    await service.bindWindowToSession(1, sessionA.sessionId);
+    service.protectedBridgeTabIds.add(101);
+    liveSync.protectedTabIds.add(101);
+    const originalGet = chromeMock.api.tabs.get;
+    const originalQuery = chromeMock.api.tabs.query;
+    let globalQueryAttempts = 0;
+    chromeMock.api.tabs.get = async tabId => {
+        if (tabId === 101) throw new Error('Injected transient tabs.get rejection for moved bridge 101');
+        return originalGet(tabId);
+    };
+    chromeMock.api.tabs.query = async (queryInfo = {}) => {
+        if (Object.keys(queryInfo).length === 0) globalQueryAttempts += 1;
+        return originalQuery(queryInfo);
+    };
+    const removedProtectedIds = [];
+    const originalRemoveProtectedTabId = liveSync.removeProtectedTabId.bind(liveSync);
+    liveSync.removeProtectedTabId = tabId => {
+        removedProtectedIds.push(tabId);
+        return originalRemoveProtectedTabId(tabId);
+    };
+
+    const result = await service.switchSession(1, sessionB.sessionId, { mountTarget: false });
+
+    assert.equal(result.sessionId, sessionB.sessionId);
+    assert.equal(service.protectedBridgeTabIds.has(101), true, 'live bridge moved to another window must remain protected');
+    assert.equal(liveSync.protectedTabIds.has(101), true, 'liveSync protection for moved bridge 101 must remain intact');
+    assert.equal(removedProtectedIds.includes(101), false, 'live bridge 101 must never be released on a transient tabs.get rejection');
+    assert.equal(globalQueryAttempts > 0, true, 'tabs.get rejection must be confirmed through one global tabs.query({}) check');
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+});
+
+test('switchSession keeps protection when both tabs.get and global tabs.query reject during bridge liveness confirmation', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionA = await createSession(harness, 'Uncertain Bridge Source');
+    const sessionB = await createSession(harness, 'Uncertain Bridge Target');
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://uncertain-bridge-target.test/', title: 'Uncertain Bridge Target' }]);
+    const bridgeUrl = chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace');
+    chromeMock.addWindow({ id: 1, tabs: [{ id: 100, url: 'https://uncertain-bridge-source.test/', title: 'Uncertain Bridge Source' }] });
+    chromeMock.addWindow({ id: 2, tabs: [{ id: 101, url: bridgeUrl, title: 'Uncertain Protected Bridge 101' }] });
+    await service.bindWindowToSession(1, sessionA.sessionId);
+    service.protectedBridgeTabIds.add(101);
+    liveSync.protectedTabIds.add(101);
+    const originalGet = chromeMock.api.tabs.get;
+    const originalQuery = chromeMock.api.tabs.query;
+    let globalQueryAttempts = 0;
+    chromeMock.api.tabs.get = async tabId => {
+        if (tabId === 101) throw new Error('Injected tabs.get uncertainty for bridge 101');
+        return originalGet(tabId);
+    };
+    chromeMock.api.tabs.query = async (queryInfo = {}) => {
+        if (Object.keys(queryInfo).length === 0) {
+            globalQueryAttempts += 1;
+            throw new Error('Injected global tabs.query uncertainty');
+        }
+        return originalQuery(queryInfo);
+    };
+    const removedProtectedIds = [];
+    const originalRemoveProtectedTabId = liveSync.removeProtectedTabId.bind(liveSync);
+    liveSync.removeProtectedTabId = tabId => {
+        removedProtectedIds.push(tabId);
+        return originalRemoveProtectedTabId(tabId);
+    };
+
+    const result = await service.switchSession(1, sessionB.sessionId, { mountTarget: false });
+
+    assert.equal(result.sessionId, sessionB.sessionId);
+    assert.equal(service.protectedBridgeTabIds.has(101), true, 'unknown liveness must keep bridge protection');
+    assert.equal(liveSync.protectedTabIds.has(101), true, 'unknown liveness must keep liveSync bridge protection');
+    assert.equal(removedProtectedIds.includes(101), false, 'uncertain liveness must never release bridge protection');
+    assert.equal(globalQueryAttempts > 0, true, 'the global tabs.query({}) fallback must be attempted after tabs.get rejects');
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+});
+
+test('switchSession releases protection once when tabs.get rejects and global tabs.query confirms the bridge is absent', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionA = await createSession(harness, 'Query Dead Source');
+    const sessionB = await createSession(harness, 'Query Dead Target');
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://query-dead-target.test/', title: 'Query Dead Target' }]);
+    chromeMock.addWindow({ id: 1, tabs: [{ id: 100, url: 'https://query-dead-source.test/', title: 'Query Dead Source' }] });
+    await service.bindWindowToSession(1, sessionA.sessionId);
+    // Bridge 101 no longer exists in the mock's global tab set; tabs.get rejects and the global query confirms it is gone.
+    service.protectedBridgeTabIds.add(101);
+    liveSync.protectedTabIds.add(101);
+    const originalGet = chromeMock.api.tabs.get;
+    const originalQuery = chromeMock.api.tabs.query;
+    let globalQueryAttempts = 0;
+    chromeMock.api.tabs.get = async tabId => {
+        if (tabId === 101) throw new Error('Injected tabs.get rejection for closed bridge 101');
+        return originalGet(tabId);
+    };
+    chromeMock.api.tabs.query = async (queryInfo = {}) => {
+        if (Object.keys(queryInfo).length === 0) globalQueryAttempts += 1;
+        return originalQuery(queryInfo);
+    };
+    let removed101Calls = 0;
+    const originalRemoveProtectedTabId = liveSync.removeProtectedTabId.bind(liveSync);
+    liveSync.removeProtectedTabId = tabId => {
+        if (tabId === 101) removed101Calls += 1;
+        return originalRemoveProtectedTabId(tabId);
+    };
+
+    const result = await service.switchSession(1, sessionB.sessionId, { mountTarget: false });
+
+    assert.equal(result.sessionId, sessionB.sessionId);
+    assert.equal(globalQueryAttempts, 1, 'tabs.get rejection must be confirmed by a single global tabs.query({}) check');
+    assert.equal(service.protectedBridgeTabIds.has(101), false);
+    assert.equal(liveSync.protectedTabIds.has(101), false);
+    assert.equal(removed101Calls, 1, 'confirmed absent bridge must be released exactly once');
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+});
+
 test('switchSession prunes externally closed retained protected bridge IDs from both protection sets', async () => {
     const harness = await createHarness();
     const { chromeMock, service, repo, liveSync } = harness;

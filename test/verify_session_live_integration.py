@@ -194,14 +194,15 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
         return false;
     };
 
-    // Real bookmark API call accounting through a Proxy forwarding to the real chrome.bookmarks object.
+    // Real bookmark API call accounting through a Proxy forwarding to the real chrome.bookmarks object. Every
+    // function property is wrapped dynamically rather than through a fixed method allowlist so methods such as
+    // search, getRecent, getTree, or removeTree cannot silently bypass the spy; non-function event objects such as
+    // onCreated pass through untouched.
     const bookmarkCounts = {};
-    const bookmarkMethods = ['get', 'getChildren', 'getSubTree', 'getTree', 'create', 'update', 'move', 'remove', 'removeTree'];
     const countedBookmarks = new Proxy({}, {
         get(_target, property) {
             const value = chrome.bookmarks[property];
             if (typeof value !== 'function') return value;
-            if (!bookmarkMethods.includes(property)) return value.bind(chrome.bookmarks);
             return (...args) => {
                 bookmarkCounts[property] = (bookmarkCounts[property] || 0) + 1;
                 return value.apply(chrome.bookmarks, args);
@@ -621,8 +622,8 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
         check('switch mounted session B lastActive logical tab', switchResult.mountedLogicalId === b2.logicalId
             && finalTabs.some(tab => tab.url === `${baseUrl}/b-two?title=B%20Two`), switchResult);
         check('switch left window with a surviving native tab and observed target removals', finalTabs.length >= 1
-            && removeSamples.some(sample => sample.windowId === switchWin)
-            && removeSamples.every(sample => sample.windowId !== switchWin || sample.before === null || sample.before >= 2), { removeSamples, finalTabs: finalTabs.length });
+            && removeSamples.some(sample => sample.windowId === switchWin && Number.isSafeInteger(sample.before) && sample.before >= 2)
+            && removeSamples.every(sample => sample.windowId !== null && Number.isSafeInteger(sample.before) && sample.before >= 2), { removeSamples, finalTabs: finalTabs.length });
         check('session B target link carries destination window/session', linksAfter.some(link => link.logicalId === b2.logicalId && link.windowId === switchWin && link.sessionId === sessionB.sessionId), linksAfter);
         check('source logical records retained in storage', sessionANodes.length === 3 && sessionANodes.every(node => node.url.startsWith(`${baseUrl}/a-`)), sessionANodes);
         check('saved unmounted session B tab stays unmounted logical', sessionBNodes.length === 2 && sessionBNodes.some(node => node.logicalId === b1.logicalId), sessionBNodes);
@@ -730,6 +731,9 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
         const bookmarkByLogical = new Map(shadowLinksBefore.map(entry => [entry.logicalId, entry.bookmarkId]));
         const a1BookmarkBefore = bookmarkByLogical.get(linkA1.logicalId);
         check('both live tabs mirrored with bookmark IDs', Boolean(a1BookmarkBefore) && Boolean(bookmarkByLogical.get(linkA2.logicalId)), shadowLinksBefore);
+        // Positive control: the enabled phase must have really gone through the counting spy so the later disabled
+        // zero-call assertions cannot pass vacuously if the spy ever missed bookmark methods.
+        check('enabled shadow phase performed real bookmark calls and writes (positive control)', bookmarkTotal() > 0 && bookmarkWrites() > 0, bookmarkCounts);
 
         // Ordinary switch/unmount/mount must not call getSubTree.
         resetBookmarkCounts();
