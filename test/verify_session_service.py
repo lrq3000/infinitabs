@@ -163,6 +163,7 @@ SETUP_SCRIPT = r"""async ({ dbName, baseUrl }) => {
                 return Promise.resolve();
             }
         },
+        chrome: observedChrome,
         maxPageSize: 25,
         maxItemsPerCall: 500
     });
@@ -459,8 +460,16 @@ FLOW_QUERY_SCRIPT = r"""async () => {
     const sessions = await s.bridge.handleMessage({ type: 'GET_SESSIONS_LIST' });
     const meta = await s.bridge.handleMessage({ type: 'GET_SESSION_META', windowId: winId });
     const metaOther = await s.bridge.handleMessage({ type: 'GET_SESSION_META', windowId: winOtherId });
+    const activeTabs = await chrome.tabs.query({ windowId: winId, active: true });
+    const activeTabsOther = await chrome.tabs.query({ windowId: winOtherId, active: true });
     const unknown = await s.bridge.handleMessage({ type: 'NOT_A_REAL_MESSAGE' });
     return {
+        metaActiveNativeTabId: meta ? meta.activeNativeTabId : null,
+        metaHasActiveNativeTabId: Boolean(meta && Object.prototype.hasOwnProperty.call(meta, 'activeNativeTabId')),
+        expectedActiveNativeTabId: activeTabs.length > 0 ? activeTabs[0].id : null,
+        metaOtherActiveNativeTabId: metaOther ? metaOther.activeNativeTabId : null,
+        metaOtherHasActiveNativeTabId: Boolean(metaOther && Object.prototype.hasOwnProperty.call(metaOther, 'activeNativeTabId')),
+        expectedMetaOtherActiveNativeTabId: activeTabsOther.length > 0 ? activeTabsOther[0].id : null,
         page: {
             containerId: page.containerId,
             itemCount: page.items.length,
@@ -585,6 +594,66 @@ FLOW_RESTORE_FAILURE_SCRIPT = r"""async () => {
         bookmarkAccessDelta: s.bookmarkAccess.count - bookmarkCallsBefore,
         bookmarkTreeUnchanged: JSON.stringify(beforeTree) === JSON.stringify(afterTree)
     };
+}"""
+
+
+FLOW_UNMOUNT_FAILURE_SCRIPT = r"""async ({ baseUrl }) => {
+    const s = window.__svc;
+    const { sessionBId } = s.state;
+    const beforeTree = await s.bookmarkTreeSnapshot();
+    const bookmarkCallsBefore = s.bookmarkAccess.count;
+    const sessionFail = await s.service.createSession({ name: 'Unmount Failure Session' });
+    const failureWin = await chrome.windows.create({ url: `${baseUrl}/page/Source-Unmount-Fail`, focused: false });
+    const failureWinId = failureWin.id;
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+        const tabs = await chrome.tabs.query({ windowId: failureWinId });
+        if (tabs.length >= 1 && /^Source-Unmount-Fail/.test(tabs[0].title || '')) break;
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    await s.service.bindWindowToSession(failureWinId, sessionFail.sessionId);
+    const originalUnmount = s.liveSync.unmountLogicalIds.bind(s.liveSync);
+    let switchError = null;
+    try {
+        s.liveSync.unmountLogicalIds = async () => { throw new Error('injected unmount failure'); };
+        await s.service.switchSession(failureWinId, sessionBId);
+    } catch (error) {
+        switchError = String((error && error.message) || error);
+    } finally {
+        s.liveSync.unmountLogicalIds = originalUnmount;
+    }
+    const tabsAfter = await chrome.tabs.query({ windowId: failureWinId });
+    let windowStillOpen = true;
+    try { await chrome.windows.get(failureWinId); } catch { windowStillOpen = false; }
+    const storageAfter = await chrome.storage.local.get(['windowToSession']);
+    const expectedBridgeUrl = chrome.runtime.getURL('mru/popup.html?bridge=workspace');
+    const result = {
+        switchError,
+        windowStillOpen,
+        tabUrls: tabsAfter.map(tab => tab.pendingUrl || tab.url),
+        hasBridgeTab: tabsAfter.some(tab => {
+            const url = tab.pendingUrl || tab.url;
+            return url === expectedBridgeUrl || url === 'about:blank';
+        }),
+        protectedInternalSize: s.service.protectedBridgeTabIds.size,
+        protectedLiveSyncSize: s.liveSync.protected.size,
+        mappedSessionId: storageAfter.windowToSession ? storageAfter.windowToSession[String(failureWinId)] : null,
+        expectedSessionId: sessionFail.sessionId,
+        sourceTabStillPresent: tabsAfter.some(tab => /Source-Unmount-Fail/.test(tab.title || '')),
+        bookmarkAccessDelta: s.bookmarkAccess.count - bookmarkCallsBefore,
+        bookmarkTreeUnchanged: JSON.stringify(beforeTree) === JSON.stringify(await s.bookmarkTreeSnapshot())
+    };
+    try { await chrome.windows.remove(failureWinId); } catch { /* best-effort cleanup */ }
+    return result;
+}"""
+
+FLOW_CROSS_SESSION_MOVE_SCRIPT = r"""async () => {
+    const s = window.__svc;
+    const { sessionBId, sourceLogicalIds } = s.state;
+    const logicalId = sourceLogicalIds[0];
+    s.sentMessages.length = 0;
+    const receipt = await s.repository.moveNodes([logicalId], sessionBId, { endOfContainer: true });
+    await receipt.materialized;
+    return { logicalId, sent: s.sentMessages.slice() };
 }"""
 
 
@@ -829,6 +898,10 @@ def run_browser_flow(args, artifacts_dir, profile_dir, extension_dir, evidence):
                 assert queries["meta"]["logicalTabCount"] == 41, queries
                 assert queries["meta"]["rootItemCount"] == 41, queries
                 assert queries["metaOther"]["sessionId"] == lifecycle["sessionAId"], queries
+                assert queries["metaHasActiveNativeTabId"] is True, queries
+                assert queries["metaActiveNativeTabId"] == queries["expectedActiveNativeTabId"], queries
+                assert queries["metaOtherHasActiveNativeTabId"] is True, queries
+                assert queries["metaOtherActiveNativeTabId"] == queries["expectedMetaOtherActiveNativeTabId"], queries
                 assert queries["unknown"] is None, queries
 
                 # Flow 5: restoreWorkspace failure safety with mock window runtime hooks.
@@ -846,6 +919,77 @@ def run_browser_flow(args, artifacts_dir, profile_dir, extension_dir, evidence):
                 assert restore["missingValidationCreatedNoWindows"] is True, restore
                 assert restore["bookmarkAccessDelta"] == 0, restore
                 assert restore["bookmarkTreeUnchanged"] is True, restore
+
+                # Flow 6: unmount failure cleanup leaves no unprotected bridge and no stale protection.
+                unmount_failure = driver.evaluate(FLOW_UNMOUNT_FAILURE_SCRIPT, {"baseUrl": base_url})
+                evidence["flows"]["unmountFailure"] = unmount_failure
+                assert "injected unmount failure" in (unmount_failure["switchError"] or ""), unmount_failure
+                assert unmount_failure["windowStillOpen"] is True, unmount_failure
+                assert unmount_failure["sourceTabStillPresent"] is True, unmount_failure
+                assert unmount_failure["hasBridgeTab"] is False, unmount_failure
+                assert unmount_failure["protectedInternalSize"] == 0, unmount_failure
+                assert unmount_failure["protectedLiveSyncSize"] == 0, unmount_failure
+                assert unmount_failure["mappedSessionId"] == unmount_failure["expectedSessionId"], unmount_failure
+                assert unmount_failure["bookmarkAccessDelta"] == 0, unmount_failure
+                assert unmount_failure["bookmarkTreeUnchanged"] is True, unmount_failure
+
+                # Flow 7: cross-session move emits a removal delta to old-session window and moved/upsert delta to new-session window over real runtime messaging.
+                client_a.evaluate("() => { window.__clientMessages.length = 0; window.__filteredMessages.length = 0; }")
+                client_b.evaluate("() => { window.__clientMessages.length = 0; window.__filteredMessages.length = 0; }")
+                cross_move = driver.evaluate(FLOW_CROSS_SESSION_MOVE_SCRIPT)
+                evidence["flows"]["crossSessionMove"] = cross_move
+                moved_logical_id = cross_move["logicalId"]
+                old_window_message = next((
+                    message for message in cross_move["sent"]
+                    if message.get("type") == "LOGICAL_NODES_CHANGED"
+                    and message.get("windowId") == other["winOtherId"]
+                    and message.get("sessionId") == lifecycle["sessionAId"]
+                    and any(entry.get("logicalId") == moved_logical_id for entry in message.get("deleted", []))
+                ), None)
+                assert old_window_message is not None, cross_move
+                assert old_window_message.get("crossSessionMoveOut") is True, old_window_message
+                assert old_window_message["moved"] == [] and old_window_message["upserts"] == [], old_window_message
+                new_window_message = next((
+                    message for message in cross_move["sent"]
+                    if message.get("type") == "LOGICAL_NODES_CHANGED"
+                    and message.get("windowId") == lifecycle["winId"]
+                    and message.get("sessionId") == lifecycle["sessionBId"]
+                    and (
+                        any(entry.get("logicalId") == moved_logical_id for entry in message.get("moved", []))
+                        or any(entry.get("logicalId") == moved_logical_id for entry in message.get("upserts", []))
+                    )
+                ), None)
+                assert new_window_message is not None, cross_move
+                wait_for(
+                    lambda: any(
+                        message.get("type") == "LOGICAL_NODES_CHANGED"
+                        and message.get("windowId") == other["winOtherId"]
+                        and message.get("sessionId") == lifecycle["sessionAId"]
+                        and any(entry.get("logicalId") == moved_logical_id for entry in message.get("deleted", []))
+                        for message in client_state(client_b)["filtered"]
+                    ),
+                    timeout=8.0,
+                    message="Old-session client did not receive cross-session move removal delta"
+                )
+                wait_for(
+                    lambda: any(
+                        message.get("type") == "LOGICAL_NODES_CHANGED"
+                        and message.get("windowId") == lifecycle["winId"]
+                        and message.get("sessionId") == lifecycle["sessionBId"]
+                        and (
+                            any(entry.get("logicalId") == moved_logical_id for entry in message.get("moved", []))
+                            or any(entry.get("logicalId") == moved_logical_id for entry in message.get("upserts", []))
+                        )
+                        for message in client_state(client_a)["filtered"]
+                    ),
+                    timeout=8.0,
+                    message="New-session client did not receive cross-session move delta"
+                )
+                evidence["flows"]["crossSessionMoveClients"] = {
+                    "clientA": client_state(client_a),
+                    "clientB": client_state(client_b)
+                }
+                assert all(message.get("windowId") == other["winOtherId"] for message in client_state(client_b)["filtered"]), client_state(client_b)
 
                 assert not [entry for entry in page_logs if entry.get("type") == "pageerror"], page_logs
 

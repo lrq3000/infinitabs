@@ -168,17 +168,43 @@ export class SessionService {
         const numericWindowId = this.#requireWindowId(windowId);
         const normalizedSessionId = this.#requireSessionId(sessionId);
         const existingSession = await this.#requireSession(normalizedSessionId);
-        this.windowToSession[String(numericWindowId)] = normalizedSessionId;
-        await this.#persistWindowToSession();
-        const receipt = await this.repository.updateSessionMeta(normalizedSessionId, { lastBoundWindowId: numericWindowId });
-        if (receipt && typeof receipt === 'object' && receipt.materialized) await receipt.materialized;
-        if (syncLive && !skipLiveSync) await this.#syncLiveWindow(numericWindowId, normalizedSessionId);
-        await this.#notifySessionBound(numericWindowId, normalizedSessionId);
-        if (scheduleShadow) this.bookmarkShadow?.scheduleFlush?.();
-        const boundSession = receipt && typeof receipt === 'object' && receipt.value !== undefined
-            ? receipt.value
-            : (await this.repository.getSession(normalizedSessionId)) ?? existingSession;
-        return boundSession;
+        const key = String(numericWindowId);
+        const hadPreviousBinding = Object.prototype.hasOwnProperty.call(this.windowToSession, key);
+        const previousBinding = hadPreviousBinding ? this.windowToSession[key] : undefined;
+        const previousLastBoundWindow = existingSession.lastBoundWindowId ?? null;
+        this.windowToSession[key] = normalizedSessionId;
+        let metaUpdated = false;
+        try {
+            await this.#persistWindowToSession();
+            const receipt = await this.repository.updateSessionMeta(normalizedSessionId, { lastBoundWindowId: numericWindowId });
+            metaUpdated = true;
+            if (receipt && typeof receipt === 'object' && receipt.materialized) await receipt.materialized;
+            if (syncLive && !skipLiveSync) await this.#syncLiveWindow(numericWindowId, normalizedSessionId);
+            await this.#notifySessionBound(numericWindowId, normalizedSessionId);
+            if (scheduleShadow) this.bookmarkShadow?.scheduleFlush?.();
+            const boundSession = receipt && typeof receipt === 'object' && receipt.value !== undefined
+                ? receipt.value
+                : (await this.repository.getSession(normalizedSessionId)) ?? existingSession;
+            return boundSession;
+        } catch (error) {
+            // Keep binding persistence atomic: a failed storage write or metadata update must not leave the window pointing at the new session.
+            if (hadPreviousBinding) this.windowToSession[key] = previousBinding;
+            else delete this.windowToSession[key];
+            try {
+                await this.#persistWindowToSession();
+            } catch (restoreError) {
+                console.warn('[SessionService] Failed to restore windowToSession after bind failure', restoreError);
+            }
+            if (metaUpdated) {
+                try {
+                    const restoreReceipt = await this.repository.updateSessionMeta(normalizedSessionId, { lastBoundWindowId: previousLastBoundWindow });
+                    if (restoreReceipt && typeof restoreReceipt === 'object' && restoreReceipt.materialized) await restoreReceipt.materialized;
+                } catch (restoreError) {
+                    console.warn('[SessionService] Failed to restore lastBoundWindowId after bind failure', restoreError);
+                }
+            }
+            throw error;
+        }
     }
 
     /** Creates a new UUID logical session (default name "New Session") and optionally binds it to options.windowId or a second-argument windowId. */
@@ -229,35 +255,55 @@ export class SessionService {
         const tabs = Array.isArray(nativeTabs) ? nativeTabs : await this.#queryNativeTabs(numericWindowId);
         const candidateTabs = tabs.filter(tab => tab && tab.id !== undefined && tab.id !== null && !this.#isInternalOrProtectedTab(tab));
         if (candidateTabs.length === 0) return;
-        let logicalByNative = this.#buildNativeToLogicalMap(await this.repository.getLiveLinksForWindow(numericWindowId));
-        const resolveLogicalId = nativeTabId => {
+        let windowLinks = await this.repository.getLiveLinksForWindow(numericWindowId);
+        let logicalByNative = this.#buildNativeToLogicalMap(windowLinks);
+        let windowLinksByNative = this.#buildWindowLinkMap(windowLinks);
+        const resolveLogicalId = async nativeTabId => {
             if (logicalByNative.has(nativeTabId)) return logicalByNative.get(nativeTabId);
             const numericTabId = Number(nativeTabId);
             if (Number.isFinite(numericTabId) && logicalByNative.has(numericTabId)) return logicalByNative.get(numericTabId);
             const liveMap = this.repository.liveByNativeTabId;
+            let candidate = null;
             if (liveMap && typeof liveMap.get === 'function') {
                 const direct = liveMap.get(nativeTabId);
-                if (direct !== undefined && direct !== null) return direct;
-                const asString = liveMap.get(String(nativeTabId));
-                if (asString !== undefined && asString !== null) return asString;
-                if (Number.isFinite(numericTabId)) {
+                if (direct !== undefined && direct !== null) candidate = direct;
+                if (candidate === null) {
+                    const asString = liveMap.get(String(nativeTabId));
+                    if (asString !== undefined && asString !== null) candidate = asString;
+                }
+                if (candidate === null && Number.isFinite(numericTabId)) {
                     const asNumber = liveMap.get(numericTabId);
-                    if (asNumber !== undefined && asNumber !== null) return asNumber;
+                    if (asNumber !== undefined && asNumber !== null) candidate = asNumber;
                 }
             }
-            return null;
+            if (candidate === null) return null;
+            // The global liveByNativeTabId map is stale-prone: only trust it when the corresponding live link record belongs to this window.
+            const link = await this.#findLiveLinkForNativeTab(nativeTabId, windowLinksByNative);
+            if (!link) return null;
+            const linkWindowId = Number(link.windowId);
+            if (!Number.isFinite(linkWindowId) || linkWindowId !== numericWindowId) return null;
+            return candidate;
         };
-        const hasUnmappedTab = candidateTabs.some(tab => !resolveLogicalId(tab.id));
-        if (hasUnmappedTab) {
+        const resolveAll = async () => {
+            const resolved = [];
+            for (const tab of candidateTabs) resolved.push(await resolveLogicalId(tab.id));
+            return resolved;
+        };
+        let resolvedIds = await resolveAll();
+        if (resolvedIds.some(logicalId => !logicalId)) {
             if (this.liveSync && typeof this.liveSync.syncWindowToSession === 'function') {
                 await this.#syncLiveWindow(numericWindowId, normalizedSessionId);
             }
-            logicalByNative = this.#buildNativeToLogicalMap(await this.repository.getLiveLinksForWindow(numericWindowId));
+            windowLinks = await this.repository.getLiveLinksForWindow(numericWindowId);
+            logicalByNative = this.#buildNativeToLogicalMap(windowLinks);
+            windowLinksByNative = this.#buildWindowLinkMap(windowLinks);
+            resolvedIds = await resolveAll();
         }
         // Resolve every logical record before mutating anything so an unmapped tab fails the whole save with native tabs still open.
         const updates = [];
-        for (const tab of candidateTabs) {
-            const logicalId = resolveLogicalId(tab.id);
+        for (let index = 0; index < candidateTabs.length; index += 1) {
+            const tab = candidateTabs[index];
+            const logicalId = resolvedIds[index];
             if (!logicalId) throw new Error(SAVE_BEFORE_UNLOAD_ERROR);
             const node = await this.repository.getNode(logicalId);
             if (!node) throw new Error(SAVE_BEFORE_UNLOAD_ERROR);
@@ -273,8 +319,8 @@ export class SessionService {
 
     /**
      * Switches a window to another logical session under a per-window non-overlapping lock.
-     * Safety invariant: a temporary protected bridge tab ({ windowId, url: bridgeUrl || 'about:blank', active: true }) is created before unmounting any source tab so a window can never drop to zero native tabs and be destroyed by Chrome.
-     * The bridge tab is excluded from logical import through protectedBridgeTabIds and options.excludeNativeTabIds, then removed only after the target logical tab has mounted successfully (kept open if the target session is empty so the window survives).
+     * Safety invariant: a temporary protected bridge tab ({ windowId, url: explicit bridgeUrl or chrome.runtime.getURL('mru/popup.html?bridge=workspace'), active: true }) is created before unmounting any source tab so a window can never drop to zero native tabs and be destroyed by Chrome. The default internal extension URL is excluded by LiveTabSync internal-tab classification even if tabs.onCreated races before addProtectedTabId.
+     * The bridge tab is excluded from logical import through protectedBridgeTabIds and options.excludeNativeTabIds, then removed only after the target logical tab has mounted successfully (kept open if the target session is empty so the window survives). On rejection after bridge creation, failure cleanup closes and releases the bridge when other tabs keep the window alive, or keeps it open only while protected in both protectedBridgeTabIds and liveSync, restoring the prior window binding and target metadata.
      */
     async switchSession(windowId, targetSessionId, { mountTarget = true, bridgeUrl = null } = {}) {
         const numericWindowId = this.#requireWindowId(windowId);
@@ -284,8 +330,14 @@ export class SessionService {
         }
         this.switchingWindows.add(numericWindowId);
         try {
-            await this.#requireSession(normalizedTargetId);
+            const targetSession = await this.#requireSession(normalizedTargetId);
+            const previousTargetLastBoundWindow = targetSession.lastBoundWindowId ?? null;
             const sourceSessionId = this.getWindowSession(numericWindowId);
+            const numericKey = String(numericWindowId);
+            const previousBindingSnapshot = {
+                has: Object.prototype.hasOwnProperty.call(this.windowToSession, numericKey),
+                value: Object.prototype.hasOwnProperty.call(this.windowToSession, numericKey) ? this.windowToSession[numericKey] : undefined
+            };
             const sameSession = sourceSessionId !== null && String(sourceSessionId) === normalizedTargetId;
             if (sameSession) {
                 let mountedLogicalId = null;
@@ -311,68 +363,112 @@ export class SessionService {
                 };
             }
             const nativeTabs = await this.#queryNativeTabs(numericWindowId);
-            // Save all non-internal live tabs durably before creating a bridge or closing any native tab; a failure here leaves the window untouched.
-            await this.saveTabsBeforeUnloading(numericWindowId, sourceSessionId ?? normalizedTargetId, nativeTabs);
-            const linksAfterSave = await this.repository.getLiveLinksForWindow(numericWindowId);
             const normalizeNativeId = id => {
                 const numeric = Number(id);
                 return Number.isFinite(numeric) ? numeric : id;
             };
-            const nonInternalTabIds = new Set();
-            for (const tab of nativeTabs) {
-                if (tab && tab.id !== undefined && tab.id !== null && !this.#isInternalOrProtectedTab(tab)) nonInternalTabIds.add(normalizeNativeId(tab.id));
-            }
+            const nonInternalTabs = nativeTabs.filter(tab => tab
+                && tab.id !== undefined
+                && tab.id !== null
+                && !this.#isInternalOrProtectedTab(tab));
             const logicalIdsToUnmount = [];
-            const seenLogicalIds = new Set();
-            for (const link of linksAfterSave) {
-                if (!nonInternalTabIds.has(normalizeNativeId(link.nativeTabId))) continue;
-                if (!seenLogicalIds.has(link.logicalId)) {
-                    seenLogicalIds.add(link.logicalId);
-                    logicalIdsToUnmount.push(link.logicalId);
+            const unboundNativeTabIdsToClose = [];
+            if (sourceSessionId !== null) {
+                // Save all non-internal live tabs durably before creating a bridge or closing any native tab; a failure here leaves the window untouched.
+                await this.saveTabsBeforeUnloading(numericWindowId, sourceSessionId, nativeTabs);
+                const linksAfterSave = await this.repository.getLiveLinksForWindow(numericWindowId);
+                const nonInternalTabIds = new Set(nonInternalTabs.map(tab => normalizeNativeId(tab.id)));
+                const seenLogicalIds = new Set();
+                for (const link of linksAfterSave) {
+                    if (!nonInternalTabIds.has(normalizeNativeId(link.nativeTabId))) continue;
+                    if (!seenLogicalIds.has(link.logicalId)) {
+                        seenLogicalIds.add(link.logicalId);
+                        logicalIdsToUnmount.push(link.logicalId);
+                    }
                 }
+            } else {
+                // Unbound source windows have no source session to checkpoint. Close old native tabs directly after bridge protection
+                // and never import their URLs into the target session (no syncWindowToSession(targetSessionId) call).
+                for (const tab of nonInternalTabs) unboundNativeTabIdsToClose.push(tab.id);
+            }
+            if (logicalIdsToUnmount.length > 0 && (!this.liveSync || typeof this.liveSync.unmountLogicalIds !== 'function')) {
+                throw makeCodedError('LIVE_SYNC_UNMOUNT_UNAVAILABLE', `liveSync.unmountLogicalIds is required to unmount ${logicalIdsToUnmount.length} logical tab(s)`);
             }
             let bridgeTab = null;
             let bridgeTabId = null;
-            if (logicalIdsToUnmount.length > 0) {
-                bridgeTab = await this.#createBridgeTab(numericWindowId, bridgeUrl || 'about:blank');
+            if (logicalIdsToUnmount.length > 0 || unboundNativeTabIdsToClose.length > 0) {
+                // Default to an internal extension URL so a racing tabs.onCreated observer classifies the bridge as internal before addProtectedTabId runs.
+                bridgeTab = await this.#createBridgeTab(numericWindowId, this.#resolveBridgeUrl(bridgeUrl));
                 bridgeTabId = bridgeTab.id;
             }
-            let unmountResult = null;
-            if (logicalIdsToUnmount.length > 0 && this.liveSync && typeof this.liveSync.unmountLogicalIds === 'function') {
-                unmountResult = await this.liveSync.unmountLogicalIds(logicalIdsToUnmount);
-                const failedIds = Array.isArray(unmountResult?.failedIds) ? unmountResult.failedIds : [];
-                if (failedIds.length > 0) {
-                    // Abort before changing the session binding; bridge cleanup is best effort because source tabs may still exist.
-                    if (bridgeTabId !== null) await this.#closeBridgeTabIfWindowSafe(numericWindowId, bridgeTabId);
-                    throw makeCodedError('UNMOUNT_FAILED', `Failed to unmount ${failedIds.length} logical tab(s) before switching session`);
+            let bindingChanged = false;
+            try {
+                let unmountResult = null;
+                if (logicalIdsToUnmount.length > 0) {
+                    unmountResult = await this.liveSync.unmountLogicalIds(logicalIdsToUnmount);
+                    const failedIds = Array.isArray(unmountResult?.failedIds) ? unmountResult.failedIds : [];
+                    if (failedIds.length > 0) {
+                        throw makeCodedError('UNMOUNT_FAILED', `Failed to unmount ${failedIds.length} logical tab(s) before switching session`);
+                    }
+                } else if (unboundNativeTabIdsToClose.length > 0) {
+                    for (const tabId of unboundNativeTabIdsToClose) {
+                        try {
+                            await this.chrome.tabs.remove(tabId);
+                        } catch (removeError) {
+                            let exists = true;
+                            try {
+                                if (this.chrome?.tabs?.get) await this.chrome.tabs.get(tabId);
+                                else exists = false;
+                            } catch {
+                                exists = false;
+                            }
+                            if (exists) throw removeError;
+                        }
+                    }
                 }
-            }
-            const boundSession = await this.bindWindowToSession(numericWindowId, normalizedTargetId, { syncLive: false, scheduleShadow: false });
-            const candidate = await this.#resolveMountCandidate(boundSession);
-            let mountedLogicalId = null;
-            if (candidate && mountTarget) {
-                if (this.liveSync && typeof this.liveSync.focusOrMountLogicalTab === 'function') {
-                    await this.liveSync.focusOrMountLogicalTab(numericWindowId, candidate.logicalId);
-                    mountedLogicalId = candidate.logicalId;
+                const boundSession = await this.bindWindowToSession(numericWindowId, normalizedTargetId, { syncLive: false, scheduleShadow: false });
+                bindingChanged = true;
+                const candidate = await this.#resolveMountCandidate(boundSession);
+                let mountedLogicalId = null;
+                if (candidate && mountTarget) {
+                    if (this.liveSync && typeof this.liveSync.focusOrMountLogicalTab === 'function') {
+                        await this.liveSync.focusOrMountLogicalTab(numericWindowId, candidate.logicalId);
+                        mountedLogicalId = candidate.logicalId;
+                    }
                 }
+                let bridgeClosed = false;
+                if (bridgeTabId !== null && mountedLogicalId !== null) {
+                    bridgeClosed = await this.#closeBridgeTab(bridgeTabId);
+                }
+                // If mountedLogicalId is null (empty target or mountTarget=false), the protected bridge tab intentionally remains as the window's live tab so Chrome does not close the window.
+                this.bookmarkShadow?.scheduleFlush?.();
+                return {
+                    windowId: numericWindowId,
+                    sessionId: normalizedTargetId,
+                    previousSessionId: sourceSessionId,
+                    mountedLogicalId,
+                    unmountedLogicalIds: logicalIdsToUnmount,
+                    unmountResult,
+                    bridgeTabId,
+                    bridgeClosed,
+                    unchanged: false
+                };
+            } catch (error) {
+                if (bindingChanged) {
+                    await this.#restoreBindingAfterFailedSwitch(numericWindowId, previousBindingSnapshot, normalizedTargetId, previousTargetLastBoundWindow);
+                } else {
+                    await this.#ensureBindingRestoredIfDiverged(numericWindowId, previousBindingSnapshot);
+                }
+                if (bridgeTabId !== null) {
+                    try {
+                        await this.#cleanupBridgeTabAfterSwitchFailure(numericWindowId, bridgeTabId);
+                    } catch (cleanupError) {
+                        console.warn(`[SessionService] Bridge cleanup after failed switch did not complete for tab ${bridgeTabId}`, cleanupError);
+                        this.#ensureBridgeProtection(bridgeTabId);
+                    }
+                }
+                throw error;
             }
-            let bridgeClosed = false;
-            if (bridgeTabId !== null && mountedLogicalId !== null) {
-                bridgeClosed = await this.#closeBridgeTab(bridgeTabId);
-            }
-            // If mountedLogicalId is null (empty target or mountTarget=false), the protected bridge tab intentionally remains as the window's live tab so Chrome does not close the window.
-            this.bookmarkShadow?.scheduleFlush?.();
-            return {
-                windowId: numericWindowId,
-                sessionId: normalizedTargetId,
-                previousSessionId: sourceSessionId,
-                mountedLogicalId,
-                unmountedLogicalIds: logicalIdsToUnmount,
-                unmountResult,
-                bridgeTabId,
-                bridgeClosed,
-                unchanged: false
-            };
         } finally {
             this.switchingWindows.delete(numericWindowId);
         }
@@ -429,17 +525,30 @@ export class SessionService {
     async isWorkspaceTrivial(snapshot) {
         if (!snapshot || !Array.isArray(snapshot.sessions) || snapshot.sessions.length === 0) return true;
         if (snapshot.sessions.length !== 1) return false;
-        const sessionId = snapshot.sessions[0]?.sessionId;
-        if (!sessionId) return true;
-        const session = await this.repository.getSession(sessionId);
+        const rawSessionId = snapshot.sessions[0]?.sessionId;
+        if (rawSessionId === undefined || rawSessionId === null || rawSessionId === '') return true;
+        const sessionId = String(rawSessionId);
+        let session;
+        try {
+            session = await this.repository.getSession(sessionId);
+        } catch (error) {
+            // Invalid or non-string identifiers can surface as repository type errors; treat them as missing sessions.
+            if (error instanceof TypeError) return true;
+            throw error;
+        }
         if (!session) return true;
         const logicalTabCount = Number.isSafeInteger(session.logicalTabCount) ? session.logicalTabCount : 0;
         if (logicalTabCount > 1) return false;
         if (logicalTabCount === 0) return true;
-        const firstItem = await this.repository.getFirstContainerItem(sessionId);
-        let candidate = firstItem;
-        if (firstItem && firstItem.kind === 'group') {
-            candidate = await this.repository.getFirstContainerItem(firstItem.logicalId);
+        // A single tab may be nested under several groups; descend first children with a bounded depth guard so one non-blank tab is still inspected.
+        const MAX_GROUP_DESCENT = 50;
+        const visited = new Set();
+        let candidate = await this.repository.getFirstContainerItem(sessionId);
+        let depth = 0;
+        while (candidate && candidate.kind === 'group' && depth < MAX_GROUP_DESCENT && !visited.has(candidate.logicalId)) {
+            visited.add(candidate.logicalId);
+            depth += 1;
+            candidate = await this.repository.getFirstContainerItem(candidate.logicalId);
         }
         if (!candidate || candidate.kind !== 'tab') return true;
         const url = candidate.url;
@@ -466,178 +575,216 @@ export class SessionService {
      * options: { missingSession: 'throw'|'skip' | skipMissingSessions: boolean, closeOldWindows: boolean, closeExisting: boolean, syncLive: boolean, bridgeUrl?: string }.
      */
     async restoreWorkspace(snapshot, options = {}) {
-        if (this.restoringWorkspace) throw new Error('Workspace restoration is already in progress');
-        const snapshotSessions = Array.isArray(snapshot?.sessions) ? snapshot.sessions : [];
-        if (snapshotSessions.length === 0) throw new Error('Workspace contains no sessions');
-        const runtime = this.#getWindowRuntime();
-        const skipRequested = options.skipMissingSessions === true || options.skipMissingSessions === 'skip' || options.skipMissing === true || options.onMissing === 'skip';
-        const missingPolicy = options.missingSession ?? options.missingSessions ?? options.onMissing ?? (skipRequested ? 'skip' : 'throw');
-        const skippedSessionIds = [];
-        const validated = [];
-        for (const sessionInfo of snapshotSessions) {
-            const sessionId = sessionInfo?.sessionId;
-            if (!sessionId) {
-                if (missingPolicy === 'skip') {
-                    skippedSessionIds.push(null);
-                    continue;
-                }
-                throw makeCodedError('SESSION_NOT_FOUND', 'Workspace session entry is missing sessionId');
-            }
-            const normalizedSessionId = this.#requireSessionId(sessionId);
-            const session = await this.repository.getSession(normalizedSessionId);
-            if (!session) {
-                if (missingPolicy === 'skip') {
-                    skippedSessionIds.push(normalizedSessionId);
-                    continue;
-                }
-                throw makeCodedError('SESSION_NOT_FOUND', `Session not found: ${normalizedSessionId}`);
-            }
-            validated.push({ sessionInfo, session });
-        }
-        if (validated.length === 0) {
-            // Nothing to restore; leave every existing window and binding untouched.
-            return { restored: [], skippedSessionIds, closedWindowIds: [], rolledBack: false };
-        }
+        if (this.restoringWorkspace) throw makeCodedError('WORKSPACE_RESTORE_IN_PROGRESS', 'Workspace restoration is already in progress');
+        // Set the re-entrancy flag synchronously before any await so concurrent restores cannot both pass validation and race window creation.
         this.restoringWorkspace = true;
-        if (this.workspaceUpdateTimer !== null) {
-            this.timers.clearTimeout(this.workspaceUpdateTimer);
-            this.workspaceUpdateTimer = null;
-        }
-        const previousWindowToSession = { ...this.windowToSession };
-        const replacements = [];
-        const closedWindowIds = [];
-        let oldWindows = [];
-        let existingIds = new Set();
         try {
-            oldWindows = (await runtime.getAll()) ?? [];
-            existingIds = new Set(oldWindows.map(win => win?.id));
-            for (const { sessionInfo, session } of validated) {
-                const createData = { state: sessionInfo.state || 'normal' };
-                if (createData.state !== 'maximized' && createData.state !== 'minimized' && createData.state !== 'fullscreen') {
-                    if (sessionInfo.top !== undefined) createData.top = sessionInfo.top;
-                    if (sessionInfo.left !== undefined) createData.left = sessionInfo.left;
-                    if (sessionInfo.width !== undefined) createData.width = sessionInfo.width;
-                    if (sessionInfo.height !== undefined) createData.height = sessionInfo.height;
+            const snapshotSessions = Array.isArray(snapshot?.sessions) ? snapshot.sessions : [];
+            if (snapshotSessions.length === 0) throw new Error('Workspace contains no sessions');
+            const runtime = this.#getWindowRuntime();
+            const skipRequested = options.skipMissingSessions === true || options.skipMissingSessions === 'skip' || options.skipMissing === true || options.onMissing === 'skip';
+            const missingPolicy = options.missingSession ?? options.missingSessions ?? options.onMissing ?? (skipRequested ? 'skip' : 'throw');
+            const skippedSessionIds = [];
+            const validated = [];
+            for (const sessionInfo of snapshotSessions) {
+                const sessionId = sessionInfo?.sessionId;
+                if (!sessionId) {
+                    if (missingPolicy === 'skip') {
+                        skippedSessionIds.push(null);
+                        continue;
+                    }
+                    throw makeCodedError('SESSION_NOT_FOUND', 'Workspace session entry is missing sessionId');
                 }
-                const explicitBridgeUrl = options.bridgeUrl ?? sessionInfo.bridgeUrl ?? null;
-                if (explicitBridgeUrl) createData.url = explicitBridgeUrl;
-                const win = await runtime.create(createData);
-                if (!win || !Number.isSafeInteger(win.id)) throw new Error('Window creation failed during workspace restore');
-                const initialTabId = Array.isArray(win.tabs) && win.tabs[0] && Number.isSafeInteger(win.tabs[0].id) ? win.tabs[0].id : null;
-                const replacement = {
-                    sessionId: session.sessionId,
-                    originalWindowId: Number.isSafeInteger(sessionInfo.windowId) ? sessionInfo.windowId : null,
-                    windowId: win.id,
-                    initialTabId,
-                    previousBinding: Object.prototype.hasOwnProperty.call(previousWindowToSession, String(win.id)) ? previousWindowToSession[String(win.id)] : null,
-                    mountedLogicalId: null
-                };
-                replacements.push(replacement);
-                if (createData.state === 'maximized' && win.state !== 'maximized' && typeof runtime.update === 'function') {
-                    await runtime.update(win.id, { state: 'maximized' });
+                const normalizedSessionId = this.#requireSessionId(sessionId);
+                const session = await this.repository.getSession(normalizedSessionId);
+                if (!session) {
+                    if (missingPolicy === 'skip') {
+                        skippedSessionIds.push(normalizedSessionId);
+                        continue;
+                    }
+                    throw makeCodedError('SESSION_NOT_FOUND', `Session not found: ${normalizedSessionId}`);
                 }
-                const hasFocusMount = typeof this.liveSync?.focusOrMountLogicalTab === 'function';
-                // Explicit mount hook skips initial native-tab import so a fresh blank/tab never becomes a logical record; without it bindWindowToSession performs the initial live sync import.
-                await this.bindWindowToSession(win.id, session.sessionId, { syncLive: !hasFocusMount && options.syncLive !== false, scheduleShadow: false });
-                if (hasFocusMount) {
-                    const candidate = await this.#resolveMountCandidate(session);
-                    if (candidate) {
-                        await this.liveSync.focusOrMountLogicalTab(win.id, candidate.logicalId);
-                        replacement.mountedLogicalId = candidate.logicalId;
-                        if (replacement.initialTabId !== null) {
-                            const tabIds = await this.#queryTabIdsForWindow(win.id);
-                            if (tabIds.length > 1 && tabIds.includes(replacement.initialTabId)) {
-                                try {
-                                    await this.chrome.tabs.remove(replacement.initialTabId);
-                                    replacement.initialTabId = null;
-                                } catch (error) {
-                                    console.warn(`[SessionService] Failed to close initial restore tab ${replacement.initialTabId}`, error);
+                validated.push({ sessionInfo, session });
+            }
+            if (validated.length === 0) {
+                // Nothing to restore; leave every existing window and binding untouched.
+                return { restored: [], skippedSessionIds, closedWindowIds: [], rolledBack: false };
+            }
+            let workspaceTimerCleared = false;
+            if (this.workspaceUpdateTimer !== null) {
+                this.timers.clearTimeout(this.workspaceUpdateTimer);
+                this.workspaceUpdateTimer = null;
+                workspaceTimerCleared = true;
+            }
+            const previousWindowToSession = { ...this.windowToSession };
+            const replacements = [];
+            const closedWindowIds = [];
+            let oldWindows = [];
+            let existingIds = new Set();
+            try {
+                oldWindows = (await runtime.getAll()) ?? [];
+                existingIds = new Set(oldWindows.map(win => win?.id));
+                for (const { sessionInfo, session } of validated) {
+                    const createData = { state: sessionInfo.state || 'normal' };
+                    if (createData.state !== 'maximized' && createData.state !== 'minimized' && createData.state !== 'fullscreen') {
+                        if (sessionInfo.top !== undefined) createData.top = sessionInfo.top;
+                        if (sessionInfo.left !== undefined) createData.left = sessionInfo.left;
+                        if (sessionInfo.width !== undefined) createData.width = sessionInfo.width;
+                        if (sessionInfo.height !== undefined) createData.height = sessionInfo.height;
+                    }
+                    const explicitBridgeUrl = options.bridgeUrl ?? sessionInfo.bridgeUrl ?? null;
+                    if (explicitBridgeUrl) createData.url = explicitBridgeUrl;
+                    const win = await runtime.create(createData);
+                    if (!win || !Number.isSafeInteger(win.id)) throw new Error('Window creation failed during workspace restore');
+                    const initialTabId = Array.isArray(win.tabs) && win.tabs[0] && Number.isSafeInteger(win.tabs[0].id) ? win.tabs[0].id : null;
+                    const replacement = {
+                        sessionId: session.sessionId,
+                        sessionInfo: clone(sessionInfo),
+                        originalWindowId: Number.isSafeInteger(sessionInfo.windowId) ? sessionInfo.windowId : null,
+                        windowId: win.id,
+                        initialTabId,
+                        previousBinding: Object.prototype.hasOwnProperty.call(previousWindowToSession, String(win.id)) ? previousWindowToSession[String(win.id)] : null,
+                        previousLastBoundWindow: session.lastBoundWindowId ?? null,
+                        bound: false,
+                        mountedLogicalId: null
+                    };
+                    replacements.push(replacement);
+                    if (createData.state === 'maximized' && win.state !== 'maximized' && typeof runtime.update === 'function') {
+                        await runtime.update(win.id, { state: 'maximized' });
+                    }
+                    const hasFocusMount = typeof this.liveSync?.focusOrMountLogicalTab === 'function';
+                    // Explicit mount hook skips initial native-tab import so a fresh blank/tab never becomes a logical record; without it bindWindowToSession performs the initial live sync import.
+                    await this.bindWindowToSession(win.id, session.sessionId, { syncLive: !hasFocusMount && options.syncLive !== false, scheduleShadow: false });
+                    replacement.bound = true;
+                    if (hasFocusMount) {
+                        const candidate = await this.#resolveMountCandidate(session);
+                        if (candidate) {
+                            await this.liveSync.focusOrMountLogicalTab(win.id, candidate.logicalId);
+                            replacement.mountedLogicalId = candidate.logicalId;
+                            if (replacement.initialTabId !== null) {
+                                const tabIds = await this.#queryTabIdsForWindow(win.id);
+                                if (tabIds.length > 1 && tabIds.includes(replacement.initialTabId)) {
+                                    try {
+                                        await this.chrome.tabs.remove(replacement.initialTabId);
+                                        replacement.initialTabId = null;
+                                    } catch (error) {
+                                        console.warn(`[SessionService] Failed to close initial restore tab ${replacement.initialTabId}`, error);
+                                    }
                                 }
                             }
                         }
                     }
+                    if (typeof runtime.focus === 'function') await runtime.focus(win.id);
                 }
-                if (typeof runtime.focus === 'function') await runtime.focus(win.id);
-            }
-            // Close originals only after every replacement window was created, bound, and mounted without error.
-            if (options.closeOldWindows !== false && options.closeExisting !== false && options.closeExistingWindows !== false) {
-                for (const win of oldWindows) {
-                    if (!win || !Number.isSafeInteger(win.id)) continue;
-                    if (win.type !== undefined && win.type !== 'normal' && win.type !== 'popup') continue;
-                    if (replacements.some(replacement => replacement.windowId === win.id)) continue;
-                    try {
-                        await runtime.remove(win.id);
-                        closedWindowIds.push(win.id);
-                    } catch (error) {
-                        let survives = true;
+                // Close originals only after every replacement window was created, bound, and mounted without error.
+                if (options.closeOldWindows !== false && options.closeExisting !== false && options.closeExistingWindows !== false) {
+                    for (const win of oldWindows) {
+                        if (!win || !Number.isSafeInteger(win.id)) continue;
+                        if (win.type !== undefined && win.type !== 'normal' && win.type !== 'popup') continue;
+                        if (replacements.some(replacement => replacement.windowId === win.id)) continue;
                         try {
-                            const current = (await runtime.getAll()) ?? [];
-                            survives = current.some(candidate => candidate?.id === win.id);
-                        } catch {
-                            survives = true;
+                            await runtime.remove(win.id);
+                            closedWindowIds.push(win.id);
+                        } catch (error) {
+                            let survives = true;
+                            try {
+                                const current = (await runtime.getAll()) ?? [];
+                                survives = current.some(candidate => candidate?.id === win.id);
+                            } catch {
+                                survives = true;
+                            }
+                            if (survives) throw error;
+                            // Removal reported an error but the window is confirmed gone; count it as closed and continue.
+                            closedWindowIds.push(win.id);
                         }
-                        if (survives) throw error;
+                    }
+                    // Drop stale bindings for old windows that were actually closed so snapshots never include destroyed windows.
+                    for (const closedWindowId of closedWindowIds) delete this.windowToSession[String(closedWindowId)];
+                }
+                const restoredAt = this.clock();
+                const restoredSessions = replacements.map(replacement => ({
+                    ...clone(replacement.sessionInfo ?? {}),
+                    sessionId: replacement.sessionId,
+                    windowId: replacement.windowId
+                }));
+                const restoredSnapshot = {
+                    ...clone(snapshot),
+                    timestamp: restoredAt,
+                    sessions: restoredSessions,
+                    windowCount: restoredSessions.length,
+                    sessionCount: restoredSessions.length
+                };
+                this.lastKnownWorkspace = { ...restoredSnapshot, isTrivial: false };
+                this.#appendWorkspaceHistory(this.lastKnownWorkspace);
+                await this.#persistState();
+                this.scheduleWorkspaceUpdate();
+                return {
+                    restored: replacements.map(replacement => ({
+                        sessionId: replacement.sessionId,
+                        windowId: replacement.windowId,
+                        mountedLogicalId: replacement.mountedLogicalId
+                    })),
+                    skippedSessionIds,
+                    closedWindowIds,
+                    rolledBack: false
+                };
+            } catch (error) {
+                // Roll back replacement windows whose original still survives; keep a replacement only if its original window was already closed during the close phase.
+                let survivingIds = new Set();
+                try {
+                    const current = (await runtime.getAll()) ?? [];
+                    survivingIds = new Set(current.map(win => win?.id));
+                } catch {
+                    survivingIds = new Set(existingIds);
+                }
+                const rollbackMap = { ...previousWindowToSession };
+                // Closed old windows must not reappear in the rollback binding map or storage.
+                for (const closedWindowId of closedWindowIds) delete rollbackMap[String(closedWindowId)];
+                for (const replacement of replacements) {
+                    const originalSurvives = replacement.originalWindowId === null
+                        ? true
+                        : (!closedWindowIds.includes(replacement.originalWindowId) && survivingIds.has(replacement.originalWindowId));
+                    if (!originalSurvives) {
+                        rollbackMap[String(replacement.windowId)] = replacement.sessionId;
+                        continue;
+                    }
+                    try {
+                        await runtime.remove(replacement.windowId);
+                    } catch (rollbackError) {
+                        console.warn(`[SessionService] Failed to roll back replacement window ${replacement.windowId}`, rollbackError);
+                    }
+                    if (replacement.previousBinding !== null && replacement.previousBinding !== undefined) {
+                        rollbackMap[String(replacement.windowId)] = replacement.previousBinding;
+                    } else {
+                        delete rollbackMap[String(replacement.windowId)];
                     }
                 }
-                // Drop stale bindings for old windows that were actually closed so snapshots never include destroyed windows.
-                for (const closedWindowId of closedWindowIds) delete this.windowToSession[String(closedWindowId)];
-            }
-            const restoredAt = this.clock();
-            const restoredSnapshot = {
-                ...clone(snapshot),
-                timestamp: restoredAt,
-                sessions: snapshotSessions.map(entry => ({ ...entry })),
-                windowCount: snapshotSessions.length,
-                sessionCount: snapshotSessions.length
-            };
-            this.lastKnownWorkspace = { ...restoredSnapshot, isTrivial: false };
-            this.#appendWorkspaceHistory(this.lastKnownWorkspace);
-            await this.#persistState();
-            this.scheduleWorkspaceUpdate();
-            return {
-                restored: replacements.map(replacement => ({
-                    sessionId: replacement.sessionId,
-                    windowId: replacement.windowId,
-                    mountedLogicalId: replacement.mountedLogicalId
-                })),
-                skippedSessionIds,
-                closedWindowIds,
-                rolledBack: false
-            };
-        } catch (error) {
-            // Roll back replacement windows whose original still survives; keep a replacement only if its original window was already closed during the close phase.
-            let survivingIds = new Set();
-            try {
-                const current = (await runtime.getAll()) ?? [];
-                survivingIds = new Set(current.map(win => win?.id));
-            } catch {
-                survivingIds = new Set(existingIds);
-            }
-            const rollbackMap = { ...previousWindowToSession };
-            for (const replacement of replacements) {
-                const originalSurvives = replacement.originalWindowId === null ? true : survivingIds.has(replacement.originalWindowId);
-                if (!originalSurvives) {
-                    rollbackMap[String(replacement.windowId)] = replacement.sessionId;
-                    continue;
-                }
+                this.windowToSession = rollbackMap;
                 try {
-                    await runtime.remove(replacement.windowId);
-                } catch (rollbackError) {
-                    console.warn(`[SessionService] Failed to roll back replacement window ${replacement.windowId}`, rollbackError);
+                    await this.#persistState();
+                } catch (persistError) {
+                    console.error('[SessionService] Failed to persist rollback state after workspace restore failure', persistError);
                 }
-                if (replacement.previousBinding !== null && replacement.previousBinding !== undefined) {
-                    rollbackMap[String(replacement.windowId)] = replacement.previousBinding;
-                } else {
-                    delete rollbackMap[String(replacement.windowId)];
+                // Restore lastBoundWindowId for every session bound during restore so no session points at a closed or rolled-back replacement window.
+                for (const replacement of replacements) {
+                    if (!replacement.bound) continue;
+                    const previousWindowId = replacement.previousLastBoundWindow ?? null;
+                    let restoredLastBoundWindowId = null;
+                    if (previousWindowId !== null) {
+                        const stillAlive = !closedWindowIds.includes(previousWindowId) && survivingIds.has(previousWindowId);
+                        restoredLastBoundWindowId = stillAlive ? previousWindowId : null;
+                    }
+                    try {
+                        const metaReceipt = await this.repository.updateSessionMeta(replacement.sessionId, { lastBoundWindowId: restoredLastBoundWindowId });
+                        if (metaReceipt && typeof metaReceipt === 'object' && metaReceipt.materialized) await metaReceipt.materialized;
+                    } catch (metaError) {
+                        console.warn(`[SessionService] Failed to restore lastBoundWindowId for session ${replacement.sessionId} after workspace restore failure`, metaError);
+                    }
                 }
+                // Never silently lose a previously pending workspace tracking timer when a restore fails and rolls back.
+                if (workspaceTimerCleared) this.scheduleWorkspaceUpdate();
+                throw error;
             }
-            this.windowToSession = rollbackMap;
-            try {
-                await this.#persistState();
-            } catch (persistError) {
-                console.error('[SessionService] Failed to persist rollback state after workspace restore failure', persistError);
-            }
-            throw error;
         } finally {
             this.restoringWorkspace = false;
         }
@@ -722,6 +869,68 @@ export class SessionService {
         return map;
     }
 
+    #buildWindowLinkMap(links) {
+        // Indexes this window's live-link records by native id so fallback resolution can verify the link belongs to the current window in O(1).
+        const map = new Map();
+        for (const link of Array.isArray(links) ? links : []) {
+            if (!link || link.nativeTabId === undefined || link.nativeTabId === null) continue;
+            const key = Number(link.nativeTabId);
+            map.set(Number.isFinite(key) ? key : link.nativeTabId, link);
+            map.set(String(link.nativeTabId), link);
+        }
+        return map;
+    }
+
+    #lookupStoreLiveLink(nativeTabId) {
+        const store = this.repository?.store;
+        if (!store || typeof store !== 'object') return null;
+        const container = store.liveLinks;
+        if (!container) return null;
+        const numeric = Number(nativeTabId);
+        const keys = [nativeTabId, Number.isFinite(numeric) ? numeric : nativeTabId, String(nativeTabId)];
+        if (container instanceof Map) {
+            for (const key of keys) {
+                if (container.has(key)) return container.get(key);
+            }
+            return null;
+        }
+        if (typeof container === 'object') {
+            for (const key of keys) {
+                const stringKey = String(key);
+                if (Object.prototype.hasOwnProperty.call(container, stringKey)) return container[stringKey];
+            }
+        }
+        return null;
+    }
+
+    async #findLiveLinkForNativeTab(nativeTabId, windowLinksByNative) {
+        let record = this.#lookupStoreLiveLink(nativeTabId);
+        if (!record) {
+            const store = this.repository?.store;
+            if (store && typeof store.read === 'function') {
+                const numeric = Number(nativeTabId);
+                const keys = [...new Set([Number.isFinite(numeric) ? numeric : nativeTabId, String(nativeTabId), nativeTabId])];
+                for (const key of keys) {
+                    try {
+                        const found = await store.read('liveLinks', key);
+                        if (found) {
+                            record = found;
+                            break;
+                        }
+                    } catch {
+                        // Some drivers use a different key encoding; try the alternative key shapes before falling back.
+                    }
+                }
+            }
+        }
+        if (record) return record;
+        const numeric = Number(nativeTabId);
+        if (windowLinksByNative.has(nativeTabId)) return windowLinksByNative.get(nativeTabId);
+        if (Number.isFinite(numeric) && windowLinksByNative.has(numeric)) return windowLinksByNative.get(numeric);
+        if (windowLinksByNative.has(String(nativeTabId))) return windowLinksByNative.get(String(nativeTabId));
+        return null;
+    }
+
     #isInternalOrProtectedTab(tab) {
         if (!tab || typeof tab !== 'object') return true;
         if (this.protectedBridgeTabIds.has(tab.id)) return true;
@@ -790,16 +999,44 @@ export class SessionService {
         return first && first.kind === 'tab' ? first : null;
     }
 
+    #resolveBridgeUrl(explicitBridgeUrl) {
+        if (typeof explicitBridgeUrl === 'string' && explicitBridgeUrl.length > 0) return explicitBridgeUrl;
+        try {
+            if (this.chrome?.runtime && typeof this.chrome.runtime.getURL === 'function') {
+                const internalUrl = this.chrome.runtime.getURL('mru/popup.html?bridge=workspace');
+                if (typeof internalUrl === 'string' && internalUrl.length > 0) return internalUrl;
+            }
+        } catch (error) {
+            console.warn('[SessionService] Failed to resolve internal bridge URL; falling back to about:blank', error);
+        }
+        return 'about:blank';
+    }
+
+    /** Keeps both protection trackers in sync whenever a bridge tab must remain alive. */
+    #ensureBridgeProtection(tabId) {
+        this.protectedBridgeTabIds.add(tabId);
+        try {
+            this.liveSync?.addProtectedTabId?.(tabId);
+        } catch (error) {
+            console.warn('[SessionService] liveSync.addProtectedTabId hook failed', error);
+        }
+    }
+
+    /** Releases both protection trackers whenever a bridge tab closes or is confirmed gone. */
+    #releaseBridgeProtection(tabId) {
+        this.protectedBridgeTabIds.delete(tabId);
+        try {
+            this.liveSync?.removeProtectedTabId?.(tabId);
+        } catch (error) {
+            console.warn('[SessionService] liveSync.removeProtectedTabId hook failed', error);
+        }
+    }
+
     async #createBridgeTab(windowId, url) {
         if (!this.chrome?.tabs?.create) throw new Error('Cannot create session-switch bridge tab: chrome.tabs.create unavailable');
         const tab = await this.chrome.tabs.create({ windowId, url, active: true });
         if (!tab || !Number.isSafeInteger(tab.id)) throw new Error('Cannot create session-switch bridge tab');
-        this.protectedBridgeTabIds.add(tab.id);
-        try {
-            this.liveSync?.addProtectedTabId?.(tab.id);
-        } catch (error) {
-            console.warn('[SessionService] liveSync.addProtectedTabId hook failed', error);
-        }
+        this.#ensureBridgeProtection(tab.id);
         return tab;
     }
 
@@ -807,15 +1044,10 @@ export class SessionService {
         if (tabId === null || tabId === undefined) return false;
         try {
             await this.chrome.tabs.remove(tabId);
-            this.protectedBridgeTabIds.delete(tabId);
-            try {
-                this.liveSync?.removeProtectedTabId?.(tabId);
-            } catch (error) {
-                console.warn('[SessionService] liveSync.removeProtectedTabId hook failed', error);
-            }
+            this.#releaseBridgeProtection(tabId);
             return true;
         } catch (error) {
-            // If the bridge tab no longer exists, release protection; otherwise keep it protected and report the failure.
+            // If the bridge tab no longer exists, release protection in both trackers; otherwise keep it protected and report the failure.
             try {
                 if (this.chrome?.tabs?.get) {
                     await this.chrome.tabs.get(tabId);
@@ -823,7 +1055,7 @@ export class SessionService {
                     throw error;
                 }
             } catch {
-                this.protectedBridgeTabIds.delete(tabId);
+                this.#releaseBridgeProtection(tabId);
                 return true;
             }
             console.warn(`[SessionService] Unable to close bridge tab ${tabId}`, error);
@@ -831,14 +1063,62 @@ export class SessionService {
         }
     }
 
-    async #closeBridgeTabIfWindowSafe(windowId, bridgeTabId) {
+    async #cleanupBridgeTabAfterSwitchFailure(windowId, bridgeTabId) {
+        let tabs;
         try {
-            const tabIds = await this.#queryTabIdsForWindow(windowId);
-            if (tabIds.some(id => id !== bridgeTabId)) return await this.#closeBridgeTab(bridgeTabId);
+            tabs = await this.#queryNativeTabs(windowId);
         } catch (error) {
             console.warn('[SessionService] Failed to inspect window before bridge cleanup', error);
+            this.#ensureBridgeProtection(bridgeTabId);
+            return false;
         }
+        const tabIds = tabs.map(tab => tab?.id).filter(id => id !== undefined && id !== null);
+        const bridgePresent = tabIds.some(id => Number(id) === Number(bridgeTabId));
+        if (!bridgePresent) {
+            // Bridge tab already vanished (or the window was destroyed); release stale protection in both sets.
+            this.#releaseBridgeProtection(bridgeTabId);
+            return true;
+        }
+        const hasOtherNativeTab = tabIds.some(id => Number(id) !== Number(bridgeTabId));
+        if (hasOtherNativeTab) {
+            // Source or other native tabs keep the window alive, so closing the bridge cannot drop the window to zero tabs.
+            return this.#closeBridgeTab(bridgeTabId);
+        }
+        // Source tabs were already unmounted and the bridge is now the last native tab: leave it open only while fully protected.
+        this.#ensureBridgeProtection(bridgeTabId);
         return false;
+    }
+
+    async #restoreBindingAfterFailedSwitch(windowId, previousBindingSnapshot, targetSessionId, previousTargetLastBoundWindow) {
+        const key = String(windowId);
+        if (previousBindingSnapshot.has) this.windowToSession[key] = previousBindingSnapshot.value;
+        else delete this.windowToSession[key];
+        try {
+            await this.#persistWindowToSession();
+        } catch (error) {
+            console.error('[SessionService] Failed to persist restored window binding after switch failure', error);
+        }
+        try {
+            const receipt = await this.repository.updateSessionMeta(targetSessionId, { lastBoundWindowId: previousTargetLastBoundWindow });
+            if (receipt && typeof receipt === 'object' && receipt.materialized) await receipt.materialized;
+        } catch (error) {
+            console.warn('[SessionService] Failed to restore target lastBoundWindowId after switch failure', error);
+        }
+    }
+
+    async #ensureBindingRestoredIfDiverged(windowId, previousBindingSnapshot) {
+        const key = String(windowId);
+        const hasCurrent = Object.prototype.hasOwnProperty.call(this.windowToSession, key);
+        const currentValue = hasCurrent ? this.windowToSession[key] : undefined;
+        const same = hasCurrent === previousBindingSnapshot.has && (!hasCurrent || currentValue === previousBindingSnapshot.value);
+        if (same) return;
+        if (previousBindingSnapshot.has) this.windowToSession[key] = previousBindingSnapshot.value;
+        else delete this.windowToSession[key];
+        try {
+            await this.#persistWindowToSession();
+        } catch (error) {
+            console.error('[SessionService] Failed to persist restored window binding after switch failure', error);
+        }
     }
 
     #getWindowRuntime() {

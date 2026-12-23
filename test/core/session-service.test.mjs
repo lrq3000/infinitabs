@@ -695,11 +695,13 @@ test('switchSession serializes per-window switches, protects a bridge tab, mount
     assert.deepEqual(bridgeStub.boundCalls.at(-1), [win.id, sessionB.sessionId]);
     assert.ok(service.bookmarkShadow.scheduleFlushCount > shadowBefore);
 
-    // Bridge protected before unmount: created about:blank active tab, never imported, closed after target mount.
-    const bridgeCreate = chromeMock.tabsCreated.find(tab => tab.windowId === win.id && tab.url === 'about:blank');
+    // Bridge protected before unmount: created internal extension URL active tab, never imported, closed after target mount.
+    const bridgeCreate = chromeMock.tabsCreated.find(tab => tab.id === result.bridgeTabId);
     assert.ok(bridgeCreate, 'temporary bridge tab was created');
+    assert.equal(bridgeCreate.url, chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace'));
+    assert.equal(defaultIsInternalTab(bridgeCreate), true);
     assert.equal(liveSync.protectedTabIds.size, 0);
-    assert.ok(!(await harness.driver.readAll('nodes')).some(node => node.url === 'about:blank'));
+    assert.ok(!(await harness.driver.readAll('nodes')).some(node => node.url === bridgeCreate.url));
     assert.equal(chromeMock.zeroTabEvents.length, 0, 'simulated window must never drop to zero tabs');
     assert.equal(chromeMock.windows.has(win.id), true);
     const finalTabs = chromeMock.getTabs(win.id);
@@ -758,7 +760,11 @@ test('switchSession mountTarget=false leaves the protected bridge without closin
     assert.equal(liveSync.calls.focus.length, focusBefore);
     assert.equal(service.getWindowSession(win.id), sessionB.sessionId);
     assert.equal(chromeMock.zeroTabEvents.length, 0);
-    assert.ok(chromeMock.getTabs(win.id).some(tab => tab.url === 'about:blank'));
+    const remainingBridge = chromeMock.getTabs(win.id).find(tab => tab.id === result.bridgeTabId);
+    assert.ok(remainingBridge);
+    assert.equal(remainingBridge.url, chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace'));
+    assert.ok(service.protectedBridgeTabIds.has(result.bridgeTabId));
+    assert.ok(liveSync.protectedTabIds.has(result.bridgeTabId));
     assert.equal(chromeMock.getBookmarkAccessCount(), 0);
 });
 
@@ -1007,4 +1013,487 @@ test('restoreWorkspace validates via repository, mounts replacements, closes old
     assert.equal(service.favoriteWorkspaces[0].name, 'My Workspace');
     assert.equal(chromeMock.storageData.favoriteWorkspaces[0].name, 'My Workspace');
     await assert.rejects(() => service.saveFavoriteWorkspace('   '), /empty/i);
+});
+
+test('switchSession closes and releases the protected bridge when unmountLogicalIds rejects while source tabs remain', async () => {
+    const harness = await createHarness({
+        liveSyncOptions: {
+            onUnmount: async () => { throw new Error('boom'); }
+        }
+    });
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionA = await createSession(harness, 'Source A');
+    const sessionB = await createSession(harness, 'Target B');
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://target-u.test/', title: 'Target U' }]);
+    const win = chromeMock.addWindow({ tabs: [{ url: 'https://source-u.test/', title: 'Source U' }] });
+    await service.bindWindowToSession(win.id, sessionA.sessionId);
+    const storageBefore = structuredClone(chromeMock.storageData.windowToSession);
+    const bindingBefore = structuredClone(service.windowToSession);
+
+    await assert.rejects(() => service.switchSession(win.id, sessionB.sessionId), /boom/);
+
+    assert.equal(service.getWindowSession(win.id), sessionA.sessionId);
+    assert.deepEqual(service.windowToSession, bindingBefore);
+    assert.deepEqual(chromeMock.storageData.windowToSession, storageBefore);
+    assert.equal(service.protectedBridgeTabIds.size, 0);
+    assert.equal(liveSync.protectedTabIds.size, 0);
+    const finalTabs = chromeMock.getTabs(win.id);
+    assert.equal(finalTabs.length, 1);
+    assert.equal(finalTabs[0].url, 'https://source-u.test/');
+    assert.ok(!finalTabs.some(tab => defaultIsInternalTab(tab) && tab.url.includes('bridge=workspace')));
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+    assert.equal((await repo.getSession(sessionB.sessionId)).lastBoundWindowId, null);
+});
+
+test('switchSession keeps the protected bridge tracked and restores source binding when focus fails after source unmount', async () => {
+    let focusAttempts = 0;
+    const harness = await createHarness({
+        liveSyncOptions: {
+            onFocus: async () => {
+                focusAttempts += 1;
+                if (focusAttempts === 1) throw new Error('focus boom');
+            }
+        }
+    });
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionA = await createSession(harness, 'Source Focus');
+    const sessionB = await createSession(harness, 'Target Focus');
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://target-f.test/', title: 'Target F' }]);
+    const win = chromeMock.addWindow({ tabs: [{ url: 'https://source-f.test/', title: 'Source F' }] });
+    await service.bindWindowToSession(win.id, sessionA.sessionId);
+    const storageBefore = structuredClone(chromeMock.storageData.windowToSession);
+
+    await assert.rejects(() => service.switchSession(win.id, sessionB.sessionId), /focus boom/);
+
+    const finalTabs = chromeMock.getTabs(win.id);
+    assert.equal(finalTabs.length, 1, 'bridge must keep the window alive after source tabs were unmounted');
+    const bridgeTab = finalTabs[0];
+    assert.equal(bridgeTab.url, chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace'));
+    assert.equal(defaultIsInternalTab(bridgeTab), true);
+    assert.equal(service.protectedBridgeTabIds.size, 1);
+    assert.ok(service.protectedBridgeTabIds.has(bridgeTab.id));
+    assert.equal(liveSync.protectedTabIds.size, 1);
+    assert.ok(liveSync.protectedTabIds.has(bridgeTab.id));
+    assert.equal(chromeMock.windows.has(win.id), true);
+    assert.equal(service.getWindowSession(win.id), sessionA.sessionId);
+    assert.deepEqual(service.windowToSession, storageBefore);
+    assert.deepEqual(chromeMock.storageData.windowToSession, storageBefore);
+    assert.equal((await repo.getSession(sessionB.sessionId)).lastBoundWindowId, null);
+    assert.equal((await repo.getSession(sessionA.sessionId)).lastBoundWindowId, win.id);
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+});
+
+test('switchSession from an unbound window closes old tabs directly without importing them into the target session', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync, driver } = harness;
+    const sessionTarget = await createSession(harness, 'Bound Target');
+    const targetTab = (await createTabs(repo, sessionTarget.sessionId, [{ url: 'https://target-unbound.test/', title: 'Target Unbound' }]))[0];
+    const win = chromeMock.addWindow({ tabs: [{ url: 'https://old.example/', title: 'Old Example' }] });
+    const oldTabId = chromeMock.getTabs(win.id)[0].id;
+
+    const result = await service.switchSession(win.id, sessionTarget.sessionId);
+
+    assert.equal(service.getWindowSession(win.id), sessionTarget.sessionId);
+    assert.equal(chromeMock.storageData.windowToSession[String(win.id)], sessionTarget.sessionId);
+    const allNodes = await driver.readAll('nodes');
+    assert.ok(!allNodes.some(node => node.url === 'https://old.example/'), 'old unbound window URL must not become a logical node');
+    assert.ok(allNodes.some(node => node.logicalId === targetTab.logicalId));
+    assert.ok(chromeMock.tabsRemoved.includes(oldTabId));
+    const finalTabs = chromeMock.getTabs(win.id);
+    assert.equal(finalTabs.length, 1);
+    assert.ok(finalTabs.some(tab => tab.url === 'https://target-unbound.test/'));
+    assert.ok(!finalTabs.some(tab => tab.url.includes('old.example')));
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+    assert.equal(liveSync.calls.sync.length, 0, 'unbound source must not call syncWindowToSession for target import');
+    assert.equal(liveSync.calls.unmount.length, 0);
+    assert.equal(result.bridgeClosed, true);
+    assert.deepEqual(result.unmountedLogicalIds, []);
+
+    // Empty target keeps the protected internal bridge as the surviving tab; old URL is still not imported.
+    const emptySession = await createSession(harness, 'Empty Target');
+    const emptyWin = chromeMock.addWindow({ tabs: [{ url: 'https://old-empty.example/', title: 'Old Empty' }] });
+    const emptyOldTabId = chromeMock.getTabs(emptyWin.id)[0].id;
+    const emptyResult = await service.switchSession(emptyWin.id, emptySession.sessionId);
+    assert.equal(emptyResult.mountedLogicalId, null);
+    assert.equal(emptyResult.bridgeClosed, false);
+    assert.ok(chromeMock.tabsRemoved.includes(emptyOldTabId));
+    const emptyTabs = chromeMock.getTabs(emptyWin.id);
+    assert.equal(emptyTabs.length, 1);
+    const emptyBridge = emptyTabs[0];
+    assert.equal(emptyBridge.url, chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace'));
+    assert.equal(defaultIsInternalTab(emptyBridge), true);
+    assert.ok(service.protectedBridgeTabIds.has(emptyBridge.id));
+    assert.ok(liveSync.protectedTabIds.has(emptyBridge.id));
+    assert.equal(service.getWindowSession(emptyWin.id), emptySession.sessionId);
+    assert.ok(!(await driver.readAll('nodes')).some(node => node.url === 'https://old-empty.example/'));
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+});
+
+test('switchSession bridge URL is internal at tabs.onCreated receipt before addProtectedTabId and never imported', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync, driver } = harness;
+    const sessionA = await createSession(harness, 'Race Source');
+    const sessionB = await createSession(harness, 'Race Target');
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://race-b.test/', title: 'Race B' }]);
+    const win = chromeMock.addWindow({ tabs: [{ url: 'https://race-a.test/', title: 'Race A' }] });
+    await service.bindWindowToSession(win.id, sessionA.sessionId);
+
+    const events = [];
+    const createdInfo = [];
+    const originalAddProtected = liveSync.addProtectedTabId.bind(liveSync);
+    liveSync.addProtectedTabId = tabId => {
+        events.push(['protect', tabId]);
+        originalAddProtected(tabId);
+    };
+    const originalCreate = chromeMock.api.tabs.create;
+    chromeMock.api.tabs.create = async props => {
+        const tab = await originalCreate(props);
+        const url = tab.pendingUrl || tab.url || '';
+        createdInfo.push({ id: tab.id, url });
+        events.push(['onCreated', tab.id, url]);
+        // Simulate LiveTabSync receiving tabs.onCreated synchronously before chrome.tabs.create resolves to SessionService and before addProtectedTabId runs.
+        const isBridgeCandidate = url === 'about:blank' || url.includes('mru/popup.html?bridge=workspace');
+        if (isBridgeCandidate && !defaultIsInternalTab(tab)) {
+            const boundSessionId = service.getWindowSession(props.windowId);
+            if (boundSessionId) {
+                const receipt = await repo.createTab({ sessionId: boundSessionId, containerId: boundSessionId, url, title: '' });
+                await receipt.materialized;
+                const attach = await repo.attachLive({
+                    nativeTabId: tab.id,
+                    windowId: props.windowId,
+                    nativeGroupId: -1,
+                    lastKnownIndex: tab.index ?? 0,
+                    lastKnownUrl: url,
+                    lastKnownTitle: ''
+                }, receipt.value.logicalId);
+                await attach.materialized;
+            }
+        }
+        return tab;
+    };
+
+    const result = await service.switchSession(win.id, sessionB.sessionId);
+    const bridgeInfo = createdInfo.find(info => info.id === result.bridgeTabId);
+    assert.ok(bridgeInfo);
+    assert.equal(bridgeInfo.url, chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace'));
+    assert.equal(defaultIsInternalTab(bridgeInfo), true, 'bridge URL must be classified internal at tabs.onCreated receipt');
+    const onCreatedIndex = events.findIndex(event => event[0] === 'onCreated' && event[1] === result.bridgeTabId);
+    const protectIndex = events.findIndex(event => event[0] === 'protect' && event[1] === result.bridgeTabId);
+    assert.ok(onCreatedIndex >= 0);
+    assert.ok(protectIndex > onCreatedIndex, 'simulated tabs.onCreated raced ahead of addProtectedTabId');
+    const allNodes = await driver.readAll('nodes');
+    assert.ok(!allNodes.some(node => node.url === bridgeInfo.url), 'internal bridge URL must never become a logical node');
+    const allLinks = await driver.readAll('liveLinks');
+    assert.ok(!allLinks.some(link => link.nativeTabId === result.bridgeTabId), 'bridge native tab must never have a liveLink');
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+});
+
+test('restoreWorkspace rejects concurrent calls with WORKSPACE_RESTORE_IN_PROGRESS and only runs one restore', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo } = harness;
+    const session = await createSession(harness, 'Concurrent');
+    await createTabs(repo, session.sessionId, [{ url: 'https://concurrent.test/', title: 'Concurrent' }]);
+    const oldWin = chromeMock.addWindow({ id: 301, tabs: [] });
+    await service.bindWindowToSession(oldWin.id, session.sessionId, { syncLive: false });
+    service.windowRuntime = {
+        getAll: async () => {
+            await new Promise(resolve => setTimeout(resolve, 10));
+            return chromeMock.api.windows.getAll();
+        },
+        create: async data => {
+            await new Promise(resolve => setTimeout(resolve, 10));
+            return chromeMock.api.windows.create(data);
+        },
+        remove: async id => chromeMock.api.windows.remove(id),
+        update: async (id, info) => chromeMock.api.windows.update(id, info)
+    };
+    const snapshot = { id: 'concurrent-snapshot', sessions: [{ sessionId: session.sessionId, windowId: oldWin.id }] };
+    const first = service.restoreWorkspace(snapshot);
+    assert.equal(service.restoringWorkspace, true, 'flag must be set synchronously before the first await');
+    const second = service.restoreWorkspace(snapshot);
+    const results = await Promise.allSettled([first, second]);
+    const fulfilled = results.filter(entry => entry.status === 'fulfilled');
+    const rejected = results.filter(entry => entry.status === 'rejected');
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.equal(rejected[0].reason.code, 'WORKSPACE_RESTORE_IN_PROGRESS');
+    assert.equal(chromeMock.windowCreateCalls.length, 1);
+    assert.equal(chromeMock.windowRemoveCalls.filter(id => id === oldWin.id).length, 1);
+    assert.equal(service.restoringWorkspace, false);
+});
+
+test('restoreWorkspace late close-phase failure drops closed old windows and restores metadata without closed replacement IDs', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo } = harness;
+    const sessionA = await createSession(harness, 'Late A');
+    const sessionB = await createSession(harness, 'Late B');
+    await createTabs(repo, sessionA.sessionId, [{ url: 'https://late-a.test/', title: 'Late A' }]);
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://late-b.test/', title: 'Late B' }]);
+    const oldA = chromeMock.addWindow({ id: 201, tabs: [] });
+    const oldB = chromeMock.addWindow({ id: 202, tabs: [] });
+    await service.bindWindowToSession(oldA.id, sessionA.sessionId, { syncLive: false });
+    await service.bindWindowToSession(oldB.id, sessionB.sessionId, { syncLive: false });
+    const createdIds = [];
+    service.windowRuntime = {
+        getAll: async () => chromeMock.api.windows.getAll(),
+        create: async data => {
+            const win = await chromeMock.api.windows.create(data);
+            createdIds.push(win.id);
+            return win;
+        },
+        remove: async id => {
+            if (id === 202) throw new Error('injected old window close failure');
+            return chromeMock.api.windows.remove(id);
+        },
+        update: async (id, info) => chromeMock.api.windows.update(id, info)
+    };
+    await assert.rejects(
+        () => service.restoreWorkspace({
+            id: 'late-close-fail',
+            sessions: [
+                { sessionId: sessionA.sessionId, windowId: 201 },
+                { sessionId: sessionB.sessionId, windowId: 202 }
+            ]
+        }),
+        /injected old window close failure/
+    );
+    assert.equal(createdIds.length, 2);
+    const replacementA = createdIds[0];
+    const replacementB = createdIds[1];
+    const closedIds = [201, replacementB];
+    assert.equal(chromeMock.windows.has(201), false);
+    assert.equal(chromeMock.windows.has(202), true);
+    assert.equal(chromeMock.windows.has(replacementA), true);
+    assert.equal(chromeMock.windows.has(replacementB), false);
+    assert.deepEqual(service.windowToSession, {
+        '202': sessionB.sessionId,
+        [String(replacementA)]: sessionA.sessionId
+    });
+    assert.deepEqual(chromeMock.storageData.windowToSession, service.windowToSession);
+    assert.equal(Object.prototype.hasOwnProperty.call(service.windowToSession, '201'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(service.windowToSession, String(replacementB)), false);
+    const metaA = await repo.getSession(sessionA.sessionId);
+    const metaB = await repo.getSession(sessionB.sessionId);
+    assert.ok(!closedIds.includes(metaA.lastBoundWindowId));
+    assert.ok(!closedIds.includes(metaB.lastBoundWindowId));
+    assert.equal(metaB.lastBoundWindowId, 202);
+    assert.equal(metaA.lastBoundWindowId, null);
+    assert.equal(service.restoringWorkspace, false);
+});
+
+test('restoreWorkspace treats a window removal error after disappearance as a closed window and succeeds', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo } = harness;
+    const session = await createSession(harness, 'Gone After Throw');
+    await createTabs(repo, session.sessionId, [{ url: 'https://gone.test/', title: 'Gone' }]);
+    const oldWin = chromeMock.addWindow({ id: 251, tabs: [] });
+    await service.bindWindowToSession(oldWin.id, session.sessionId, { syncLive: false });
+    service.windowRuntime = {
+        getAll: async () => chromeMock.api.windows.getAll(),
+        create: async data => chromeMock.api.windows.create(data),
+        remove: async id => {
+            if (id === 251) {
+                await chromeMock.api.windows.remove(id);
+                throw new Error('late removal acknowledgement failure');
+            }
+            return chromeMock.api.windows.remove(id);
+        },
+        update: async (id, info) => chromeMock.api.windows.update(id, info)
+    };
+    const result = await service.restoreWorkspace({
+        id: 'gone-after-throw',
+        sessions: [{ sessionId: session.sessionId, windowId: 251 }]
+    });
+    assert.equal(result.rolledBack, false);
+    assert.deepEqual(result.closedWindowIds, [251]);
+    assert.equal(chromeMock.windows.has(251), false);
+    assert.equal(service.getWindowSession(251), null);
+    assert.equal(chromeMock.storageData.windowToSession['251'], undefined);
+    assert.equal(service.getWindowSession(result.restored[0].windowId), session.sessionId);
+    assert.equal(service.restoringWorkspace, false);
+});
+
+test('bindWindowToSession restores memory and stored binding when storage.set or updateSessionMeta fails', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo } = harness;
+    const sessionA = await createSession(harness, 'Bind A');
+    const sessionB = await createSession(harness, 'Bind B');
+    const win = chromeMock.addWindow({ tabs: [{ url: 'https://bind-atomic.test/', title: 'Bind Atomic' }] });
+    await service.bindWindowToSession(win.id, sessionA.sessionId);
+
+    const originalStorageSet = chromeMock.api.storage.local.set;
+    let failStorageOnce = true;
+    chromeMock.api.storage.local.set = async items => {
+        if (failStorageOnce) {
+            failStorageOnce = false;
+            throw new Error('storage set failed');
+        }
+        return originalStorageSet(items);
+    };
+    await assert.rejects(() => service.bindWindowToSession(win.id, sessionB.sessionId, { syncLive: false }), /storage set failed/);
+    chromeMock.api.storage.local.set = originalStorageSet;
+    assert.equal(service.getWindowSession(win.id), sessionA.sessionId);
+    assert.equal(chromeMock.storageData.windowToSession[String(win.id)], sessionA.sessionId);
+    assert.equal((await repo.getSession(sessionB.sessionId)).lastBoundWindowId, null);
+
+    const originalUpdateSessionMeta = repo.updateSessionMeta.bind(repo);
+    let failMetaOnce = true;
+    repo.updateSessionMeta = async (sessionId, patch) => {
+        if (failMetaOnce && sessionId === sessionB.sessionId) {
+            failMetaOnce = false;
+            throw new Error('meta update failed');
+        }
+        return originalUpdateSessionMeta(sessionId, patch);
+    };
+    await assert.rejects(() => service.bindWindowToSession(win.id, sessionB.sessionId, { syncLive: false }), /meta update failed/);
+    repo.updateSessionMeta = originalUpdateSessionMeta;
+    assert.equal(service.getWindowSession(win.id), sessionA.sessionId);
+    assert.equal(chromeMock.storageData.windowToSession[String(win.id)], sessionA.sessionId);
+    assert.equal((await repo.getSession(sessionB.sessionId)).lastBoundWindowId, null);
+    assert.equal((await repo.getSession(sessionA.sessionId)).lastBoundWindowId, win.id);
+});
+
+test('switchSession throws LIVE_SYNC_UNMOUNT_UNAVAILABLE before closing tabs or unbinding when unmountLogicalIds is missing', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionA = await createSession(harness, 'No Unmount A');
+    const sessionB = await createSession(harness, 'No Unmount B');
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://no-unmount-b.test/', title: 'No Unmount B' }]);
+    const win = chromeMock.addWindow({ tabs: [{ url: 'https://no-unmount-a.test/', title: 'No Unmount A' }] });
+    await service.bindWindowToSession(win.id, sessionA.sessionId);
+    const createdBefore = chromeMock.tabsCreated.length;
+    const removedBefore = chromeMock.tabsRemoved.length;
+    liveSync.unmountLogicalIds = undefined;
+    await assert.rejects(
+        () => service.switchSession(win.id, sessionB.sessionId),
+        error => error.code === 'LIVE_SYNC_UNMOUNT_UNAVAILABLE'
+    );
+    assert.equal(chromeMock.tabsCreated.length, createdBefore);
+    assert.equal(chromeMock.tabsRemoved.length, removedBefore);
+    assert.equal(service.getWindowSession(win.id), sessionA.sessionId);
+    assert.ok(chromeMock.getTabs(win.id).some(tab => tab.url === 'https://no-unmount-a.test/'));
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+});
+
+test('switchSession releases both protection sets when the bridge tab already vanished before close', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionA = await createSession(harness, 'Vanished A');
+    const sessionB = await createSession(harness, 'Vanished B');
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://vanished-b.test/', title: 'Vanished B' }]);
+    const win = chromeMock.addWindow({ tabs: [{ url: 'https://vanished-a.test/', title: 'Vanished A' }] });
+    await service.bindWindowToSession(win.id, sessionA.sessionId);
+    liveSync.onFocus = async () => {
+        const bridgeTab = chromeMock.getTabs(win.id).find(tab => tab.url === 'about:blank'
+            || (defaultIsInternalTab(tab) && tab.url.includes('bridge=workspace')));
+        if (bridgeTab) {
+            chromeMock.addTab(win.id, { url: 'https://survivor.test/', title: 'Survivor' });
+            await chromeMock.api.tabs.remove(bridgeTab.id);
+        }
+    };
+    const result = await service.switchSession(win.id, sessionB.sessionId);
+    assert.equal(result.bridgeClosed, true);
+    assert.equal(service.protectedBridgeTabIds.size, 0);
+    assert.equal(liveSync.protectedTabIds.size, 0);
+    assert.ok(!service.protectedBridgeTabIds.has(result.bridgeTabId));
+    assert.ok(!liveSync.protectedTabIds.has(result.bridgeTabId));
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+});
+
+test('saveTabsBeforeUnloading rejects a stale liveByNativeTabId fallback belonging to a foreign window', async () => {
+    const harness = await createHarness({ liveSyncOptions: { importUnmapped: false } });
+    const { chromeMock, service, repo } = harness;
+    const session = await createSession(harness, 'Foreign Link');
+    const [node] = await createTabs(repo, session.sessionId, [{ url: 'https://original-foreign.test/', title: 'Original Foreign' }]);
+    const foreignWin = chromeMock.addWindow({ tabs: [{ id: 6001, url: 'https://original-foreign.test/', title: 'Original Foreign' }] });
+    const attach = await repo.attachLive({
+        nativeTabId: 6001,
+        windowId: foreignWin.id,
+        nativeGroupId: -1,
+        lastKnownIndex: 0,
+        lastKnownUrl: 'https://original-foreign.test/',
+        lastKnownTitle: 'Original Foreign'
+    }, node.logicalId);
+    await attach.materialized;
+    assert.equal(repo.liveByNativeTabId.get(6001), node.logicalId);
+    const intruderWin = chromeMock.addWindow({ tabs: [{ id: 6001, url: 'https://intruder.test/', title: 'Intruder' }] });
+    await assert.rejects(
+        () => service.saveTabsBeforeUnloading(intruderWin.id, session.sessionId),
+        /Cannot save tab before unload/
+    );
+    const stored = await repo.getNode(node.logicalId);
+    assert.equal(stored.url, 'https://original-foreign.test/');
+    assert.equal(stored.title, 'Original Foreign');
+});
+
+test('restoreWorkspace persists lastKnownWorkspace with actual replacement window IDs and only restored sessions', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo } = harness;
+    const sessionA = await createSession(harness, 'Workspace Snapshot');
+    await createTabs(repo, sessionA.sessionId, [{ url: 'https://snapshot-ws.test/', title: 'Snapshot WS' }]);
+    const oldWin = chromeMock.addWindow({ id: 401, tabs: [] });
+    await service.bindWindowToSession(oldWin.id, sessionA.sessionId, { syncLive: false });
+    const result = await service.restoreWorkspace({
+        id: 'snapshot-ws',
+        timestamp: 5,
+        sessions: [
+            { sessionId: sessionA.sessionId, windowId: 401, left: 11, top: 12, width: 800, height: 600 },
+            { sessionId: 'missing-session', windowId: 402 }
+        ]
+    }, { skipMissingSessions: true });
+    assert.deepEqual(result.skippedSessionIds, ['missing-session']);
+    assert.equal(result.restored.length, 1);
+    const replacementWindowId = result.restored[0].windowId;
+    assert.notEqual(replacementWindowId, 401);
+    assert.equal(service.lastKnownWorkspace.sessions.length, 1);
+    assert.equal(service.lastKnownWorkspace.sessions[0].sessionId, sessionA.sessionId);
+    assert.equal(service.lastKnownWorkspace.sessions[0].windowId, replacementWindowId);
+    assert.equal(service.lastKnownWorkspace.sessions[0].left, 11);
+    assert.equal(service.lastKnownWorkspace.windowCount, 1);
+    assert.equal(service.lastKnownWorkspace.sessionCount, 1);
+    assert.equal(chromeMock.storageData.lastKnownWorkspace.sessions[0].windowId, replacementWindowId);
+    assert.equal(chromeMock.storageData.lastKnownWorkspace.sessions.some(entry => entry.sessionId === 'missing-session'), false);
+});
+
+test('restoreWorkspace reschedules a pending workspace update timer after failure rollback', async () => {
+    const timers = createFakeTimers();
+    const harness = await createHarness({ timers });
+    const { chromeMock, service, repo } = harness;
+    const sessionA = await createSession(harness, 'Timer Failure');
+    const oldWin = chromeMock.addWindow({ id: 501, tabs: [] });
+    await service.bindWindowToSession(oldWin.id, sessionA.sessionId, { syncLive: false });
+    await createTabs(repo, sessionA.sessionId, [{ url: 'https://timer-fail.test/', title: 'Timer Fail' }]);
+    service.scheduleWorkspaceUpdate(500);
+    assert.equal(timers.scheduled.size, 1);
+    const pendingHandle = service.workspaceUpdateTimer;
+    service.windowRuntime = {
+        getAll: async () => chromeMock.api.windows.getAll(),
+        create: async () => { throw new Error('injected timer restore failure'); },
+        remove: async id => chromeMock.api.windows.remove(id),
+        update: async (id, info) => chromeMock.api.windows.update(id, info)
+    };
+    await assert.rejects(
+        () => service.restoreWorkspace({ id: 'timer-fail', sessions: [{ sessionId: sessionA.sessionId, windowId: 501 }] }),
+        /injected timer restore failure/
+    );
+    assert.ok(service.workspaceUpdateTimer !== null, 'pending workspace tracking timer must be rescheduled after rollback');
+    assert.notEqual(service.workspaceUpdateTimer, pendingHandle);
+    assert.equal(timers.scheduled.size, 1);
+    assert.equal(timers.delays.at(-1), 1000);
+    assert.equal(service.restoringWorkspace, false);
+});
+
+test('isWorkspaceTrivial descends nested groups and tolerates invalid session identifiers', async () => {
+    const harness = await createHarness();
+    const { service, repo } = harness;
+    const session = await createSession(harness, 'Deep Group');
+    const groupOne = await repo.createGroup({ sessionId: session.sessionId, containerId: session.sessionId, name: 'G1', color: 'blue' });
+    await groupOne.materialized;
+    const groupTwo = await repo.createGroup({ sessionId: session.sessionId, containerId: groupOne.value.logicalId, name: 'G2', color: 'red' });
+    await groupTwo.materialized;
+    const deepTab = await repo.createTab({ sessionId: session.sessionId, containerId: groupTwo.value.logicalId, url: 'https://deep-group.test/', title: 'Deep' });
+    await deepTab.materialized;
+    assert.equal(await service.isWorkspaceTrivial({ sessions: [{ sessionId: session.sessionId }] }), false);
+    assert.equal(await service.isWorkspaceTrivial({ sessions: [{ sessionId: { invalid: true } }] }), true);
+    assert.equal(await service.isWorkspaceTrivial({ sessions: [{ sessionId: null }] }), true);
 });
