@@ -36,6 +36,11 @@ TEST_WINDOW_ID = 991337
 SESSION_ID = "11111111-2222-4333-8444-555555555555"
 SESSION_NAME = "B3 50k synthetic session"
 TOTAL_ITEMS = 50000
+GROUP_SESSION_ID = "22222222-3333-4444-8555-666666666666"
+GROUP_SESSION_NAME = "B3 bounded group hydration session"
+GROUP_COUNT = 100
+CHILDREN_PER_GROUP = 20
+PADDING_Y = 10
 
 
 TEST_INIT_SCRIPT = r"""
@@ -48,15 +53,26 @@ TEST_INIT_SCRIPT = r"""
   const TEST_WINDOW_ID = __TEST_WINDOW_ID__;
   const SESSION_ID = __SESSION_ID__;
   const SESSION_NAME = __SESSION_NAME__;
+  const GROUP_SESSION_ID = __GROUP_SESSION_ID__;
+  const GROUP_SESSION_NAME = __GROUP_SESSION_NAME__;
+  const GROUP_COUNT = __GROUP_COUNT__;
+  const CHILDREN_PER_GROUP = __CHILDREN_PER_GROUP__;
   const TOTAL = __TOTAL_ITEMS__;
   const LABEL_GAP = 1048576;
-  const DB_NAME = 'infinitabs-b3-sidebar-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+  const DB_NAME = __DB_NAME__;
+  const SCENARIO = new URLSearchParams(location.search).get('scenario') || 'main';
+  const BOUND_SESSION_ID = SCENARIO === 'groups' ? GROUP_SESSION_ID : SESSION_ID;
 
   const sidebarListeners = [];
   const originalAddListener = chrome.runtime.onMessage.addListener.bind(chrome.runtime.onMessage);
   chrome.runtime.onMessage.addListener = function(listener, ...rest) {
     if (typeof listener === 'function') sidebarListeners.push(listener);
     return originalAddListener(listener, ...rest);
+  };
+  globalThis.__pushSidebarMessage = message => {
+    for (const listener of [...sidebarListeners]) {
+      try { listener(message, {}, () => {}); } catch (error) { console.error('[b3 push listener]', error); }
+    }
   };
 
   globalThis.__getSubTreeCalls = 0;
@@ -97,7 +113,11 @@ TEST_INIT_SCRIPT = r"""
       anchorLogicalId: message?.anchorLogicalId ?? null,
       afterLabel: message?.afterLabel ?? null,
       beforeLabel: message?.beforeLabel ?? null,
-      direction: message?.direction ?? null
+      direction: message?.direction ?? null,
+      query: message?.query ?? null,
+      liveOnly: message?.liveOnly ?? null,
+      cursor: message?.cursor ?? null,
+      searchToken: message?.searchToken ?? null
     };
     transportLog.requests.push(entry);
     if (message?.type === 'GET_CONTAINER_PAGE') {
@@ -129,37 +149,88 @@ TEST_INIT_SCRIPT = r"""
       const { SessionEventBridge } = await import(base + 'core/session-event-bridge.js');
       const store = new LogicalStore({ databaseName: DB_NAME });
       await store.open();
-      await store.runTransaction(['sessions'], 'readwrite', tx => {
-        tx.put('sessions', {
-          sessionId: SESSION_ID,
-          name: SESSION_NAME,
-          createdAt: 1,
-          updatedAt: 1,
-          lastActiveLogicalId: 'big-0',
-          lastBoundWindowId: TEST_WINDOW_ID,
-          logicalTabCount: TOTAL,
-          rootItemCount: TOTAL,
-          revision: 1
+      const existingSession = await store.read('sessions', SESSION_ID);
+      if (!existingSession) {
+        await store.runTransaction(['sessions'], 'readwrite', tx => {
+          tx.put('sessions', {
+            sessionId: SESSION_ID,
+            name: SESSION_NAME,
+            createdAt: 1,
+            updatedAt: 1,
+            lastActiveLogicalId: 'big-0',
+            lastBoundWindowId: TEST_WINDOW_ID,
+            logicalTabCount: TOTAL,
+            rootItemCount: TOTAL,
+            revision: 1
+          });
+          tx.put('sessions', {
+            sessionId: GROUP_SESSION_ID,
+            name: GROUP_SESSION_NAME,
+            createdAt: 1,
+            updatedAt: 1,
+            lastActiveLogicalId: null,
+            lastBoundWindowId: TEST_WINDOW_ID,
+            logicalTabCount: GROUP_COUNT * CHILDREN_PER_GROUP,
+            rootItemCount: GROUP_COUNT,
+            revision: 1
+          });
         });
-      });
-      for (let start = 0; start < TOTAL; start += 500) {
-        const end = Math.min(TOTAL, start + 500);
-        await store.runTransaction(['nodes'], 'readwrite', tx => {
-          for (let index = start; index < end; index += 1) {
-            tx.put('nodes', {
-              logicalId: `big-${index}`,
-              sessionId: SESSION_ID,
+        for (let start = 0; start < TOTAL; start += 500) {
+          const end = Math.min(TOTAL, start + 500);
+          await store.runTransaction(['nodes'], 'readwrite', tx => {
+            for (let index = start; index < end; index += 1) {
+              tx.put('nodes', {
+                logicalId: `big-${index}`,
+                sessionId: SESSION_ID,
+                kind: 'tab',
+                containerId: SESSION_ID,
+                label: (index + 1) * LABEL_GAP,
+                revision: 1,
+                url: `https://big.test/${index}`,
+                title: `Big ${index}`,
+                createdAt: 1,
+                updatedAt: 1
+              });
+            }
+          });
+        }
+        // Group session has 100 root group nodes x 20 children = 2100 cached rows if hydration were unbounded;
+        // the view cap (2000) and per-operation fetch budget must keep only a small initial working set.
+        const groupNodes = [];
+        for (let groupIndex = 0; groupIndex < GROUP_COUNT; groupIndex += 1) {
+          groupNodes.push({
+            logicalId: `grp-${groupIndex}`,
+            sessionId: GROUP_SESSION_ID,
+            kind: 'group',
+            containerId: GROUP_SESSION_ID,
+            label: (groupIndex + 1) * LABEL_GAP,
+            revision: 1,
+            name: `Group ${groupIndex}`,
+            color: 'blue',
+            childCount: CHILDREN_PER_GROUP,
+            logicalTabCount: CHILDREN_PER_GROUP
+          });
+          for (let childIndex = 0; childIndex < CHILDREN_PER_GROUP; childIndex += 1) {
+            groupNodes.push({
+              logicalId: `grp-${groupIndex}-c${childIndex}`,
+              sessionId: GROUP_SESSION_ID,
               kind: 'tab',
-              containerId: SESSION_ID,
-              label: (index + 1) * LABEL_GAP,
+              containerId: `grp-${groupIndex}`,
+              label: (childIndex + 1) * LABEL_GAP,
               revision: 1,
-              url: `https://big.test/${index}`,
-              title: `Big ${index}`,
+              url: `https://groups.test/${groupIndex}/${childIndex}`,
+              title: `Group ${groupIndex} child ${childIndex}`,
               createdAt: 1,
               updatedAt: 1
             });
           }
-        });
+        }
+        for (let start = 0; start < groupNodes.length; start += 500) {
+          const chunk = groupNodes.slice(start, start + 500);
+          await store.runTransaction(['nodes'], 'readwrite', tx => {
+            for (const node of chunk) tx.put('nodes', node);
+          });
+        }
       }
       let counter = 0;
       const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
@@ -178,7 +249,7 @@ TEST_INIT_SCRIPT = r"""
       };
       const bridge = new SessionEventBridge({
         repository,
-        getWindowToSession: () => ({ [TEST_WINDOW_ID]: SESSION_ID }),
+        getWindowToSession: () => ({ [TEST_WINDOW_ID]: BOUND_SESSION_ID }),
         sendMessage: message => {
           transportLog.deltas.push({
             type: message.type,
@@ -212,15 +283,30 @@ TEST_INIT_SCRIPT = r"""
           return result;
         }
         if (type === 'SEARCH_LOGICAL_NODES') {
-          return { matches: [], nextCursor: null, searchToken: message.searchToken ?? null };
+          // Minimal in-page bounded search stub for the search/Live Only flow; uses real repository node/live reads.
+          const ids = ['big-0', 'big-1', 'big-2', 'big-3', 'big-4'];
+          const records = await repository.getNodesByIds(ids);
+          const decorated = records.map(node => ({
+            ...node,
+            liveTabIds: Array.isArray(node.liveTabIds)
+              ? [...node.liveTabIds]
+              : [...(repository.liveByLogicalId?.get(node.logicalId) ?? [])]
+          }));
+          const filtered = message.liveOnly ? decorated.filter(node => node.liveTabIds.length > 0) : decorated;
+          const offset = message.cursor ? Math.max(0, Number(message.cursor) || 0) : 0;
+          const limit = Math.max(1, Math.min(200, Number.isSafeInteger(message.limit) ? message.limit : 100));
+          const pageMatches = filtered.slice(offset, offset + limit);
+          const nextCursor = offset + limit < filtered.length ? String(offset + limit) : null;
+          return { matches: pageMatches, nextCursor, searchToken: message.searchToken ?? null };
         }
         if (type === 'GET_WORKSPACE_HISTORY') return { history: [], favorites: [] };
         if (type === 'CHECK_CRASH_STATUS') return { crashed: false };
         return { success: true };
       };
       const core = {
-        store, pipeline, repository, bridge, sessionId: SESSION_ID, windowId: TEST_WINDOW_ID,
-        total: TOTAL, transportLog, containerCalls, handleRequest
+        store, pipeline, repository, bridge, sessionId: SESSION_ID, boundSessionId: BOUND_SESSION_ID,
+        scenario: SCENARIO, windowId: TEST_WINDOW_ID, total: TOTAL, groupSessionId: GROUP_SESSION_ID,
+        transportLog, containerCalls, handleRequest
       };
       globalThis.__core = core;
       resolveCore(core);
@@ -314,6 +400,54 @@ def dom_metrics(page):
     )
 
 
+def geometry_metrics(page):
+    return page.evaluate(
+        """() => {
+            const container = document.getElementById('tabs-container');
+            const view = window.__sidebarTestView;
+            if (!container || !view) return null;
+            const rendered = typeof view.getRenderedRows === 'function' ? view.getRenderedRows() : [];
+            const first = rendered[0] ?? null;
+            const firstEl = first ? document.querySelector(`#tabs-container [data-id="${CSS.escape(first.logicalId)}"]`) : null;
+            const containerRect = container.getBoundingClientRect();
+            const rowRect = firstEl ? firstEl.getBoundingClientRect() : null;
+            const spacer = document.getElementById('tabs-virtual-spacer');
+            const windowEl = document.getElementById('tabs-virtual-window');
+            const transform = windowEl?.style?.transform ?? null;
+            const transformMatch = /translateY\\(([-0-9.e+]+)px\\)/.exec(transform || '');
+            return {
+                clientHeight: container.clientHeight,
+                scrollTop: container.scrollTop,
+                scrollHeight: container.scrollHeight,
+                firstLogicalId: first?.logicalId ?? null,
+                firstAbsRow: first?.absoluteRow ?? null,
+                lastAbsRow: rendered.length > 0 ? rendered[rendered.length - 1].absoluteRow : null,
+                firstRowTopRel: rowRect ? rowRect.top - containerRect.top : null,
+                expectedTopRel: first ? 10 + first.absoluteRow * 32 - container.scrollTop : null,
+                windowTransform: transform,
+                windowTransformY: transformMatch ? Number(transformMatch[1]) : null,
+                spacerHeight: spacer?.style?.height ?? null,
+                cachedRows: typeof view.getCachedRowCount === 'function' ? view.getCachedRowCount() : null,
+                containers: view.containers?.size ?? null,
+                rootChildCount: view.containers?.get(view.getRootContainerId?.())?.childCount ?? null,
+                lastTotalHeight: view.lastTotalHeight ?? null,
+                domRowCount: document.querySelectorAll('#tabs-container .tab-item, #tabs-container .group-header').length
+            };
+        }"""
+    )
+
+
+def assert_geometry_aligned(geometry, label):
+    assert geometry is not None, f"{label}: geometry metrics unavailable"
+    assert geometry["firstRowTopRel"] is not None, geometry
+    assert geometry["firstAbsRow"] is not None, geometry
+    delta = abs(geometry["firstRowTopRel"] - geometry["expectedTopRel"])
+    assert delta <= 1.5, f"{label}: painted row top {geometry['firstRowTopRel']} vs expected {geometry['expectedTopRel']} (delta {delta})"
+    # CSSOM serializes very large translateY values in exponential notation with rounding; the painted rect delta is authoritative.
+    assert isinstance(geometry["windowTransform"], str) and geometry["windowTransform"].startswith("translateY("), geometry
+    return {"label": label, **geometry, "alignmentDelta": round(delta, 3)}
+
+
 def tag_visible_rows(page):
     return page.evaluate(
         """() => {
@@ -398,7 +532,7 @@ def next_frames(page, count=2):
     )
 
 
-def run_flow(context, artifacts, extension, executable):
+def run_flow(context, artifacts, extension, executable, db_name):
     evidence = {
         "extension": str(extension),
         "isolated_profile": None,
@@ -408,6 +542,7 @@ def run_flow(context, artifacts, extension, executable):
     page_errors = []
     page_console = []
     page = None
+    groups_page = None
     try:
         evidence["static_checks"]["sent_message_types"] = read_source_checks()
         init_script = (
@@ -415,7 +550,12 @@ def run_flow(context, artifacts, extension, executable):
             .replace("__TEST_WINDOW_ID__", str(TEST_WINDOW_ID))
             .replace("__SESSION_ID__", json.dumps(SESSION_ID))
             .replace("__SESSION_NAME__", json.dumps(SESSION_NAME))
+            .replace("__GROUP_SESSION_ID__", json.dumps(GROUP_SESSION_ID))
+            .replace("__GROUP_SESSION_NAME__", json.dumps(GROUP_SESSION_NAME))
+            .replace("__GROUP_COUNT__", str(GROUP_COUNT))
+            .replace("__CHILDREN_PER_GROUP__", str(CHILDREN_PER_GROUP))
             .replace("__TOTAL_ITEMS__", str(TOTAL_ITEMS))
+            .replace("__DB_NAME__", json.dumps(db_name))
         )
         context.add_init_script(init_script)
         worker = (context.service_workers or [None])[0]
@@ -445,7 +585,7 @@ def run_flow(context, artifacts, extension, executable):
         initial = dom_metrics(page)
         assert initial["coreError"] is None, initial["coreError"]
         assert initial["totalRowsAttr"] == "50000", initial["totalRowsAttr"]
-        assert initial["scrollHeight"] >= TOTAL_ITEMS * ROW_HEIGHT, initial["scrollHeight"]
+        assert initial["scrollHeight"] == TOTAL_ITEMS * ROW_HEIGHT + 2 * PADDING_Y, initial["scrollHeight"]
         visible_cap = math.ceil(initial["clientHeight"] / ROW_HEIGHT) + 1
         dom_bound = visible_cap + 2 * OVERSCAN
         assert dom_bound <= 120, f"unexpected large viewport bound {dom_bound}"
@@ -459,6 +599,10 @@ def run_flow(context, artifacts, extension, executable):
         assert all((page_call["limit"] or 0) <= 200 for page_call in initial["pages"]), initial["pages"]
         assert initial["pages"][0]["limit"] == 100, initial["pages"][0]
         assert all(call.get("limit", 0) <= 200 for call in initial["containerCalls"]), initial["containerCalls"]
+        initial_geometry = assert_geometry_aligned(geometry_metrics(page), "initial")
+        assert initial_geometry["firstAbsRow"] == 0, initial_geometry
+        assert initial_geometry["cachedRows"] == 100, initial_geometry
+        assert initial_geometry["lastTotalHeight"] == TOTAL_ITEMS * ROW_HEIGHT + 2 * PADDING_Y, initial_geometry
 
         evidence["flows"].append({
             "name": "initial-50k-bounded-render",
@@ -470,6 +614,7 @@ def run_flow(context, artifacts, extension, executable):
             "pages": initial["pages"],
             "containerCalls": len(initial["containerCalls"]),
             "firstId": initial["firstId"],
+            "geometry": initial_geometry,
         })
 
         # 2. Single tab metadata change patches exactly one rendered row, no sibling DOM recreation.
@@ -613,18 +758,104 @@ def run_flow(context, artifacts, extension, executable):
         page.wait_for_function("""() => !document.querySelector('#tabs-container .tab-item[data-id="big-4"]')""", timeout=5000)
         delete_identity = identity_check(page)
         delete_metrics = dom_metrics(page)
+        delete_geometry = geometry_metrics(page)
         assert "big-4" not in delete_metrics["ids"]
         assert delete_identity["recreated"] == [], delete_identity
         assert delete_metrics["domRowCount"] <= dom_bound
+        assert delete_geometry["rootChildCount"] == TOTAL_ITEMS - 1, delete_geometry
+        assert delete_geometry["lastTotalHeight"] == (TOTAL_ITEMS - 1) * ROW_HEIGHT + 2 * PADDING_Y, delete_geometry
+        assert delete_metrics["scrollHeight"] == (TOTAL_ITEMS - 1) * ROW_HEIGHT + 2 * PADDING_Y, delete_metrics["scrollHeight"]
         evidence["flows"].append({
             "name": "delete-row-only",
             "domRowCount": delete_metrics["domRowCount"],
             "siblingsPreserved": delete_identity["sameCount"],
+            "rootChildCount": delete_geometry["rootChildCount"],
+            "lastTotalHeight": delete_geometry["lastTotalHeight"],
+            "scrollHeight": delete_metrics["scrollHeight"],
         })
 
-        # 6. Scroll jump to the middle issues cursor-bounded page requests, no full scan.
-        pages_before_middle = len(delete_metrics["pages"])
-        container_calls_before_middle = len(delete_metrics["containerCalls"])
+        # 6. Search/Live Only rerun: second request carries liveOnly=true and a fresh token, stale results filtered out.
+        page.evaluate(
+            """async () => {
+                const core = await window.__coreReady;
+                for (const [nativeTabId, logicalId] of [[72001, 'big-1'], [72003, 'big-3']]) {
+                    const index = Number(logicalId.split('-')[1]);
+                    const receipt = await core.repository.attachLive({
+                        nativeTabId,
+                        windowId: core.windowId,
+                        nativeGroupId: -1,
+                        lastKnownIndex: index,
+                        lastKnownUrl: `https://big.test/${index}`,
+                        lastKnownTitle: `Big ${index}`
+                    }, logicalId);
+                    await receipt.materialized;
+                }
+            }"""
+        )
+        next_frames(page, 2)
+        search_requests_before = page.evaluate("() => window.__core.transportLog.searchRequests.length")
+        page.locator('#search-input').fill('Big')
+        page.wait_for_function("() => window.__core.transportLog.searchRequests.length >= 1", timeout=10000)
+        page.wait_for_function(
+            "() => window.__sidebarTestView?.isSearchActive() === true && window.__sidebarTestView.getSearchResults().length === 4",
+            timeout=10000,
+        )
+        first_search = page.evaluate("() => window.__core.transportLog.searchRequests.at(-1)")
+        assert first_search["type"] == "SEARCH_LOGICAL_NODES", first_search
+        assert first_search["query"] == "Big", first_search
+        assert first_search["liveOnly"] is False, first_search
+        assert first_search["containerId"] is None, first_search
+        assert isinstance(first_search["searchToken"], int) and first_search["searchToken"] > 0, first_search
+        assert (first_search["limit"] or 0) <= 200, first_search
+        page.locator('#show-live-only-btn').click()
+        page.wait_for_function("() => window.__core.transportLog.searchRequests.length >= 2", timeout=10000)
+        page.wait_for_function(
+            "() => window.__sidebarTestView?.isSearchActive() === true && window.__sidebarTestView.getSearchResults().length === 2",
+            timeout=10000,
+        )
+        second_search = page.evaluate("() => window.__core.transportLog.searchRequests.at(-1)")
+        assert second_search["liveOnly"] is True, second_search
+        assert second_search["query"] == "Big", second_search
+        assert isinstance(second_search["searchToken"], int) and second_search["searchToken"] > first_search["searchToken"], (first_search, second_search)
+        live_search_results = page.evaluate("() => window.__sidebarTestView.getSearchResults().map(node => node.logicalId)")
+        assert live_search_results == ["big-1", "big-3"], live_search_results
+        assert page.evaluate("() => window.__sidebarTestView.searchState.activeLogicalId") is None
+        page.locator('#search-next').click()
+        page.wait_for_function(
+            """() => document.querySelector('#tabs-container .tab-item.active-match[data-id="big-1"]') !== null""",
+            timeout=10000,
+        )
+        active_search_id = page.evaluate("() => window.__sidebarTestView.searchState.activeLogicalId")
+        assert active_search_id == "big-1", active_search_id
+        # Reset Live Only and exit search; search-exit triggers one bounded viewport reload.
+        page.locator('#show-live-only-btn').click()
+        page.wait_for_function("() => window.__core.transportLog.searchRequests.length >= 3", timeout=10000)
+        page.wait_for_function("() => window.__sidebarTestView?.getSearchResults().length === 4", timeout=10000)
+        third_search = page.evaluate("() => window.__core.transportLog.searchRequests.at(-1)")
+        assert third_search["liveOnly"] is False, third_search
+        assert third_search["searchToken"] > second_search["searchToken"], third_search
+        page.locator('#search-input').fill('')
+        page.wait_for_function(
+            "() => window.__sidebarTestView?.isSearchActive() === false && window.__sidebarTestView.getSearchQuery() === ''",
+            timeout=10000,
+        )
+        next_frames(page, 2)
+        assert page.evaluate("() => window.__core.transportLog.searchRequests.length") - search_requests_before == 3
+        evidence["flows"].append({
+            "name": "search-live-only-rerun",
+            "requests": [
+                {"liveOnly": first_search["liveOnly"], "searchToken": first_search["searchToken"], "limit": first_search["limit"], "containerId": first_search["containerId"]},
+                {"liveOnly": second_search["liveOnly"], "searchToken": second_search["searchToken"], "limit": second_search["limit"]},
+                {"liveOnly": third_search["liveOnly"], "searchToken": third_search["searchToken"], "limit": third_search["limit"]},
+            ],
+            "filteredResults": live_search_results,
+            "activeSearchLogicalId": active_search_id,
+        })
+
+        # 7. Scroll jump to the middle issues cursor-bounded page requests and paints rows at their absolute coordinates.
+        pre_middle = dom_metrics(page)
+        pages_before_middle = len(pre_middle["pages"])
+        container_calls_before_middle = len(pre_middle["containerCalls"])
         page.evaluate(
             """() => {
                 const container = document.getElementById('tabs-container');
@@ -638,7 +869,9 @@ def run_flow(context, artifacts, extension, executable):
             timeout=20000,
         )
         page.wait_for_function("""() => document.getElementById('tabs-container').dataset.renderedRows === String(document.querySelectorAll('#tabs-container .tab-item').length)""", timeout=5000)
+        next_frames(page, 2)
         middle = dom_metrics(page)
+        middle_geometry = assert_geometry_aligned(geometry_metrics(page), "middle")
         assert middle["coreError"] is None, middle["coreError"]
         assert middle["domRowCount"] <= dom_bound, (middle["domRowCount"], dom_bound)
         assert middle["getSubTreeCalls"] == 0
@@ -648,6 +881,8 @@ def run_flow(context, artifacts, extension, executable):
         assert any(isinstance(p.get("afterLabel"), (int, float)) and p["afterLabel"] > 0 for p in new_middle_pages), new_middle_pages
         middle_ids = [int(item[4:]) for item in middle["ids"] if re.fullmatch(r"big-\d+", item or "")]
         assert any(24500 <= index <= 25500 for index in middle_ids), middle_ids
+        assert 24000 <= middle_geometry["firstAbsRow"] <= 25100, middle_geometry
+        assert middle_geometry["cachedRows"] <= 2000, middle_geometry
         assert len(middle["containerCalls"]) - container_calls_before_middle <= 2, middle["containerCalls"][container_calls_before_middle:]
         assert middle["logicalItemsMaxBatch"] <= 500
         evidence["flows"].append({
@@ -657,9 +892,10 @@ def run_flow(context, artifacts, extension, executable):
             "domBound": dom_bound,
             "newPageRequests": new_middle_pages,
             "sampleIds": middle["ids"][:3] + middle["ids"][-3:],
+            "geometry": middle_geometry,
         })
 
-        # 7. Scroll jump to bottom issues a bounded reverse page from the container end.
+        # 8. Scroll jump to bottom issues a bounded reverse page from the container end and keeps geometry aligned.
         pages_before_bottom = len(middle["pages"])
         page.evaluate(
             """() => {
@@ -674,6 +910,7 @@ def run_flow(context, artifacts, extension, executable):
         )
         next_frames(page, 2)
         bottom = dom_metrics(page)
+        bottom_geometry = assert_geometry_aligned(geometry_metrics(page), "bottom")
         assert bottom["domRowCount"] <= dom_bound, (bottom["domRowCount"], dom_bound)
         assert bottom["getSubTreeCalls"] == 0
         new_bottom_pages = bottom["pages"][pages_before_bottom:]
@@ -683,6 +920,7 @@ def run_flow(context, artifacts, extension, executable):
         bottom_ids = [int(item[4:]) for item in bottom["ids"] if re.fullmatch(r"big-\d+", item or "")]
         assert any(index >= 49950 for index in bottom_ids), bottom_ids
         assert bottom["logicalItemsMaxBatch"] <= 500
+        assert bottom_geometry["cachedRows"] <= 2000, bottom_geometry
         evidence["flows"].append({
             "name": "bottom-reverse-cursor-seek",
             "scrollTop": bottom["scrollTop"],
@@ -690,7 +928,94 @@ def run_flow(context, artifacts, extension, executable):
             "domBound": dom_bound,
             "newPageRequests": new_bottom_pages,
             "maxId": max(bottom_ids) if bottom_ids else None,
+            "geometry": bottom_geometry,
         })
+
+        # 9. Group hydration cache cap: 100 groups x 20 children would be 2100 cached rows; budget must fetch at most
+        # two visible group pages and keep the cache below maxCachedItems (2000).
+        groups_page = context.new_page()
+        groups_page.set_default_timeout(60000)
+        groups_page.on("pageerror", lambda error: page_errors.append(str(error)))
+        groups_page.on("console", lambda message: page_console.append({"type": message.type, "text": message.text}))
+        groups_page.goto(f"chrome-extension://{extension_id}/sidebar.html?scenario=groups")
+        groups_page.wait_for_function(
+            """() => {
+                const container = document.getElementById('tabs-container');
+                return Boolean(
+                    container &&
+                    container.dataset.totalRows === '2100' &&
+                    document.querySelectorAll('#tabs-container .tab-item, #tabs-container .group-header').length > 0 &&
+                    window.__sidebarTestView &&
+                    window.__core
+                );
+            }""",
+            timeout=60000,
+        )
+        group_metrics = dom_metrics(groups_page)
+        group_geometry = geometry_metrics(groups_page)
+        assert group_metrics["coreError"] is None, group_metrics["coreError"]
+        group_visible_cap = math.ceil(group_metrics["clientHeight"] / ROW_HEIGHT) + 1
+        group_dom_bound = group_visible_cap + 2 * OVERSCAN
+        assert group_metrics["totalRowsAttr"] == str(GROUP_COUNT + GROUP_COUNT * CHILDREN_PER_GROUP), group_metrics["totalRowsAttr"]
+        assert group_metrics["domRowCount"] <= group_dom_bound, (group_metrics["domRowCount"], group_dom_bound)
+        assert group_geometry["cachedRows"] <= 2000, group_geometry
+        assert group_geometry["cachedRows"] == GROUP_COUNT + 2 * CHILDREN_PER_GROUP, group_geometry
+        assert group_geometry["containers"] <= 3, group_geometry
+        group_pages = group_metrics["pages"]
+        group_fetches = [p for p in group_pages if p["containerId"] != GROUP_SESSION_ID]
+        assert 1 <= len(group_fetches) <= 2, group_fetches
+        assert len(group_pages) <= 3, group_pages
+        assert all((p["limit"] or 0) <= 200 for p in group_pages), group_pages
+        assert group_metrics["getSubTreeCalls"] == 0
+        groups_page.close()
+        groups_page = None
+        evidence["flows"].append({
+            "name": "group-hydration-cache-cap",
+            "domRowCount": group_metrics["domRowCount"],
+            "domBound": group_dom_bound,
+            "totalRowsAttr": group_metrics["totalRowsAttr"],
+            "cachedRows": group_geometry["cachedRows"],
+            "cacheCap": 2000,
+            "containers": group_geometry["containers"],
+            "pageRequests": group_pages,
+            "groupFetches": len(group_fetches),
+        })
+
+        # 10. Unbound push clears the view and exposes the explicit empty state without synthetic metadata.
+        page.evaluate(
+            """sessionId => {
+                window.__pushSidebarMessage({
+                    type: 'SESSION_META',
+                    windowId: 991337,
+                    sessionId,
+                    sessionMeta: null
+                });
+            }""",
+            SESSION_ID,
+        )
+        next_frames(page, 2)
+        unbound = page.evaluate(
+            """() => {
+                const view = window.__sidebarTestView;
+                const empty = document.getElementById('tabs-empty-state');
+                return {
+                    sessionId: view.getSessionId(),
+                    cachedRows: view.getCachedRowCount(),
+                    containers: view.containers.size,
+                    domRowCount: document.querySelectorAll('#tabs-container .tab-item, #tabs-container .group-header').length,
+                    emptyHidden: empty?.hidden ?? null,
+                    emptyText: empty?.textContent ?? null,
+                    selectorValue: document.getElementById('session-selector')?.value ?? null
+                };
+            }"""
+        )
+        assert unbound["sessionId"] is None, unbound
+        assert unbound["cachedRows"] == 0 and unbound["containers"] == 0, unbound
+        assert unbound["domRowCount"] == 0, unbound
+        assert unbound["emptyHidden"] is False, unbound
+        assert re.search(r"No session active", unbound["emptyText"] or "") is not None, unbound
+        assert unbound["selectorValue"] == "", unbound
+        evidence["flows"].append({"name": "unbound-session-meta-clears-view", "domRowCount": 0, **unbound})
 
         # Global proofs across every request in the entire flow.
         final = dom_metrics(page)
@@ -702,11 +1027,17 @@ def run_flow(context, artifacts, extension, executable):
         assert final["logicalItemsMaxBatch"] == 0 and final["logicalItemsCalls"] == 0
         max_dom_rows = max(flow.get("domRowCount", 0) for flow in evidence["flows"])
         assert max_dom_rows <= dom_bound, (max_dom_rows, dom_bound)
+        geometry_checks = [initial_geometry, middle_geometry, bottom_geometry]
+        assert all(check["alignmentDelta"] <= 1.5 for check in geometry_checks), geometry_checks
         evidence["summary"] = {
-            "domRowBoundFormula": "ceil(clientHeight / 32) + 1 + 2 * overscan(20)",
+            "domRowBoundFormula": "ceil(clientHeight / 32) + 1 + 2 * overscan(20) + padding(10 top)",
             "domRowBound": dom_bound,
             "domRowsMaxObserved": max_dom_rows,
             "maxAllowedInBrief": 120,
+            "paddingY": PADDING_Y,
+            "totalHeightFormula": "totalRows * 32 + 2 * paddingY",
+            "initialScrollHeight": initial["scrollHeight"],
+            "initialCachedRows": initial_geometry["cachedRows"],
             "getSubTreeCalls": final["getSubTreeCalls"],
             "containerPageRequests": len(all_pages),
             "containerPageCallsMeasured": len(all_container_calls),
@@ -714,6 +1045,13 @@ def run_flow(context, artifacts, extension, executable):
             "maxLogicalItemsBatch": final["logicalItemsMaxBatch"],
             "logicalItemsCalls": final["logicalItemsCalls"],
             "deltaEnvelopesDelivered": len(final["deltas"]),
+            "geometryChecks": [
+                {"label": c["label"], "firstAbsRow": c["firstAbsRow"], "firstRowTopRel": c["firstRowTopRel"], "expectedTopRel": c["expectedTopRel"], "alignmentDelta": c["alignmentDelta"]}
+                for c in geometry_checks
+            ],
+            "groupHydration": next(flow for flow in evidence["flows"] if flow["name"] == "group-hydration-cache-cap"),
+            "searchLiveOnly": next(flow for flow in evidence["flows"] if flow["name"] == "search-live-only-rerun"),
+            "deleteHeight": next(flow for flow in evidence["flows"] if flow["name"] == "delete-row-only"),
             "sentMessageTypes": evidence["static_checks"]["sent_message_types"],
         }
         assert max_dom_rows <= 120
@@ -739,6 +1077,11 @@ def run_flow(context, artifacts, extension, executable):
                 pass
         raise
     finally:
+        if groups_page is not None and not groups_page.is_closed():
+            try:
+                groups_page.close()
+            except Exception:
+                pass
         (artifacts / "evidence.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
 
 
@@ -755,6 +1098,7 @@ def main():
     artifacts = Path(tempfile.mkdtemp(prefix="sidebar-core-deltas-", dir=base_dir))
     profile = artifacts / "profile"
     extension = REPO_ROOT / "src"
+    db_name = f"infinitabs-b3-sidebar-{int(time.time() * 1000)}-{os.getpid()}"
     print(f"Evidence/profile retained: {artifacts}", flush=True)
     executable = find_chromium_executable(args.executable_path)
     try:
@@ -770,7 +1114,7 @@ def main():
             )
             context.set_default_timeout(60000)
             try:
-                evidence = run_flow(context, artifacts, extension, executable)
+                evidence = run_flow(context, artifacts, extension, executable, db_name)
                 evidence["isolated_profile"] = str(profile)
                 evidence["chromium"] = context.browser.version
                 summary = evidence["summary"]
