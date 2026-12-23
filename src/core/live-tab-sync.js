@@ -8,6 +8,10 @@ import { resolveNativePlacement } from './live-placement.js';
 
 const extensionInternalUrlPattern = /^chrome-extension:\/\/[^/]+\/(?:mru|bridge)[^/]*\.html(?:[?#]|$)/i;
 
+// Upper bound for the background reconciliation of an onCreated tab that arrived while a mount token was still
+// unresolved past the short mountTokenTimeoutMs wait. Reaching the cap treats the tab as an ordinary user tab.
+const deferredMountHardCapMs = 30000;
+
 const getTabUrl = tab => {
     if (tab && typeof tab.pendingUrl === 'string' && tab.pendingUrl.length > 0) return tab.pendingUrl;
     if (tab && typeof tab.url === 'string') return tab.url;
@@ -134,6 +138,11 @@ export class LiveTabSync {
         // positional fallback is never used, so unrelated tabs can never consume a mount token or inherit its attachment.
         this.pendingMountTokens = [];
         this.inFlightMounts = new Map();
+        // Native tab IDs whose onCreated was observed while same-window mount tokens still had an unresolved tabId
+        // and the short mountTokenTimeoutMs wait expired without proof that the tab is unrelated. Rather than importing
+        // an ambiguous native tab under a new logical record, a background continuation waits (bounded by
+        // deferredMountHardCapMs) for the slow create calls to settle and reconciles the tab through the same per-tab queue.
+        this.deferredMountCandidateTabs = new Map();
 
         // Operation queues: per native tab (imports/group changes), per window (moves), per tab (metadata writes).
         this.tabQueues = new Map();
@@ -149,6 +158,9 @@ export class LiveTabSync {
         // programmatic grouping/moving so temporary -1 groupId feedback is never applied to the logical tree.
         this.closingTabIds = new Set();
         this.ungroupTimers = new Map();
+        // Reference counts of logical IDs with an active unmountLogicalIds call. syncWindowToSession consults this so
+        // it never clears unmountPending on a link whose strict unmount checkpoint or tabs.remove is still in flight.
+        this.unmountingLogicalIds = new Map();
 
         // SessionService registers temporary native bridge tab IDs here so session switches can keep a window alive
         // without ever importing, moving, or closing the bridge as a logical tab.
@@ -267,6 +279,26 @@ export class LiveTabSync {
             try { clearTimeout(timerId); } catch { /* Clearing an already-fired timer is harmless. */ }
         }
         this.ungroupTimers.clear();
+        for (const tabId of [...this.deferredMountCandidateTabs.keys()]) {
+            this.#cancelDeferredMountCandidate(tabId);
+        }
+    }
+
+    /**
+     * Suppresses and forgets a deferred mount-candidate continuation for one native tab id. Used on tabs.onRemoved
+     * (a closed tab must never be imported later) and on stop() (a stopped instance must ignore pending work).
+     * Clearing the hard-cap timer and waking its waiter prevents leaked timers or hanging continuation promises.
+     */
+    #cancelDeferredMountCandidate(tabId) {
+        const entry = this.deferredMountCandidateTabs.get(tabId);
+        if (!entry) return;
+        entry.handled = true;
+        if (entry.timer !== null) {
+            try { clearTimeout(entry.timer); } catch { /* ignore */ }
+            entry.timer = null;
+        }
+        if (this.deferredMountCandidateTabs.get(tabId) === entry) this.deferredMountCandidateTabs.delete(tabId);
+        if (typeof entry.cancelWait === 'function') entry.cancelWait();
     }
 
     #cancelUngroupTimer(tabId) {
@@ -792,23 +824,24 @@ export class LiveTabSync {
 
     /**
      * Waits for a specific mount token's chrome.tabs.create call to resolve its exact native tab, with a bounded
-     * safety timeout cleared as soon as the token settles. Returns null on timeout or create failure.
+     * safety timeout cleared as soon as the token settles. Returns { tab, timedOut } so callers can distinguish a
+     * create that resolved to another tab (or failed) from one that is still genuinely unresolved after the timeout.
      */
     #waitForTokenCreatedTab(token) {
-        if (token.createdTab) return Promise.resolve(token.createdTab);
+        if (token.createdTab) return Promise.resolve({ tab: token.createdTab, timedOut: false });
         return new Promise(resolve => {
             let finished = false;
             const timer = setTimeout(() => {
                 if (finished) return;
                 finished = true;
-                resolve(null);
+                resolve({ tab: null, timedOut: true });
             }, this.mountTokenTimeoutMs);
             if (timer && typeof timer.unref === 'function') timer.unref();
             token.settled.then(tab => {
                 if (finished) return;
                 finished = true;
                 clearTimeout(timer);
-                resolve(tab && typeof tab === 'object' ? tab : null);
+                resolve({ tab: tab && typeof tab === 'object' ? tab : null, timedOut: false });
             });
         });
     }
@@ -816,29 +849,36 @@ export class LiveTabSync {
     /**
      * Resolves whether a tabs.onCreated observation belongs to a pending mount. A token is a match only when its
      * known tabId equals the observed native id, or its createdTabPromise resolves to a native tab with that exact id.
-     * Unrelated tabs return null and fall through to normal unmapped placement; no URL or positional matching occurs.
+     * Unrelated tabs return { token: null, unresolvedTokens: [] } and fall through to normal unmapped placement; no URL
+     * or positional matching occurs. When the bounded wait expires while same-window tokens are still unresolved,
+     * unresolvedTokens reports them so the caller can defer the ambiguous tab instead of importing it immediately.
      */
     async #resolveMountTokenForCreatedTab(tab) {
-        if (!tab || tab.id === undefined || tab.id === null) return null;
+        if (!tab || tab.id === undefined || tab.id === null) return { token: null, unresolvedTokens: [] };
         const candidates = this.pendingMountTokens.filter(token => !token.released && token.windowId === tab.windowId);
-        if (candidates.length === 0) return null;
+        if (candidates.length === 0) return { token: null, unresolvedTokens: [] };
         for (const token of candidates) {
-            if (token.tabId !== null && token.tabId === tab.id) return token;
+            if (token.tabId !== null && token.tabId === tab.id) return { token, unresolvedTokens: [] };
         }
         const unresolved = candidates.filter(token => token.tabId === null);
-        if (unresolved.length === 0) return null;
+        if (unresolved.length === 0) return { token: null, unresolvedTokens: [] };
         const resolved = await Promise.all(unresolved.map(async token => ({
             token,
-            resolvedTab: await this.#waitForTokenCreatedTab(token)
+            outcome: await this.#waitForTokenCreatedTab(token)
         })));
         for (const entry of resolved) {
-            if (entry.resolvedTab && entry.resolvedTab.id === tab.id) return entry.token;
+            if (entry.outcome.tab && entry.outcome.tab.id === tab.id) return { token: entry.token, unresolvedTokens: [] };
         }
         // A concurrent create resolution may have populated tabId while the waits above were pending.
         for (const token of unresolved) {
-            if (token.tabId !== null && token.tabId === tab.id) return token;
+            if (token.tabId !== null && token.tabId === tab.id) return { token, unresolvedTokens: [] };
         }
-        return null;
+        // Only tokens whose bounded wait timed out while still unresolved (not resolved to another tab id, not
+        // released by a failed/finished mount) are ambiguous with respect to the observed native tab.
+        const unresolvedTokens = resolved
+            .filter(entry => entry.outcome.timedOut && !entry.token.released && entry.token.tabId === null)
+            .map(entry => entry.token);
+        return { token: null, unresolvedTokens };
     }
 
     #releasePendingMountToken(token) {
@@ -1045,7 +1085,31 @@ export class LiveTabSync {
             token.tabId = createdTab.id;
             token.createdTab = createdTab;
             token.resolveCreatedTab(createdTab);
-            await this.#attachMountedTab(token, createdTab);
+            const attachment = await this.#attachMountedTab(token, createdTab);
+            // Never report mounted for logicalId unless the shared attachment actually mapped this native tab to it.
+            // Another owner may have attached the created native tab first (mapped-other); report an honest conflict
+            // with the observed mapping instead of a false mounted result.
+            const actualMappedLogicalId = this.repository.liveByNativeTabId.get(createdTab.id) ?? null;
+            if (attachment?.action === 'mapped-other' || (actualMappedLogicalId !== null && actualMappedLogicalId !== logicalId)) {
+                return {
+                    action: 'conflict',
+                    reason: 'already-mapped-other',
+                    tabId: createdTab.id,
+                    logicalId,
+                    mappedLogicalId: actualMappedLogicalId ?? attachment?.logicalId ?? null,
+                    windowId: createdTab.windowId ?? windowId
+                };
+            }
+            if (actualMappedLogicalId !== logicalId) {
+                return {
+                    action: 'skipped',
+                    reason: 'mount-not-attached',
+                    tabId: createdTab.id,
+                    logicalId,
+                    mappedLogicalId: actualMappedLogicalId,
+                    windowId: createdTab.windowId ?? windowId
+                };
+            }
             return { action: 'mounted', tabId: createdTab.id, logicalId, windowId: createdTab.windowId ?? windowId };
         } finally {
             this.#releasePendingMountToken(token);
@@ -1103,13 +1167,20 @@ export class LiveTabSync {
         if (this.#isInternalTab(current)) return;
         if (this.repository.liveByNativeTabId.get(tabId)) return;
 
-        const token = await this.#resolveMountTokenForCreatedTab(current);
-        if (token) {
+        const mountMatch = await this.#resolveMountTokenForCreatedTab(current);
+        if (mountMatch.token) {
             try {
-                await this.#attachMountedTab(token, current);
+                await this.#attachMountedTab(mountMatch.token, current);
             } catch (error) {
                 console.warn('[LiveTabSync] pending mount attachment failed in onCreated', tabId, error);
             }
+            return;
+        }
+        if (mountMatch.unresolvedTokens.length > 0) {
+            // Same-window mount creates were still unresolved after the bounded wait: this native tab may be one of
+            // their results. Return from the per-tab queue promptly and reconcile in the background instead of
+            // importing an ambiguous tab under a fresh logical record that would race the mount attachment.
+            this.#deferCreatedTabForUnresolvedMount(current, mountMatch.unresolvedTokens);
             return;
         }
 
@@ -1122,13 +1193,111 @@ export class LiveTabSync {
         this.#rememberNativeSnapshot(latest);
         if (this.#isInternalTab(latest)) return;
         if (this.repository.liveByNativeTabId.get(tabId)) return;
-        const lateToken = await this.#resolveMountTokenForCreatedTab(latest);
-        if (lateToken) {
-            try { await this.#attachMountedTab(lateToken, latest); } catch (error) {
+        const lateMountMatch = await this.#resolveMountTokenForCreatedTab(latest);
+        if (lateMountMatch.token) {
+            try { await this.#attachMountedTab(lateMountMatch.token, latest); } catch (error) {
                 console.warn('[LiveTabSync] late pending mount attachment failed in onCreated', tabId, error);
             }
             return;
         }
+        if (lateMountMatch.unresolvedTokens.length > 0) {
+            this.#deferCreatedTabForUnresolvedMount(latest, lateMountMatch.unresolvedTokens);
+            return;
+        }
+        await this.#createLogicalTabForNative(latest, sessionId);
+    }
+
+    /**
+     * Starts the background reconciliation continuation for a tabs.onCreated observation that could not be classified
+     * as mount-owned or user-owned within mountTokenTimeoutMs. The continuation is intentionally not awaited by the
+     * per-tab queue: it waits for the unresolved mount tokens' createdTabPromise (bounded by deferredMountHardCapMs),
+     * then either does nothing because a mount owns the tab, or enqueues the normal user-tab import on tabQueues.
+     */
+    #deferCreatedTabForUnresolvedMount(tab, unresolvedTokens) {
+        const tabId = tab.id;
+        if (tabId === undefined || tabId === null) return;
+        if (this.deferredMountCandidateTabs.has(tabId)) return;
+        const entry = { timer: null, handled: false, cancelWait: null };
+        this.deferredMountCandidateTabs.set(tabId, entry);
+        const hardCap = new Promise(resolve => {
+            // Waking this promise early on tab removal or stop lets the continuation observe entry.handled and exit.
+            entry.cancelWait = resolve;
+            entry.timer = setTimeout(() => {
+                if (entry.handled) return;
+                resolve('hard-cap');
+            }, deferredMountHardCapMs);
+            if (entry.timer && typeof entry.timer.unref === 'function') entry.timer.unref();
+        });
+        const waitForTokenResolution = token => {
+            if (token.createdTab) return Promise.resolve(token.createdTab);
+            return token.createdTabPromise.then(
+                value => (value && typeof value === 'object' ? value : null),
+                () => null
+            );
+        };
+        const cleanup = () => {
+            if (entry.timer !== null) {
+                try { clearTimeout(entry.timer); } catch { /* ignore */ }
+                entry.timer = null;
+            }
+            if (this.deferredMountCandidateTabs.get(tabId) === entry) this.deferredMountCandidateTabs.delete(tabId);
+        };
+        const continuation = (async () => {
+            try {
+                await Promise.race([
+                    Promise.all(unresolvedTokens.map(waitForTokenResolution)),
+                    hardCap
+                ]);
+                // The tab was closed or the sync stopped while waiting: never import a removed tab.
+                if (entry.handled || this.deferredMountCandidateTabs.get(tabId) !== entry) return;
+                // A resolved token belonging to this exact native tab proves the mount path owns it; the mount method
+                // or its shared attachment helper attaches it to token.logicalId, so user-tab import must do nothing.
+                if (unresolvedTokens.some(token => token.tabId === tabId || token.createdTab?.id === tabId)) return;
+                if (this.repository.liveByNativeTabId.get(tabId)) return;
+                await this.#enqueueTabQueue(tabId, () => {
+                    if (entry.handled) return undefined;
+                    return this.#importDeferredCreatedTab(tabId);
+                });
+            } catch (error) {
+                console.warn('[LiveTabSync] deferred mount candidate reconciliation failed', tabId, error);
+            } finally {
+                cleanup();
+            }
+        })();
+        entry.continuation = continuation;
+    }
+
+    /**
+     * Runs the normal unmapped user-tab import for a deferred mount candidate once mount tokens resolved elsewhere
+     * or the hard cap elapsed. Executes inside the same per-tab queue as sync/events and re-validates mapping,
+     * ownership, token ownership and native liveness before creating any logical record.
+     */
+    async #importDeferredCreatedTab(tabId) {
+        if (this.closingTabIds.has(tabId)) return;
+        if (this.repository.liveByNativeTabId.get(tabId)) return;
+        if (this.ownership.has(tabId)) return;
+        if (this.pendingMountTokens.some(token => !token.released && (token.tabId === tabId || token.createdTab?.id === tabId))) return;
+        const located = await this.#locateNativeTab(tabId);
+        if (located.exists !== true || !located.tab) return;
+        const current = located.tab;
+        if (current.id !== tabId) return;
+        this.#rememberNativeSnapshot(current);
+        if (this.#isInternalTab(current)) return;
+        if (this.repository.liveByNativeTabId.get(tabId)) return;
+        if (this.ownership.has(tabId)) return;
+        if (this.pendingMountTokens.some(token => !token.released && (token.tabId === tabId || token.createdTab?.id === tabId))) return;
+        const sessionId = await this.#getWindowSession(current.windowId);
+        if (!sessionId) return;
+        // Re-read native facts after the session lookup because the tab may have closed, moved, or been mounted meanwhile.
+        const locatedLatest = await this.#locateNativeTab(tabId);
+        if (locatedLatest.exists !== true || !locatedLatest.tab) return;
+        const latest = locatedLatest.tab;
+        if (latest.id !== tabId) return;
+        this.#rememberNativeSnapshot(latest);
+        if (this.#isInternalTab(latest)) return;
+        if (this.repository.liveByNativeTabId.get(tabId)) return;
+        if (this.ownership.has(tabId)) return;
+        if (this.pendingMountTokens.some(token => !token.released && (token.tabId === tabId || token.createdTab?.id === tabId))) return;
         await this.#createLogicalTabForNative(latest, sessionId);
     }
 
@@ -1239,7 +1408,33 @@ export class LiveTabSync {
     async #ensureExistingMappingInSession(tab, logicalId, sessionId) {
         const node = await this.repository.getNode(logicalId);
         if (!node || node.kind !== 'tab') return 'skipped';
-        if (node.sessionId === sessionId) return 'attached';
+        if (node.sessionId === sessionId) {
+            // The logical node already belongs to this session, but the native tab may have moved to another window
+            // without an observed onMoved event (or the stored row may be missing). Refresh the existing liveLinks
+            // row through attachLive so its windowId reflects the current native window; attachLive updates the row
+            // keyed by nativeTabId and therefore never duplicates it.
+            let existingLinks = [];
+            try {
+                const links = await this.repository.getLiveLinksForLogical(logicalId);
+                if (Array.isArray(links)) existingLinks = links;
+            } catch (error) {
+                console.warn('[LiveTabSync] failed to read live links for existing mapping refresh', logicalId, error);
+            }
+            const storedLink = existingLinks.find(link => link && link.nativeTabId === tab.id) ?? null;
+            if (!storedLink || storedLink.windowId !== tab.windowId) {
+                try {
+                    const snapshot = this.#nativeSnapshot({
+                        ...tab,
+                        groupId: Number.isInteger(tab.groupId) ? tab.groupId : -1
+                    });
+                    const attachReceipt = await this.repository.attachLive(snapshot, logicalId);
+                    await this.#awaitReceiptDurable(attachReceipt);
+                } catch (error) {
+                    console.warn('[LiveTabSync] failed to refresh stale live link window for existing mapping', logicalId, error);
+                }
+            }
+            return 'attached';
+        }
         try {
             await this.#migrateLogicalTabToDestinationSession(tab, logicalId, node, sessionId);
             return 'attached';
@@ -1371,6 +1566,8 @@ export class LiveTabSync {
     #handleTabRemoved(tabId, removeInfo) {
         if (tabId === undefined || tabId === null) return;
         this.#cancelUngroupTimer(tabId);
+        // A deferred mount candidate that disappears must drop its hard-cap timer and suppress any later import.
+        this.#cancelDeferredMountCandidate(tabId);
         // A close owned by unmountLogicalIds is already checkpointed/detached by the unmount path itself; ignore its
         // native removal feedback so the strict checkpoint is not duplicated or raced.
         if (this.closingTabIds.has(tabId)) return;
@@ -1654,22 +1851,38 @@ export class LiveTabSync {
         const uniqueIds = [...new Set(logicalIds)];
         const unmountedIds = [];
         const failedIds = [];
+        // Mark every logical id in flight for the entire unmount operation (including the initial live-link read
+        // before closingTabIds is populated) so concurrent syncWindowToSession never clears unmountPending early.
+        const trackedIds = [];
         for (const logicalId of uniqueIds) {
-            if (typeof logicalId !== 'string' || logicalId.length === 0) {
-                failedIds.push(logicalId);
-                continue;
+            if (typeof logicalId !== 'string' || logicalId.length === 0) continue;
+            this.unmountingLogicalIds.set(logicalId, (this.unmountingLogicalIds.get(logicalId) ?? 0) + 1);
+            trackedIds.push(logicalId);
+        }
+        try {
+            for (const logicalId of uniqueIds) {
+                if (typeof logicalId !== 'string' || logicalId.length === 0) {
+                    failedIds.push(logicalId);
+                    continue;
+                }
+                try {
+                    const status = await this.#unmountSingleLogical(logicalId);
+                    if (status === 'unmounted') unmountedIds.push(logicalId);
+                    else if (status === 'failed') failedIds.push(logicalId);
+                    // 'skipped' protected/internal attachments are returned neither closed nor failed.
+                } catch (error) {
+                    console.warn('[LiveTabSync] unmount failed', logicalId, error);
+                    failedIds.push(logicalId);
+                }
             }
-            try {
-                const status = await this.#unmountSingleLogical(logicalId);
-                if (status === 'unmounted') unmountedIds.push(logicalId);
-                else if (status === 'failed') failedIds.push(logicalId);
-                // 'skipped' protected/internal attachments are returned neither closed nor failed.
-            } catch (error) {
-                console.warn('[LiveTabSync] unmount failed', logicalId, error);
-                failedIds.push(logicalId);
+            return { unmountedIds, failedIds };
+        } finally {
+            for (const logicalId of trackedIds) {
+                const count = this.unmountingLogicalIds.get(logicalId) ?? 0;
+                if (count > 1) this.unmountingLogicalIds.set(logicalId, count - 1);
+                else this.unmountingLogicalIds.delete(logicalId);
             }
         }
-        return { unmountedIds, failedIds };
     }
 
     /**
@@ -1682,6 +1895,10 @@ export class LiveTabSync {
         const pendingNativeIds = new Set();
         for (const link of links) {
             if (!link || link.unmountPending !== true || !Number.isInteger(link.nativeTabId)) continue;
+            // Never clear the replayable unmount marker while an unmountLogicalIds call is actively checkpointing or
+            // closing this tab: the marker must stay until tabs.remove completes or the unmount fails.
+            if (this.closingTabIds.has(link.nativeTabId)) continue;
+            if ((this.unmountingLogicalIds.get(link.logicalId) ?? 0) > 0) continue;
             if (openNativeIds) {
                 if (openNativeIds.has(link.nativeTabId)) pendingNativeIds.add(link.nativeTabId);
             } else {

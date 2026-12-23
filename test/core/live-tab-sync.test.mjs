@@ -1812,3 +1812,268 @@ test('per-tab queue map removes only the current chain so an older settled task 
     await chainB.catch(() => {});
     assert.equal(liveTabSync.tabQueues.has(tab.id), false);
 });
+
+// ---------------------------------------------------------------------------
+// Review finding C1 follow-up: mount token timeout must defer ambiguous import
+// ---------------------------------------------------------------------------
+
+test('mount token timeout race defers onCreated import so slow create attaches saved logical without duplicate node', async () => {
+    const harness = await createSyncHarness({ mountTokenTimeoutMs: 30 });
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    // Session creation already consumed uuid logical-1, so the saved mount target is logical-2; a duplicate import would become logical-3.
+    const saved = await harness.createLogicalTab({ url: 'https://saved-timeout.example/page', title: 'Saved timeout' });
+    assert.equal(saved.logicalId, 'logical-2');
+    assert.equal(mock.nextTabId, 1, 'first native created tab must receive id 1');
+    // MockChrome.create emits onCreated synchronously with native tab id 1, then holds the create promise 90 ms.
+    mock.createHook = async () => { await new Promise(resolve => setTimeout(resolve, 90)); };
+    const result = await liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    mock.createHook = null;
+    assert.equal(result.action, 'mounted');
+    assert.equal(result.tabId, 1);
+    assert.equal(result.logicalId, saved.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(1), saved.logicalId, 'mount must report the actual native mapping');
+    await waitFor(() => liveTabSync.deferredMountCandidateTabs.size === 0 && !liveTabSync.tabQueues.has(1), 'deferred candidate cleanup');
+    // Allow any stray queued import continuation to run so a duplicate node would surface.
+    await new Promise(resolve => setTimeout(resolve, 60));
+    const nodes = await harness.readNodes();
+    const links = await harness.readLiveLinks();
+    const sameUrlNodes = nodes.filter(node => node.url === 'https://saved-timeout.example/page');
+    assert.equal(sameUrlNodes.length, 1, 'only one logical tab may exist for the mounted URL');
+    assert.equal(sameUrlNodes[0].logicalId, saved.logicalId);
+    assert.equal(nodes.some(node => node.logicalId === 'logical-3'), false, 'no duplicate logical-3 node may be left behind');
+    assert.equal(links.filter(link => link.nativeTabId === 1).length, 1);
+    assert.equal(links.find(link => link.nativeTabId === 1).logicalId, saved.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(1), saved.logicalId);
+});
+
+test('slow mount deferral still imports an unrelated user tab created during the create window', async () => {
+    const harness = await createSyncHarness({ mountTokenTimeoutMs: 30 });
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const saved = await harness.createLogicalTab({ url: 'https://slow-mount.example/page', title: 'Slow mount' });
+    mock.nextTabId = 1000;
+    mock.deferCreatedEmit = true;
+    let releaseCreate;
+    const createGate = new Promise(resolve => { releaseCreate = resolve; });
+    let enteredCreateResolve;
+    const enteredCreate = new Promise(resolve => { enteredCreateResolve = resolve; });
+    mock.createHook = async () => {
+        enteredCreateResolve();
+        await createGate;
+    };
+    const mountPromise = liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    await enteredCreate;
+    const userTab = mock.seedTab({ windowId: 1, index: 1, id: 777, url: 'https://user-during-mount.example/b', title: 'User during mount' });
+    mock.emitCreated(userTab.id);
+    // Past mountTokenTimeoutMs (30 ms) the ambiguous user tab must wait in deferredMountCandidateTabs rather than be imported immediately.
+    await new Promise(resolve => setTimeout(resolve, 90));
+    assert.equal(liveTabSync.deferredMountCandidateTabs.has(777), true, 'ambiguous user tab must be deferred while mount create is unresolved');
+    assert.equal(repository.liveByNativeTabId.has(777), false, 'deferred user tab must not be imported before mount tokens resolve');
+    releaseCreate();
+    const result = await mountPromise;
+    mock.createHook = null;
+    mock.deferCreatedEmit = false;
+    assert.equal(result.action, 'mounted');
+    assert.equal(result.tabId, 1000);
+    assert.equal(result.logicalId, saved.logicalId);
+    // Late onCreated for the mount tab itself must be an idempotent no-op.
+    mock.emitCreated(1000);
+    await waitFor(async () => {
+        const nodes = await harness.readNodes();
+        const links = await harness.readLiveLinks();
+        return links.some(link => link.nativeTabId === 1000 && link.logicalId === saved.logicalId)
+            && links.some(link => link.nativeTabId === 777)
+            && nodes.some(node => node.logicalId !== saved.logicalId && node.url === 'https://user-during-mount.example/b');
+    }, 'slow mount and unrelated user tab both reconciled', 1500);
+    const nodes = await harness.readNodes();
+    const links = await harness.readLiveLinks();
+    const userLogicalId = repository.liveByNativeTabId.get(777);
+    assert.ok(userLogicalId && userLogicalId !== saved.logicalId, 'user tab must own a separate logical record');
+    assert.equal(repository.liveByNativeTabId.get(1000), saved.logicalId);
+    assert.equal(links.length, 2);
+    assert.equal(links.find(link => link.nativeTabId === 777).logicalId, userLogicalId);
+    assert.equal(links.find(link => link.nativeTabId === 1000).logicalId, saved.logicalId);
+    assert.equal(nodes.length, 2);
+});
+
+test('closing a deferred mount-candidate tab clears its entry and suppresses later import', async () => {
+    const harness = await createSyncHarness({ mountTokenTimeoutMs: 30 });
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const saved = await harness.createLogicalTab({ url: 'https://slow-mount-close.example/page', title: 'Slow close mount' });
+    mock.nextTabId = 1000;
+    mock.deferCreatedEmit = true;
+    let releaseCreate;
+    const createGate = new Promise(resolve => { releaseCreate = resolve; });
+    let enteredCreateResolve;
+    const enteredCreate = new Promise(resolve => { enteredCreateResolve = resolve; });
+    mock.createHook = async () => {
+        enteredCreateResolve();
+        await createGate;
+    };
+    const mountPromise = liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    await enteredCreate;
+    const userTab = mock.seedTab({ windowId: 1, index: 1, id: 778, url: 'https://closed-during-mount.example/', title: 'Closed during mount' });
+    mock.emitCreated(userTab.id);
+    await waitFor(() => liveTabSync.deferredMountCandidateTabs.has(778), 'user tab entered deferred candidates');
+    mock.closeTabExternally(778);
+    assert.equal(liveTabSync.deferredMountCandidateTabs.has(778), false, 'tabs.onRemoved must remove the deferred candidate entry');
+    releaseCreate();
+    const result = await mountPromise;
+    mock.createHook = null;
+    mock.deferCreatedEmit = false;
+    assert.equal(result.action, 'mounted');
+    assert.equal(result.tabId, 1000);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    const nodes = await harness.readNodes();
+    const links = await harness.readLiveLinks();
+    assert.equal(nodes.length, 1, 'closed deferred tab must never create a logical node later');
+    assert.equal(nodes[0].logicalId, saved.logicalId);
+    assert.equal(links.length, 1);
+    assert.equal(links[0].logicalId, saved.logicalId);
+    assert.equal(repository.liveByNativeTabId.has(778), false);
+    assert.equal(liveTabSync.deferredMountCandidateTabs.size, 0);
+});
+
+test('mount reports an honest conflict result when the created native tab is already mapped to another logical record', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const other = await harness.createLogicalTab({ url: 'https://already-mapped-other.example/', title: 'Other' });
+    const saved = await harness.createLogicalTab({ url: 'https://conflict-mount.example/page', title: 'Conflict mount' });
+    mock.createHook = async snapshot => {
+        // Externally pre-attach the created native tab to another logical record before focusOrMount attaches it.
+        const receipt = await repository.attachLive({
+            nativeTabId: snapshot.id,
+            windowId: snapshot.windowId,
+            groupId: snapshot.groupId ?? -1,
+            index: snapshot.index ?? 0,
+            url: snapshot.url,
+            title: snapshot.title,
+            lastKnownUrl: snapshot.url,
+            lastKnownTitle: snapshot.title
+        }, other.logicalId);
+        await receipt.materialized;
+    };
+    const result = await liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    mock.createHook = null;
+    assert.notEqual(result.action, 'mounted', 'must never report mounted when the native tab is mapped to another logical id');
+    assert.ok(result.action === 'conflict' || result.action === 'skipped', `expected conflict or skipped, got ${JSON.stringify(result)}`);
+    assert.equal(result.reason, 'already-mapped-other');
+    assert.equal(result.tabId, 1);
+    assert.equal(result.logicalId, saved.logicalId);
+    assert.equal(result.mappedLogicalId, other.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(1), other.logicalId);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const nodes = await harness.readNodes();
+    const links = await harness.readLiveLinks();
+    assert.equal(nodes.length, 2, 'mount must not create a duplicate logical node for the conflicting mapping');
+    assert.equal(links.length, 1);
+    assert.equal(links[0].nativeTabId, 1);
+    assert.equal(links[0].logicalId, other.logicalId);
+});
+
+// ---------------------------------------------------------------------------
+// Review finding: sync must not clear unmountPending while unmount is in flight
+// ---------------------------------------------------------------------------
+
+test('syncWindowToSession never clears unmountPending while an unmount checkpoint is in flight', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, url: 'https://pending-unmount-initial.test/', title: 'Pending initial' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'tab imported before gated unmount');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    assert.ok(logicalId);
+    mock.setTabSilently(tab.id, { url: 'https://pending-unmount-final.test/page', title: 'Pending final' });
+
+    const order = [];
+    let releaseDurable;
+    const durableGate = new Promise(resolve => { releaseDurable = resolve; });
+    repository.commitLiveMetadataCheckpoint = async (links, metadata) => {
+        order.push('checkpoint');
+        const nodeReceipt = await repository.updateTabMetadata(logicalId, metadata);
+        const rows = await repository.store.readAll('liveLinks');
+        const marked = rows.map(row => row.nativeTabId === tab.id ? { ...row, unmountPending: true } : row);
+        const flagReceipt = await repository.replaceLiveLinks(marked);
+        await flagReceipt.materialized;
+        return {
+            seq: nodeReceipt.seq,
+            value: undefined,
+            durable: durableGate.then(() => Promise.all([nodeReceipt.durable, flagReceipt.durable])).then(() => { order.push('checkpoint-durable'); }),
+            materialized: durableGate.then(() => undefined)
+        };
+    };
+    const clearCalls = [];
+    repository.clearUnmountPending = async nativeTabIds => {
+        clearCalls.push([...nativeTabIds]);
+        const rows = await repository.store.readAll('liveLinks');
+        const target = new Set(nativeTabIds);
+        const updated = rows.map(row => target.has(row.nativeTabId) ? { ...row, unmountPending: false } : row);
+        return repository.replaceLiveLinks(updated);
+    };
+    const originalRemove = mock.tabs.remove;
+    mock.tabs.remove = async ids => {
+        order.push('tabs.remove');
+        return originalRemove.call(mock.tabs, ids);
+    };
+
+    let unmountSettled = false;
+    const unmountPromise = liveTabSync.unmountLogicalIds([logicalId]).then(result => {
+        unmountSettled = true;
+        return result;
+    });
+    await waitFor(async () => {
+        const rows = await harness.readLiveLinks();
+        return rows.find(row => row.nativeTabId === tab.id)?.unmountPending === true;
+    }, 'unmountPending checkpoint materialized while durable remains gated');
+    assert.equal(unmountSettled, false);
+
+    // While the durable checkpoint is gated and the native tab is still open, window sync observes the row but must not clear unmountPending.
+    const syncResult = await liveTabSync.syncWindowToSession(1, sessionId);
+    assert.equal(syncResult.attached, 1);
+    assert.equal(syncResult.created, 0);
+    assert.equal(clearCalls.filter(ids => ids.includes(tab.id)).length, 0, 'clearUnmountPending must never be called with a closing native tab id');
+    assert.equal(clearCalls.length, 0, 'no unmountPending row may be cleared during an active unmount');
+    assert.equal(unmountSettled, false);
+
+    releaseDurable();
+    const result = await unmountPromise;
+    assert.deepEqual(result, { unmountedIds: [logicalId], failedIds: [] });
+    assert.ok(order.indexOf('checkpoint') < order.indexOf('checkpoint-durable'));
+    assert.ok(order.indexOf('checkpoint-durable') < order.indexOf('tabs.remove'));
+    assert.equal(repository.liveByNativeTabId.has(tab.id), false);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 0, 'live link detached after gated unmount completes');
+});
+
+// ---------------------------------------------------------------------------
+// Review finding: same-session mapping stale windowId refresh during sync
+// ---------------------------------------------------------------------------
+
+test('syncWindowToSession refreshes stale liveLink windowId for an existing same-session mapping', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId: s1 } = harness;
+    const logical = await harness.createLogicalTab({ sessionId: s1, url: 'https://window-refresh.example/page', title: 'Window refresh' });
+    const nativeTab = mock.seedTab({ windowId: 1, index: 0, id: 420, url: logical.url, title: logical.title });
+    await harness.attachNative(nativeTab, logical.logicalId);
+    let links = await harness.readLiveLinks();
+    assert.equal(links.find(link => link.nativeTabId === 420)?.windowId, 1);
+    // Simulate a cross-window relocation whose onMoved event was missed: only native state moves to window 2.
+    mock.addWindow(2);
+    mock.tabsById.get(420).windowId = 2;
+    mock.tabsById.get(420).index = 0;
+    const result = await liveTabSync.syncWindowToSession(2, s1);
+    assert.equal(result.attached, 1);
+    assert.equal(result.created, 0);
+    assert.equal(result.skipped, 0);
+    links = await harness.readLiveLinks();
+    const rowsForNative = links.filter(link => link.nativeTabId === 420);
+    assert.equal(rowsForNative.length, 1, 'refreshing a stale mapping must update the existing live link row without duplication');
+    assert.equal(rowsForNative[0].windowId, 2);
+    assert.equal(rowsForNative[0].logicalId, logical.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(420), logical.logicalId);
+    assert.equal((await harness.readNodes()).length, 1);
+    assert.equal((await mock.tabs.query({ windowId: 1 })).length, 0);
+});
