@@ -1195,6 +1195,39 @@ test('switchSession retry reuses and closes protected bridge 101 left by a faile
     assert.equal(chromeMock.getBookmarkAccessCount(), 0);
 });
 
+test('switchSession prunes externally closed retained protected bridge IDs from both protection sets', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionA = await createSession(harness, 'Dead Bridge A');
+    const sessionB = await createSession(harness, 'Dead Bridge B');
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://dead-bridge-target.test/', title: 'Dead Bridge Target' }]);
+    const bridgeUrl = chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace');
+    const win = chromeMock.addWindow({ id: 1, tabs: [{ id: 100, url: 'https://dead-bridge-source.test/', title: 'Dead Bridge Source' }] });
+    await service.bindWindowToSession(win.id, sessionA.sessionId);
+    // Simulate a bridge retained by an earlier failed switch that the user then closed externally while source tab 100 kept the window alive.
+    chromeMock.addTab(win.id, { id: 101, url: bridgeUrl, title: 'Retained Bridge 101' });
+    service.protectedBridgeTabIds.add(101);
+    liveSync.protectedTabIds.add(101);
+    await chromeMock.api.tabs.remove(101);
+    assert.ok(!chromeMock.getTabs(win.id).some(tab => tab.id === 101));
+    assert.ok(service.protectedBridgeTabIds.has(101));
+    assert.ok(liveSync.protectedTabIds.has(101));
+
+    const result = await service.switchSession(1, sessionB.sessionId);
+
+    assert.equal(result.sessionId, sessionB.sessionId);
+    assert.equal(service.getWindowSession(1), sessionB.sessionId);
+    assert.equal(service.protectedBridgeTabIds.has(101), false);
+    assert.equal(liveSync.protectedTabIds.has(101), false);
+    assert.equal(service.protectedBridgeTabIds.size, 0);
+    assert.equal(liveSync.protectedTabIds.size, 0);
+    const finalTabs = chromeMock.getTabs(1);
+    assert.equal(finalTabs.length, 1);
+    assert.ok(finalTabs.some(tab => tab.url === 'https://dead-bridge-target.test/'));
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+    assert.equal(chromeMock.getBookmarkAccessCount(), 0);
+});
+
 test('switchSession cleans a retained bridge after mountTarget=false on a later mounted switch, including same-session mount', async () => {
     const harness = await createHarness();
     const { chromeMock, service, repo, liveSync } = harness;
@@ -1482,6 +1515,123 @@ test('restoreWorkspace late close-phase failure drops closed old windows and res
     assert.equal(metaB.lastBoundWindowId, 202);
     assert.equal(metaA.lastBoundWindowId, replacementA, 'kept replacement bound to session A must remain its lastBoundWindowId');
     assert.ok(!closedIds.includes(metaA.lastBoundWindowId));
+    assert.equal(service.restoringWorkspace, false);
+});
+
+test('restoreWorkspace rollback excludes a kept replacement omitted by authoritative getAll from windowToSession and lastBoundWindowId', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo } = harness;
+    const sessionA = await createSession(harness, 'Vanished Kept A');
+    const sessionB = await createSession(harness, 'Vanished Kept B');
+    await createTabs(repo, sessionA.sessionId, [{ url: 'https://vanished-kept-a.test/', title: 'Vanished Kept A' }]);
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://vanished-kept-b.test/', title: 'Vanished Kept B' }]);
+    const oldA = chromeMock.addWindow({ id: 601, tabs: [] });
+    const oldB = chromeMock.addWindow({ id: 602, tabs: [] });
+    await service.bindWindowToSession(oldA.id, sessionA.sessionId, { syncLive: false });
+    await service.bindWindowToSession(oldB.id, sessionB.sessionId, { syncLive: false });
+    const createdIds = [];
+    service.windowRuntime = {
+        getAll: async () => chromeMock.api.windows.getAll(),
+        create: async data => {
+            const win = await chromeMock.api.windows.create(data);
+            createdIds.push(win.id);
+            return win;
+        },
+        remove: async id => {
+            if (id === 602) {
+                // The replacement for session A disappears externally while the close phase is about to fail on old window B.
+                if (createdIds[0] !== undefined) await chromeMock.api.windows.remove(createdIds[0]);
+                throw new Error('injected old window B close failure');
+            }
+            return chromeMock.api.windows.remove(id);
+        },
+        update: async (id, info) => chromeMock.api.windows.update(id, info)
+    };
+    await assert.rejects(
+        () => service.restoreWorkspace({
+            id: 'vanished-kept-replacement',
+            sessions: [
+                { sessionId: sessionA.sessionId, windowId: 601 },
+                { sessionId: sessionB.sessionId, windowId: 602 }
+            ]
+        }),
+        /injected old window B close failure/
+    );
+    assert.equal(createdIds.length, 2);
+    const replacementA = createdIds[0];
+    const replacementB = createdIds[1];
+    assert.equal(chromeMock.windows.has(601), false);
+    assert.equal(chromeMock.windows.has(602), true);
+    assert.equal(chromeMock.windows.has(replacementA), false, 'kept replacement A must be gone from the authoritative getAll snapshot');
+    assert.equal(chromeMock.windows.has(replacementB), false);
+    assert.deepEqual(service.windowToSession, { '602': sessionB.sessionId });
+    assert.equal(Object.prototype.hasOwnProperty.call(service.windowToSession, String(replacementA)), false);
+    assert.equal(service.getWindowSession(replacementA), null);
+    assert.deepEqual(chromeMock.storageData.windowToSession, service.windowToSession);
+    const metaA = await repo.getSession(sessionA.sessionId);
+    const metaB = await repo.getSession(sessionB.sessionId);
+    assert.notEqual(metaA.lastBoundWindowId, replacementA);
+    assert.equal(metaA.lastBoundWindowId, null, 'session A has no surviving bound window after its kept replacement vanished');
+    assert.equal(metaB.lastBoundWindowId, 602);
+    assert.equal(service.restoringWorkspace, false);
+});
+
+test('restoreWorkspace rollback still treats a kept replacement as surviving when rollback getAll fails', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo } = harness;
+    const sessionA = await createSession(harness, 'Fallback Kept A');
+    const sessionB = await createSession(harness, 'Fallback Kept B');
+    await createTabs(repo, sessionA.sessionId, [{ url: 'https://fallback-kept-a.test/', title: 'Fallback Kept A' }]);
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://fallback-kept-b.test/', title: 'Fallback Kept B' }]);
+    const oldA = chromeMock.addWindow({ id: 611, tabs: [] });
+    const oldB = chromeMock.addWindow({ id: 612, tabs: [] });
+    await service.bindWindowToSession(oldA.id, sessionA.sessionId, { syncLive: false });
+    await service.bindWindowToSession(oldB.id, sessionB.sessionId, { syncLive: false });
+    const createdIds = [];
+    let getAllCalls = 0;
+    service.windowRuntime = {
+        getAll: async () => {
+            getAllCalls += 1;
+            // The initial restore snapshot succeeds; every later rollback snapshot throws so only cached pre-restore ids are available.
+            if (getAllCalls > 1) throw new Error('injected rollback getAll failure');
+            return chromeMock.api.windows.getAll();
+        },
+        create: async data => {
+            const win = await chromeMock.api.windows.create(data);
+            createdIds.push(win.id);
+            return win;
+        },
+        remove: async id => {
+            if (id === 612) throw new Error('injected old window B close failure');
+            return chromeMock.api.windows.remove(id);
+        },
+        update: async (id, info) => chromeMock.api.windows.update(id, info)
+    };
+    await assert.rejects(
+        () => service.restoreWorkspace({
+            id: 'fallback-kept-replacement',
+            sessions: [
+                { sessionId: sessionA.sessionId, windowId: 611 },
+                { sessionId: sessionB.sessionId, windowId: 612 }
+            ]
+        }),
+        /injected old window B close failure/
+    );
+    assert.equal(createdIds.length, 2);
+    const replacementA = createdIds[0];
+    const replacementB = createdIds[1];
+    assert.equal(chromeMock.windows.has(611), false);
+    assert.equal(chromeMock.windows.has(612), true);
+    assert.equal(chromeMock.windows.has(replacementA), true);
+    assert.equal(chromeMock.windows.has(replacementB), false);
+    assert.deepEqual(service.windowToSession, {
+        '612': sessionB.sessionId,
+        [String(replacementA)]: sessionA.sessionId
+    });
+    const metaA = await repo.getSession(sessionA.sessionId);
+    const metaB = await repo.getSession(sessionB.sessionId);
+    assert.equal(metaA.lastBoundWindowId, replacementA, 'fallback rollback must keep treating the replacement as surviving');
+    assert.equal(metaB.lastBoundWindowId, 612);
     assert.equal(service.restoringWorkspace, false);
 });
 

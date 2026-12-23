@@ -342,6 +342,9 @@ export class SessionService {
             // Inspect the window once up front so stale protected bridge tabs from an earlier failed switch are reused
             // instead of creating a second bridge, and so every later cleanup path knows the complete bridge set.
             const nativeTabs = await this.#queryNativeTabs(numericWindowId);
+            // Release protection for retained bridge ids that were closed externally since an earlier failed switch
+            // before reusing any surviving bridge, so a recycled native tab id is never treated as internal later.
+            await this.#pruneDeadBridgeProtection(nativeTabs);
             const bridgeTabIds = this.#collectBridgeTabIds(nativeTabs);
             let bridgeTabId = bridgeTabIds.length > 0 ? bridgeTabIds[0] : null;
             for (const existingBridgeTabId of bridgeTabIds) this.#ensureBridgeProtection(existingBridgeTabId);
@@ -738,9 +741,13 @@ export class SessionService {
             } catch (error) {
                 // Roll back replacement windows whose original still survives; keep a replacement only if its original window was already closed during the close phase.
                 let survivingIds = new Set();
+                let survivingIdsAreAuthoritative = false;
                 try {
                     const current = (await runtime.getAll()) ?? [];
                     survivingIds = new Set(current.map(win => win?.id));
+                    // getAll() succeeded, so its returned window id set is authoritative. When it fails we only have
+                    // the cached pre-restore window ids and must keep trusting kept replacements by construction.
+                    survivingIdsAreAuthoritative = true;
                 } catch {
                     survivingIds = new Set(existingIds);
                 }
@@ -755,7 +762,8 @@ export class SessionService {
                         ? true
                         : (!closedWindowIdSet.has(replacement.originalWindowId) && survivingIds.has(replacement.originalWindowId));
                     if (!originalSurvives) {
-                        // The original closed, so this replacement remains the live binding for its session.
+                        // The original closed, so this replacement remains the live binding for its session
+                        // unless the authoritative rollback snapshot below proves it also disappeared externally.
                         rollbackMap[String(replacement.windowId)] = replacement.sessionId;
                         keptReplacementIds.add(replacement.windowId);
                         continue;
@@ -772,6 +780,16 @@ export class SessionService {
                         delete rollbackMap[String(replacement.windowId)];
                     }
                 }
+                // With an authoritative open-window snapshot, drop kept replacements that also disappeared externally
+                // (for example the user closed the replacement while rollback was pending) from the rollback binding
+                // map, so persisted windowToSession and lastBoundWindowId never disagree about surviving windows.
+                if (survivingIdsAreAuthoritative) {
+                    for (const keptWindowId of keptReplacementIds) {
+                        if (!survivingIds.has(keptWindowId)) {
+                            delete rollbackMap[String(keptWindowId)];
+                        }
+                    }
+                }
                 this.windowToSession = rollbackMap;
                 try {
                     await this.#persistState();
@@ -780,10 +798,13 @@ export class SessionService {
                 }
                 // Derive every session's live bound window from the finalized rollbackMap, keeping only windows that still
                 // exist (a surviving original window or a kept replacement whose original was already closed) in O(W + R) time.
+                // When getAll() succeeded, a kept replacement counts as surviving only if its id is in that authoritative
+                // set; when getAll() failed, the cached fallback cannot observe replacement ids, so kept replacements survive.
                 const isWindowOpen = windowId => {
                     if (!Number.isSafeInteger(windowId)) return false;
-                    if (keptReplacementIds.has(windowId)) return true;
                     if (closedWindowIdSet.has(windowId) || removedReplacementIds.has(windowId)) return false;
+                    if (survivingIdsAreAuthoritative) return survivingIds.has(windowId);
+                    if (keptReplacementIds.has(windowId)) return true;
                     return survivingIds.has(windowId);
                 };
                 const liveBoundWindowsBySession = new Map();
@@ -1098,6 +1119,47 @@ export class SessionService {
             this.liveSync?.removeProtectedTabId?.(tabId);
         } catch (error) {
             console.warn('[SessionService] liveSync.removeProtectedTabId hook failed', error);
+        }
+    }
+
+    /**
+     * Prunes protected bridge ids that are absent from the window's current native tab snapshot and confirmed absent
+     * from Chrome (tabs.get rejects). A retained protected bridge from an earlier failed switch can be closed
+     * externally by the user before the next switch; keeping its id in protectedBridgeTabIds or liveSync's protected
+     * set would make LiveTabSync classify a later unrelated native tab with that recycled id as internal. IDs that
+     * are still present in this window, or still alive in another window, keep their protection untouched.
+     */
+    async #pruneDeadBridgeProtection(nativeTabs) {
+        const windowTabIds = new Set();
+        for (const tab of Array.isArray(nativeTabs) ? nativeTabs : []) {
+            if (tab && Number.isSafeInteger(tab.id)) windowTabIds.add(tab.id);
+        }
+        const candidateIds = new Set(this.protectedBridgeTabIds);
+        // Union with liveSync's public protected set so an adapter that registered an id directly is also pruned
+        // while the canonical SessionService tracking set stays the source of truth for new entries.
+        const liveProtectedIds = this.liveSync?.protectedTabIds;
+        if (liveProtectedIds instanceof Set) {
+            for (const tabId of liveProtectedIds) {
+                if (Number.isSafeInteger(tabId)) candidateIds.add(tabId);
+            }
+        }
+        for (const tabId of candidateIds) {
+            if (windowTabIds.has(tabId)) continue;
+            // Without tabs.get liveness cannot be confirmed; keeping protection is safer than releasing a live id.
+            if (typeof this.chrome?.tabs?.get !== 'function') continue;
+            let stillExists = false;
+            try {
+                await this.chrome.tabs.get(tabId);
+                stillExists = true;
+            } catch {
+                stillExists = false;
+            }
+            if (!stillExists) {
+                this.#releaseBridgeProtection(tabId);
+            } else if (!this.protectedBridgeTabIds.has(tabId)) {
+                // A live protected id in another window must stay protected in both trackers consistently.
+                this.#ensureBridgeProtection(tabId);
+            }
         }
     }
 
