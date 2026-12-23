@@ -649,6 +649,178 @@ test('init validation and open failures are cached consistently across repeated 
     await openPipeline.close();
 });
 
+test('runExclusive materializes prior journal rows first, blocks new writes while gated, and consumes no journal sequence', async () => {
+    const driver = new MemoryLogicalDriver();
+    const pipeline = new MutationPipeline({ store: driver });
+    await pipeline.init();
+
+    const earlier = pipeline.enqueueWrites([
+        put('nodes', 'exclusive-before', nodeRecord('exclusive-before', initialLabel(0), 1, 'before-title')),
+        put('exportOutbox', 'exclusive-before', outboxRecord('exclusive-before', 1, 1))
+    ]);
+    let taskStarted = false;
+    let releaseTask;
+    const taskGate = new Promise(resolve => { releaseTask = resolve; });
+    let resolveEntered;
+    const entered = new Promise(resolve => { resolveEntered = resolve; });
+    let taskObservation = null;
+    const exclusiveResult = pipeline.runExclusive(async () => {
+        taskStarted = true;
+        taskObservation = {
+            node: await driver.read('nodes', 'exclusive-before'),
+            outbox: await driver.read('exportOutbox', 'exclusive-before'),
+            journalRows: await driver.readAll('opJournal')
+        };
+        resolveEntered();
+        await taskGate;
+        return 'exclusive-finished';
+    });
+    let later = null;
+    // Calling runExclusive on an initialized pipeline enqueues synchronously, so this write is ordered behind the exclusive unit.
+    const laterWrites = pipeline.enqueueWrites([
+        put('nodes', 'exclusive-after', nodeRecord('exclusive-after', initialLabel(1), 1, 'after-title')),
+        put('exportOutbox', 'exclusive-after', outboxRecord('exclusive-after', 2, 1))
+    ]);
+    assert.equal(earlier.seq, 1);
+    assert.equal(laterWrites.seq, 2, 'exclusive unit must not consume a journal sequence');
+    await entered;
+    assert.equal(taskStarted, true);
+    assert.equal(taskObservation.node.title, 'before-title', 'prior journal writes must materialize before the task starts');
+    assert.equal(taskObservation.outbox.seq, 1);
+    assert.equal(taskObservation.journalRows.length, 0, 'prior journal rows are deleted atomically before the task starts');
+
+    // While the gated task runs, the later enqueued write must not journal or materialize any domain rows.
+    await nextMacrotask();
+    assert.equal(await driver.read('nodes', 'exclusive-after'), undefined);
+    assert.equal(await driver.read('exportOutbox', 'exclusive-after'), undefined);
+    assert.equal((await driver.readAll('opJournal')).length, 0, 'no journal transaction may run while the exclusive task is paused');
+    let laterResolved = false;
+    laterWrites.materialized.then(() => { laterResolved = true; });
+    assert.equal(laterResolved, false);
+
+    releaseTask();
+    assert.equal(await exclusiveResult, 'exclusive-finished');
+    later = await laterWrites.materialized;
+    assert.equal(later, undefined);
+    assert.equal((await driver.read('nodes', 'exclusive-after')).title, 'after-title');
+    assert.equal((await driver.read('exportOutbox', 'exclusive-after')).seq, 2);
+    assert.equal((await driver.readAll('opJournal')).length, 0);
+    const health = pipeline.getHealth();
+    assert.equal(health.lastAllocatedSeq, 2);
+    assert.equal(health.lastMaterializedSeq, 2);
+    assert.equal(health.terminalError, null);
+    assert.equal(pipeline.getPendingCount(), 0);
+    await pipeline.close();
+});
+
+test('runExclusive task rejection rejects only that caller and subsequent writes still materialize', async () => {
+    const driver = new MemoryLogicalDriver();
+    const pipeline = new MutationPipeline({ store: driver });
+    await pipeline.init();
+
+    const before = pipeline.enqueueWrites([put('meta', 'before-failure', { key: 'before-failure', value: 1 })]);
+    await assert.rejects(
+        () => pipeline.runExclusive(async () => { throw new Error('exclusive task failed'); }),
+        /exclusive task failed/
+    );
+    await before.materialized;
+    assert.equal(pipeline.getHealth().terminalError, null, 'task rejection must not mark the pipeline terminal');
+    await pipeline.materializePending();
+
+    const after = pipeline.enqueueWrites([put('meta', 'after-failure', { key: 'after-failure', value: 2 })]);
+    assert.equal(after.seq, before.seq + 1, 'failed exclusive unit consumed no journal sequence');
+    await after.materialized;
+    assert.equal((await driver.read('meta', 'after-failure')).value, 2);
+    assert.equal(pipeline.getHealth().terminalError, null);
+    await pipeline.close();
+});
+
+test('materializePending and close wait for an earlier exclusive unit to finish', async () => {
+    const driver = new MemoryLogicalDriver();
+    const pipeline = new MutationPipeline({ store: driver });
+    await pipeline.init();
+
+    let releaseTask;
+    const taskGate = new Promise(resolve => { releaseTask = resolve; });
+    let resolveEntered;
+    const entered = new Promise(resolve => { resolveEntered = resolve; });
+    let taskFinished = false;
+    const exclusivePromise = pipeline.runExclusive(async () => {
+        resolveEntered();
+        await taskGate;
+        taskFinished = true;
+        return 7;
+    });
+    const before = pipeline.enqueueWrites([put('meta', 'exclusive-barrier', { key: 'exclusive-barrier', value: 1 })]);
+    await entered;
+
+    let barrierResolved = false;
+    const barrier = pipeline.materializePending().then(() => { barrierResolved = true; });
+    let closeResolved = false;
+    const closePromise = pipeline.close().then(() => { closeResolved = true; });
+    await nextMacrotask();
+    assert.equal(barrierResolved, false, 'materializePending must not resolve before an earlier exclusive unit finishes');
+    assert.equal(closeResolved, false, 'close must not resolve before an earlier exclusive unit finishes');
+    assert.equal(taskFinished, false);
+
+    releaseTask();
+    assert.equal(await exclusivePromise, 7);
+    await barrier;
+    await closePromise;
+    assert.equal(barrierResolved, true);
+    assert.equal(closeResolved, true);
+    assert.equal(taskFinished, true);
+    await before.materialized;
+    assert.equal((await driver.read('meta', 'exclusive-barrier')).value, 1);
+    assert.throws(() => pipeline.enqueueWrites([put('meta', 'late', { key: 'late', value: 1 })]), /closed/);
+});
+
+test('runExclusive before init awaits pipeline initialization and replay before running', async () => {
+    const driver = new MemoryLogicalDriver();
+    await driver.runTransaction(['opJournal', 'meta'], 'readwrite', tx => {
+        tx.put('opJournal', {
+            seq: 4,
+            kind: 'write-set',
+            writes: [
+                put('nodes', 'replay-exclusive', nodeRecord('replay-exclusive', initialLabel(0), 1, 'from-replay')),
+                put('exportOutbox', 'replay-exclusive', outboxRecord('replay-exclusive', 1, 1))
+            ],
+            createdAt: 10
+        });
+        tx.put('meta', { key: 'lastAllocatedSeq', value: 4 });
+        tx.put('meta', { key: 'lastMaterializedSeq', value: 0 });
+    });
+    const gate = armTransactionGate(driver, info => info.mode === 'readwrite' && info.storeNames.includes('nodes'));
+    const pipeline = new MutationPipeline({ store: driver });
+    let seenNode = null;
+    const exclusivePromise = pipeline.runExclusive(async () => {
+        seenNode = await driver.read('nodes', 'replay-exclusive');
+        return 'after-replay';
+    });
+    await gate.entered;
+    let settled = false;
+    exclusivePromise.then(() => { settled = true; });
+    await nextMacrotask();
+    assert.equal(settled, false, 'exclusive task must wait for initialization replay to finish');
+    gate.release();
+    gate.clear();
+    assert.equal(await exclusivePromise, 'after-replay');
+    assert.equal(seenNode.title, 'from-replay');
+    assert.equal((await driver.readAll('opJournal')).length, 0);
+    assert.equal(pipeline.getHealth().initialized, true);
+    assert.equal(pipeline.getHealth().lastAllocatedSeq, 4, 'exclusive unit consumed no journal sequence');
+    await pipeline.close();
+});
+
+test('runExclusive validates its task argument and rejects on a closed pipeline', async () => {
+    const driver = new MemoryLogicalDriver();
+    const pipeline = new MutationPipeline({ store: driver });
+    await pipeline.init();
+    await assert.rejects(() => pipeline.runExclusive('not a function'), /task function/);
+    await pipeline.close();
+    await assert.rejects(() => pipeline.runExclusive(async () => undefined), /closed/);
+});
+
 test('enqueueWrites rejects reserved journal and meta writes plus invalid node labels without consuming sequences', async () => {
     const driver = new MemoryLogicalDriver();
     const pipeline = new MutationPipeline({ store: driver });

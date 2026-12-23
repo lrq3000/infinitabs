@@ -20,10 +20,20 @@ export class MutationRingBuffer {
         this.#buffer.push(value);
     }
 
-    /** Removes at most maxItems entries from the head in one slice and advances the head pointer. */
-    dequeueBatch(maxItems) {
+    /** Returns the unread head entry without removing it so the consumer can detect exclusive unit boundaries before slicing a batch. */
+    peek() {
+        return this.length === 0 ? undefined : this.#buffer[this.#head];
+    }
+
+    /**
+     * Removes at most maxItems entries from the head in one slice and advances the head pointer.
+     * When stopBefore matches an entry, slicing stops before it so a normal journal batch can never span across an exclusive unit boundary.
+     */
+    dequeueBatch(maxItems, stopBefore = null) {
         if (this.length === 0 || maxItems <= 0) return [];
-        const end = Math.min(this.#head + maxItems, this.#buffer.length);
+        let end = this.#head;
+        const limit = Math.min(this.#head + maxItems, this.#buffer.length);
+        while (end < limit && !(stopBefore && stopBefore(this.#buffer[end]))) end += 1;
         const batch = this.#buffer.slice(this.#head, end);
         this.#head = end;
         this.#compactIfNeeded();
@@ -180,6 +190,9 @@ export class MutationPipeline {
     #nextSeq = 1;
     #lastAllocatedSeq = 0;
     #lastMaterializedSeq = 0;
+    // Monotonic internal queue order covers both journal write sets and exclusive runExclusive units without persisting any extra sequence numbers.
+    #nextOrder = 0;
+    #lastCompletedOrder = 0;
     #terminalError = null;
     #initError = null;
     #initPromise = null;
@@ -351,6 +364,7 @@ export class MutationPipeline {
         if (strict) this.#strictRequests += 1;
         const entry = {
             seq,
+            order: ++this.#nextOrder,
             writes: validatedWrites,
             strict,
             createdAt: Date.now(),
@@ -367,7 +381,37 @@ export class MutationPipeline {
     }
 
     /**
-     * Resolves after every journal row submitted before this call has been materialized and deleted.
+     * Enqueues an exclusive zero-argument async task into the same serial ring after prior journal/materialization entries.
+     * The consumer finishes materializing every earlier write batch, then awaits this task while no journal write or domain materialization transaction runs; entries enqueued during the task wait behind it.
+     * Exclusive units never allocate journal sequence numbers or write opJournal rows, and a task rejection rejects only this caller without marking the pipeline terminal.
+     * Tasks are not re-entrant: calling runExclusive, materializePending, or close from inside a running task deadlocks and is forbidden.
+     */
+    async runExclusive(task) {
+        if (typeof task !== 'function') throw new TypeError('runExclusive requires a task function');
+        if (this.#closed || this.#closing) throw new Error('MutationPipeline is closed');
+        if (this.#initError) {
+            throw new Error(`MutationPipeline initialization failed: ${this.#initError.message}`, { cause: this.#initError });
+        }
+        if (this.#terminalError) throw this.#terminalError;
+        // runExclusive is allowed before explicit init(): initialize and finish replay first so the exclusive unit lands after all recovered work.
+        if (!this.#initialized) await this.init();
+        // Lifecycle can change while awaiting initialization/replay; re-check before pushing an orphaned unit into a closed or terminal pipeline.
+        if (this.#closed || this.#closing) throw new Error('MutationPipeline is closed');
+        if (this.#terminalError) throw this.#terminalError;
+        const deferred = createDeferred();
+        const entry = {
+            exclusive: true,
+            order: ++this.#nextOrder,
+            task,
+            deferred
+        };
+        this.#ring.push(entry);
+        this.#scheduleConsumer();
+        return deferred.promise;
+    }
+
+    /**
+     * Resolves after every journal row or exclusive unit submitted before this call has completed.
      * Rejects when the pipeline has hit a terminal journal or materialization failure.
      */
     async materializePending() {
@@ -378,10 +422,11 @@ export class MutationPipeline {
         if (this.#terminalError) throw this.#terminalError;
         const hasPendingInMemory = this.#ring.length > 0 || this.#inFlight.length > 0 || this.#consumerRunning;
         if (!hasPendingInMemory) return;
-        const targetSeq = this.#lastAllocatedSeq;
-        if (targetSeq <= this.#lastMaterializedSeq) return;
+        // Orders cover exclusive units as well as write sets, so a barrier cannot resolve before an earlier exclusive task finishes.
+        const targetOrder = this.#nextOrder;
+        if (targetOrder <= this.#lastCompletedOrder) return;
         return new Promise((resolve, reject) => {
-            this.#barrierWaiters.push({ targetSeq, resolve, reject });
+            this.#barrierWaiters.push({ targetOrder, resolve, reject });
             this.#notifyBarriers();
         });
     }
@@ -447,7 +492,18 @@ export class MutationPipeline {
         this.#consumerPromise = (async () => {
             try {
                 while (!this.#terminalError && !this.#replaying && this.#ring.length > 0) {
-                    const batch = this.#ring.dequeueBatch(this.#maxBatchSize);
+                    const head = this.#ring.peek();
+                    if (!head) break;
+                    if (head.exclusive) {
+                        // Consume the exclusive unit alone; it has no journal row and must wait for all earlier materialization transactions.
+                        this.#ring.dequeueBatch(1);
+                        this.#inFlight = [head];
+                        await this.#runExclusiveEntry(head);
+                        this.#inFlight = [];
+                        continue;
+                    }
+                    // Normal batches stop at the first exclusive unit so a group journal/materialization transaction never crosses it.
+                    const batch = this.#ring.dequeueBatch(this.#maxBatchSize, entry => entry.exclusive === true);
                     if (batch.length === 0) break;
                     this.#inFlight = batch;
                     await this.#processBatch(batch);
@@ -457,6 +513,11 @@ export class MutationPipeline {
                 const terminal = error instanceof Error ? error : new Error(String(error));
                 this.#terminalError ??= terminal;
                 for (const entry of this.#inFlight) {
+                    if (entry.exclusive) {
+                        this.#lastCompletedOrder = Math.max(this.#lastCompletedOrder, entry.order);
+                        settleDeferred(entry.deferred, 'reject', this.#terminalError);
+                        continue;
+                    }
                     settleDeferred(entry.durable, 'reject', this.#terminalError);
                     settleDeferred(entry.materialized, 'reject', this.#terminalError);
                 }
@@ -470,6 +531,21 @@ export class MutationPipeline {
             }
         })();
         return this.#consumerPromise;
+    }
+
+    /** Executes one exclusive unit and always absorbs task failure locally so the serial consumer continues with later writes. */
+    async #runExclusiveEntry(entry) {
+        try {
+            const result = await entry.task();
+            this.#lastCompletedOrder = Math.max(this.#lastCompletedOrder, entry.order);
+            settleDeferred(entry.deferred, 'resolve', result);
+        } catch (error) {
+            // Prior journal rows were already materialized before this unit started, so only this caller observes the task error; pipeline health stays usable.
+            this.#lastCompletedOrder = Math.max(this.#lastCompletedOrder, entry.order);
+            settleDeferred(entry.deferred, 'reject', error);
+        } finally {
+            this.#notifyBarriers();
+        }
     }
 
     async #processBatch(batch) {
@@ -508,6 +584,9 @@ export class MutationPipeline {
         try {
             const materializedThrough = await this.#materializeEntries(batch);
             this.#lastMaterializedSeq = Math.max(this.#lastMaterializedSeq, materializedThrough);
+            // Advance the internal queue completion watermark only after the materialization transaction commits, including every folded write set in this batch.
+            const batchLastOrder = batch.length > 0 ? batch[batch.length - 1].order : 0;
+            this.#lastCompletedOrder = Math.max(this.#lastCompletedOrder, batchLastOrder);
         } catch (error) {
             const terminal = error instanceof Error ? error : new Error(String(error));
             this.#terminalError = terminal;
@@ -573,6 +652,10 @@ export class MutationPipeline {
         const queued = this.#ring.toArray();
         this.#ring.clear();
         for (const entry of queued) {
+            if (entry.exclusive) {
+                settleDeferred(entry.deferred, 'reject', error);
+                continue;
+            }
             settleDeferred(entry.durable, 'reject', error);
             settleDeferred(entry.materialized, 'reject', error);
         }
@@ -589,7 +672,7 @@ export class MutationPipeline {
         const remaining = [];
         for (const waiter of this.#barrierWaiters) {
             if (this.#terminalError) waiter.reject(this.#terminalError);
-            else if (waiter.targetSeq <= this.#lastMaterializedSeq) waiter.resolve();
+            else if (waiter.targetOrder <= this.#lastCompletedOrder) waiter.resolve();
             else remaining.push(waiter);
         }
         this.#barrierWaiters = remaining;
