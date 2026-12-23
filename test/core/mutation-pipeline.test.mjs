@@ -471,3 +471,210 @@ test('close waits for queued operations to materialize and rejects later enqueue
     assert.equal(pipeline.getHealth().closed, true);
     assert.throws(() => pipeline.enqueueWrites([put('meta', 'late', { key: 'late', value: 2 })]), /closed/);
 });
+
+test('serial journal batches commit only their own batch maximum and fresh replay stays gap-free', async () => {
+    const driver = new MemoryLogicalDriver();
+    const gate = armTransactionGate(driver, info => info.mode === 'readwrite' && info.storeNames.includes('nodes'));
+    const pipeline = new MutationPipeline({ store: driver, maxBatchSize: 1 });
+    await pipeline.init();
+
+    const receipts = [];
+    for (let index = 0; index < 3; index += 1) {
+        const logicalId = `watermark-node-${index + 1}`;
+        receipts.push(pipeline.enqueueWrites([
+            put('nodes', logicalId, nodeRecord(logicalId, initialLabel(index), 1)),
+            put('exportOutbox', logicalId, outboxRecord(logicalId, index + 1, 1))
+        ]));
+    }
+    assert.deepEqual(receipts.map(receipt => receipt.seq), [1, 2, 3]);
+    await Promise.all([receipts[0].durable, gate.entered]);
+
+    const pausedJournalRows = await driver.readAll('opJournal');
+    assert.deepEqual(pausedJournalRows.map(row => row.seq), [1], 'only the first serial batch may be journaled before materialization');
+    assert.equal((await driver.read('meta', 'lastAllocatedSeq')).value, 1, 'meta.lastAllocatedSeq must equal the committed journal batch maximum');
+    assert.equal((await driver.read('meta', 'lastMaterializedSeq'))?.value ?? 0, 0);
+    assert.equal(await driver.read('nodes', 'watermark-node-1'), undefined);
+    // Capture the durable crash snapshot while batch 1 materialization is paused; later enqueued seqs 2 and 3 were never journaled.
+    const crashSnapshot = driver.clone();
+
+    gate.release();
+    await Promise.all(receipts.map(receipt => receipt.materialized));
+    gate.clear();
+    assert.equal((await driver.readAll('opJournal')).length, 0);
+    assert.equal((await driver.read('meta', 'lastAllocatedSeq')).value, 3, 'normal full drain leaves lastAllocatedSeq at the final committed allocation');
+    assert.equal((await driver.read('meta', 'lastMaterializedSeq')).value, 3);
+
+    const recoveryPipeline = new MutationPipeline({ store: crashSnapshot, maxBatchSize: 1 });
+    await recoveryPipeline.init();
+    assert.equal(recoveryPipeline.getHealth().lastAllocatedSeq, 1);
+    assert.equal(recoveryPipeline.getHealth().lastMaterializedSeq, 1);
+    assert.equal((await crashSnapshot.read('nodes', 'watermark-node-1')).revision, 1);
+    assert.equal(await crashSnapshot.read('nodes', 'watermark-node-2'), undefined, 'unjournaled items from the killed process must not appear');
+    assert.equal((await crashSnapshot.readAll('opJournal')).length, 0);
+    const nextReceipt = recoveryPipeline.enqueueWrites([put('meta', 'watermark-next', { key: 'watermark-next', value: 1 })]);
+    assert.equal(nextReceipt.seq, 2, 'fresh replay must allocate above committed journal maxima without skipping a durable sequence');
+    await nextReceipt.materialized;
+    assert.equal((await crashSnapshot.read('meta', 'lastAllocatedSeq')).value, 2);
+    assert.equal((await crashSnapshot.readAll('opJournal')).length, 0);
+    assert.equal(new Set([1, nextReceipt.seq]).size, 2, 'existing journal rows must never share a sequence number');
+    await recoveryPipeline.close();
+    await pipeline.close();
+});
+
+test('ready resolves after watermark load so enqueues during gated replay allocate higher seq and run after replay', async () => {
+    const driver = new MemoryLogicalDriver();
+    const pendingSeq = 7;
+    await driver.runTransaction(['opJournal', 'meta'], 'readwrite', tx => {
+        tx.put('opJournal', {
+            seq: pendingSeq,
+            kind: 'write-set',
+            writes: [
+                put('nodes', 'ready-replay-node', nodeRecord('ready-replay-node', initialLabel(0), 1, 'from-journal')),
+                put('exportOutbox', 'ready-replay-node', outboxRecord('ready-replay-node', 1, 1))
+            ],
+            createdAt: 100
+        });
+        tx.put('meta', { key: 'lastAllocatedSeq', value: pendingSeq });
+        tx.put('meta', { key: 'lastMaterializedSeq', value: 0 });
+    });
+    const gate = armTransactionGate(driver, info => info.mode === 'readwrite' && info.storeNames.includes('nodes'));
+    const pipeline = new MutationPipeline({ store: driver });
+    assert.equal(typeof pipeline.ready.then, 'function', 'ready must be a public promise');
+    const initPromise = pipeline.init();
+    await gate.entered;
+    await pipeline.ready;
+    assert.equal(pipeline.getHealth().initialized, false, 'ready resolves before replay completion');
+
+    const receipt = pipeline.enqueueWrites([
+        put('nodes', 'ready-replay-node', nodeRecord('ready-replay-node', initialLabel(1), 2, 'after-ready')),
+        put('exportOutbox', 'ready-replay-node', outboxRecord('ready-replay-node', 2, 2))
+    ]);
+    assert.equal(receipt.seq, pendingSeq + 1, 'enqueue after await ready must allocate above every pending journal row');
+    assert.deepEqual((await driver.readAll('opJournal')).map(row => row.seq), [pendingSeq], 'new journal row must wait until replay finishes');
+    assert.equal(await driver.read('nodes', 'ready-replay-node'), undefined);
+
+    gate.release();
+    await initPromise;
+    await receipt.durable;
+    await receipt.materialized;
+    gate.clear();
+    const finalNode = await driver.read('nodes', 'ready-replay-node');
+    assert.equal(finalNode.title, 'after-ready');
+    assert.equal(finalNode.label, initialLabel(1));
+    assert.equal((await driver.readAll('opJournal')).length, 0);
+    assert.equal((await driver.read('meta', 'lastAllocatedSeq')).value, receipt.seq);
+    assert.equal((await driver.read('meta', 'lastMaterializedSeq')).value, receipt.seq);
+    await pipeline.close();
+});
+
+test('enqueueWrites before ready throws a clear readiness error and ready alone can bootstrap enqueues', async () => {
+    const driver = new MemoryLogicalDriver();
+    const pipeline = new MutationPipeline({ store: driver });
+    const initPromise = pipeline.init();
+    assert.throws(() => pipeline.enqueueWrites([put('meta', 'too-early', { key: 'too-early', value: 1 })]), error => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /await pipeline\.ready/);
+        assert.doesNotMatch(error.message, /initialization failed/i);
+        return true;
+    });
+    await pipeline.ready;
+    await initPromise;
+    assert.equal(pipeline.getHealth().lastAllocatedSeq, 0);
+    assert.equal(await driver.read('meta', 'too-early'), undefined);
+    const receipt = pipeline.enqueueWrites([put('meta', 'after-ready', { key: 'after-ready', value: 2 })]);
+    assert.equal(receipt.seq, 1);
+    await receipt.materialized;
+    assert.equal((await driver.read('meta', 'after-ready')).value, 2);
+    assert.equal((await driver.read('meta', 'lastAllocatedSeq')).value, 1);
+    await pipeline.close();
+
+    const readyOnlyDriver = new MemoryLogicalDriver();
+    const readyOnlyPipeline = new MutationPipeline({ store: readyOnlyDriver });
+    await readyOnlyPipeline.ready;
+    const readyOnlyReceipt = readyOnlyPipeline.enqueueWrites([put('meta', 'ready-only', { key: 'ready-only', value: 3 })]);
+    assert.equal(readyOnlyReceipt.seq, 1);
+    await readyOnlyReceipt.materialized;
+    assert.equal((await readyOnlyDriver.read('meta', 'ready-only')).value, 3);
+    assert.equal(readyOnlyPipeline.getHealth().initialized, true);
+    await readyOnlyPipeline.close();
+});
+
+test('init failure records a cached init error and enqueue reports initialization failure instead of not loaded', async () => {
+    const driver = new MemoryLogicalDriver();
+    const originalRead = driver.read.bind(driver);
+    let readCalls = 0;
+    driver.read = async (storeName, key) => {
+        readCalls += 1;
+        if (key === 'lastAllocatedSeq') throw new Error('metadata read failed probe');
+        return originalRead(storeName, key);
+    };
+    const pipeline = new MutationPipeline({ store: driver });
+    await assert.rejects(pipeline.init(), /metadata read failed probe/);
+    const callsAfterFirstFailure = readCalls;
+    assert.equal(pipeline.getHealth().initialized, false);
+    assert.match(String(pipeline.getHealth().initError), /metadata read failed probe/);
+    assert.match(String(pipeline.getHealth().terminalError), /metadata read failed probe/);
+    await assert.rejects(pipeline.init(), /metadata read failed probe/, 'second init must return the cached failure');
+    assert.equal(readCalls, callsAfterFirstFailure, 'cached failure must not restart metadata reads');
+    await assert.rejects(pipeline.ready, /metadata read failed probe/);
+    assert.throws(() => pipeline.enqueueWrites([put('meta', 'after-init-failure', { key: 'after-init-failure', value: 1 })]), error => {
+        assert.match(error.message, /initialization failed/i);
+        assert.match(error.message, /metadata read failed probe/);
+        assert.doesNotMatch(error.message, /not loaded/i);
+        return true;
+    });
+    await pipeline.close();
+});
+
+test('init validation and open failures are cached consistently across repeated init calls', async () => {
+    const invalidDriver = new MemoryLogicalDriver();
+    await invalidDriver.runTransaction(['opJournal'], 'readwrite', tx => {
+        tx.put('opJournal', { seq: 3, kind: 'command', writes: [], createdAt: 1 });
+    });
+    const validationPipeline = new MutationPipeline({ store: invalidDriver });
+    await assert.rejects(validationPipeline.init(), /Unsupported opJournal row kind/);
+    await assert.rejects(validationPipeline.init(), /Unsupported opJournal row kind/);
+    assert.match(String(validationPipeline.getHealth().initError), /Unsupported opJournal row kind/);
+    await assert.rejects(validationPipeline.ready, /Unsupported opJournal row kind/);
+    assert.throws(() => validationPipeline.enqueueWrites([put('meta', 'x', { key: 'x', value: 1 })]), /initialization failed/i);
+    await validationPipeline.close();
+
+    const failingOpenDriver = new MemoryLogicalDriver();
+    failingOpenDriver.open = async () => { throw new Error('open failed probe'); };
+    const openPipeline = new MutationPipeline({ store: failingOpenDriver });
+    await assert.rejects(openPipeline.init(), /open failed probe/);
+    await assert.rejects(openPipeline.init(), /open failed probe/);
+    await assert.rejects(openPipeline.ready, /open failed probe/);
+    assert.throws(() => openPipeline.enqueueWrites([put('meta', 'y', { key: 'y', value: 1 })]), /initialization failed.*open failed probe/i);
+    await openPipeline.close();
+});
+
+test('enqueueWrites rejects reserved journal and meta writes plus invalid node labels without consuming sequences', async () => {
+    const driver = new MemoryLogicalDriver();
+    const pipeline = new MutationPipeline({ store: driver });
+    await pipeline.init();
+    const first = pipeline.enqueueWrites([put('meta', 'allowed', { key: 'allowed', value: 1 })]);
+    assert.equal(first.seq, 1);
+    assert.throws(() => pipeline.enqueueWrites([put('opJournal', 5, { seq: 5, kind: 'write-set', writes: [], createdAt: 1 })]), /Unsupported write target store "opJournal"/);
+    assert.throws(() => pipeline.enqueueWrites([del('opJournal', 5)]), /Unsupported write target store "opJournal"/);
+    assert.throws(() => pipeline.enqueueWrites([put('meta', 'lastAllocatedSeq', { key: 'lastAllocatedSeq', value: 99 })]), /lastAllocatedSeq/);
+    assert.throws(() => pipeline.enqueueWrites([del('meta', 'lastAllocatedSeq')]), /lastAllocatedSeq/);
+    assert.throws(() => pipeline.enqueueWrites([put('meta', 'lastMaterializedSeq', { key: 'lastMaterializedSeq', value: 99 })]), /lastMaterializedSeq/);
+    assert.throws(() => pipeline.enqueueWrites([del('meta', 'lastMaterializedSeq')]), /lastMaterializedSeq/);
+    const invalidLabels = [0, -1, -1048576, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, '1048576', null];
+    for (const [index, badLabel] of invalidLabels.entries()) {
+        const logicalId = `bad-label-${index}`;
+        assert.throws(
+            () => pipeline.enqueueWrites([put('nodes', logicalId, { ...nodeRecord(logicalId, 0), label: badLabel })]),
+            /label/,
+            `node label ${String(badLabel)} must be rejected`
+        );
+    }
+    const second = pipeline.enqueueWrites([put('meta', 'allowed-2', { key: 'allowed-2', value: 2 })]);
+    assert.equal(second.seq, 2, 'rejected writes must not consume sequence numbers');
+    await Promise.all([first.materialized, second.materialized]);
+    assert.equal((await driver.read('meta', 'allowed')).value, 1);
+    assert.equal((await driver.read('meta', 'allowed-2')).value, 2);
+    assert.equal((await driver.read('meta', 'lastAllocatedSeq')).value, 2);
+    await pipeline.close();
+});

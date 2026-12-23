@@ -4,6 +4,8 @@ import { STORE_DEFINITION_BY_NAME } from './logical-store.js';
 
 const DEFAULT_MAX_BATCH_SIZE = 64;
 const RING_COMPACT_THRESHOLD = 64;
+// Sequence watermarks are owned by the pipeline's journal and materialization transactions; caller write sets must not race or overwrite them.
+const RESERVED_META_KEYS = new Set(['lastAllocatedSeq', 'lastMaterializedSeq']);
 
 /** Minimal O(1)-amortized FIFO ring used instead of Array.shift so queueing large bursts never copies the unread tail. */
 export class MutationRingBuffer {
@@ -101,6 +103,9 @@ const validateWriteEntry = entry => {
         throw new TypeError(`Unsupported write target store "${String(store)}"`);
     }
     const normalizedKey = normalizeKey(key);
+    if (store === 'meta' && typeof normalizedKey === 'string' && RESERVED_META_KEYS.has(normalizedKey)) {
+        throw new TypeError(`MutationPipeline owns reserved meta key "${normalizedKey}"; caller write sets must not put or delete it`);
+    }
     if (op !== 'put' && op !== 'delete') {
         throw new TypeError(`Write operation for "${store}" must be "put" or "delete"`);
     }
@@ -114,6 +119,10 @@ const validateWriteEntry = entry => {
     const primaryKey = expectedPrimaryKey(definition, value);
     if (encodeKey(primaryKey) !== encodeKey(normalizedKey)) {
         throw new TypeError(`Write key for store "${store}" must match the record primary key`);
+    }
+    if (store === 'nodes' && (!Number.isSafeInteger(value.label) || value.label <= 0)) {
+        // Negative labels are an internal two-phase materialization trick only; callers must submit final positive safe-integer labels.
+        throw new TypeError(`Node write for "${String(normalizedKey)}" requires a positive safe-integer label`);
     }
     return { store, key: normalizedKey, op, value };
 };
@@ -172,7 +181,11 @@ export class MutationPipeline {
     #lastAllocatedSeq = 0;
     #lastMaterializedSeq = 0;
     #terminalError = null;
+    #initError = null;
     #initPromise = null;
+    #readyPromise = null;
+    #settleReady = null;
+    #pendingReplayRows = [];
     #closePromise = null;
     #consumerPromise = null;
     #consumerRunning = false;
@@ -195,49 +208,98 @@ export class MutationPipeline {
     }
 
     /**
+     * Public readiness barrier that resolves once sequence watermarks and pending opJournal maxima are loaded.
+     * It resolves independently of replay completion, so callers may `await pipeline.ready` and enqueue while replay is still running; new seqs allocate above every existing/pending journal row and queue behind replay.
+     * Accessing this getter starts the same cached initialization used by init(), allowing enqueue-only callers to bootstrap without a separate init() call.
+     */
+    get ready() {
+        if (this.#readyPromise) return this.#readyPromise;
+        if (this.#closed) return Promise.reject(new Error('MutationPipeline is closed'));
+        this.#ensureInitializationStarted();
+        return this.#readyPromise;
+    }
+
+    /**
      * Opens the store when needed, loads sequence watermarks, and replays every pending opJournal row in seq order before resolving.
-     * New enqueues accepted during replay receive higher seq values and remain queued until replay finishes.
+     * New enqueues accepted after `await pipeline.ready` during replay receive higher seq values and remain queued until replay finishes.
+     * A bootstrap failure is cached as initError; repeat init() calls return the same rejected promise and enqueueWrites reports that initialization failed.
      */
     async init() {
         if (this.#closed) throw new Error('MutationPipeline is closed');
-        if (!this.#initPromise) {
-            this.#initPromise = this.#initialize();
-            this.#initPromise.catch(() => {});
-        }
+        this.#ensureInitializationStarted();
         return this.#initPromise;
     }
 
-    async #initialize() {
-        if (typeof this.#store.open === 'function') {
-            await this.#store.open();
+    #ensureInitializationStarted() {
+        if (this.#initPromise) return;
+        let resolveReady;
+        let rejectReady;
+        this.#readyPromise = new Promise((resolve, reject) => {
+            resolveReady = resolve;
+            rejectReady = reject;
+        });
+        // Suppress unhandled-rejection noise when callers await only init() or ignore ready on a failed pipeline.
+        this.#readyPromise.catch(() => {});
+        this.#settleReady = { resolve: resolveReady, reject: rejectReady };
+        this.#initPromise = (async () => {
+            await this.#loadSequenceState();
+            await this.#replayPendingRows();
+        })();
+        this.#initPromise.catch(() => {});
+    }
+
+    /** Loads meta watermarks and pending journal maxima, validates rows, and resolves ready before replay starts. */
+    async #loadSequenceState() {
+        try {
+            if (typeof this.#store.open === 'function') {
+                await this.#store.open();
+            }
+            const [allocatedRecord, materializedRecord, pendingRecords] = await Promise.all([
+                this.#store.read('meta', 'lastAllocatedSeq'),
+                this.#store.read('meta', 'lastMaterializedSeq'),
+                this.#store.readAll('opJournal')
+            ]);
+            const pendingRows = Array.isArray(pendingRecords) ? [...pendingRecords].sort((left, right) => Number(left?.seq) - Number(right?.seq)) : [];
+            let highestPendingSeq = 0;
+            for (const row of pendingRows) {
+                if (!row || !Number.isSafeInteger(row.seq) || row.seq < 1) {
+                    throw new Error('opJournal contains a row without a positive integer seq');
+                }
+                if (row.kind !== 'write-set') {
+                    throw new Error(`Unsupported opJournal row kind "${String(row.kind)}" at seq ${row.seq}`);
+                }
+                if (!Array.isArray(row.writes)) {
+                    throw new Error(`opJournal row at seq ${row.seq} is missing its writes array`);
+                }
+                highestPendingSeq = Math.max(highestPendingSeq, row.seq);
+            }
+            const metaAllocatedSeq = readSeqValue(allocatedRecord);
+            const metaMaterializedSeq = readSeqValue(materializedRecord);
+            const highestKnownSeq = Math.max(metaAllocatedSeq, metaMaterializedSeq, highestPendingSeq);
+            this.#lastAllocatedSeq = highestKnownSeq;
+            this.#lastMaterializedSeq = metaMaterializedSeq;
+            this.#nextSeq = highestKnownSeq + 1;
+            this.#pendingReplayRows = pendingRows;
+            // Sequence state is now known; enqueues arriving during replay allocate above every pending journal row.
+            this.#sequenceReady = true;
+            this.#settleReady?.resolve();
+            this.#settleReady = null;
+        } catch (error) {
+            const normalized = error instanceof Error ? error : new Error(String(error));
+            this.#initError = normalized;
+            // Init failure is terminal and cached: expose it through both fields so health checks and close() agree with repeat init()/enqueue behavior.
+            this.#terminalError ??= normalized;
+            this.#settleReady?.reject(normalized);
+            this.#settleReady = null;
+            this.#resolveDrainWaitersIfIdle();
+            throw normalized;
         }
-        const [allocatedRecord, materializedRecord, pendingRecords] = await Promise.all([
-            this.#store.read('meta', 'lastAllocatedSeq'),
-            this.#store.read('meta', 'lastMaterializedSeq'),
-            this.#store.readAll('opJournal')
-        ]);
-        const pendingRows = Array.isArray(pendingRecords) ? [...pendingRecords].sort((left, right) => Number(left?.seq) - Number(right?.seq)) : [];
-        let highestPendingSeq = 0;
-        for (const row of pendingRows) {
-            if (!row || !Number.isSafeInteger(row.seq) || row.seq < 1) {
-                throw new Error('opJournal contains a row without a positive integer seq');
-            }
-            if (row.kind !== 'write-set') {
-                throw new Error(`Unsupported opJournal row kind "${String(row.kind)}" at seq ${row.seq}`);
-            }
-            if (!Array.isArray(row.writes)) {
-                throw new Error(`opJournal row at seq ${row.seq} is missing its writes array`);
-            }
-            highestPendingSeq = Math.max(highestPendingSeq, row.seq);
-        }
-        const metaAllocatedSeq = readSeqValue(allocatedRecord);
-        const metaMaterializedSeq = readSeqValue(materializedRecord);
-        const highestKnownSeq = Math.max(metaAllocatedSeq, metaMaterializedSeq, highestPendingSeq);
-        this.#lastAllocatedSeq = highestKnownSeq;
-        this.#lastMaterializedSeq = metaMaterializedSeq;
-        this.#nextSeq = highestKnownSeq + 1;
-        // Sequence state is now known; enqueues arriving during replay allocate above every pending journal row.
-        this.#sequenceReady = true;
+    }
+
+    /** Replays pending opJournal rows in maxBatchSize chunks after sequence state is already available to enqueues. */
+    async #replayPendingRows() {
+        const pendingRows = this.#pendingReplayRows;
+        this.#pendingReplayRows = [];
         if (pendingRows.length > 0) {
             this.#replaying = true;
             try {
@@ -271,8 +333,11 @@ export class MutationPipeline {
      */
     enqueueWrites(writes, options = {}) {
         if (this.#closed || this.#closing) throw new Error('MutationPipeline is closed');
+        if (this.#initError) {
+            throw new Error(`MutationPipeline initialization failed: ${this.#initError.message}`, { cause: this.#initError });
+        }
         if (!this.#sequenceReady) {
-            throw new Error('MutationPipeline sequence state is not loaded; call init() and enqueue once replay begins or after init resolves');
+            throw new Error('MutationPipeline is not ready; await pipeline.ready before calling enqueueWrites()');
         }
         if (this.#terminalError) throw this.#terminalError;
         if (options === null || typeof options !== 'object' || Array.isArray(options)) {
@@ -336,7 +401,8 @@ export class MutationPipeline {
             lastMaterializedSeq: this.#lastMaterializedSeq,
             strictDurabilitySupported: this.#strictDurabilitySupported && this.#store.strictDurabilitySupported !== false,
             strictDurabilityRequests: this.#strictRequests,
-            terminalError: this.#terminalError
+            terminalError: this.#terminalError,
+            initError: this.#initError
         });
     }
 
@@ -407,7 +473,8 @@ export class MutationPipeline {
     }
 
     async #processBatch(batch) {
-        const batchLastSeq = batch[batch.length - 1].seq;
+        // Only seqs actually included in this journal transaction may advance the durable watermark; later enqueued-but-unjournaled entries belong to future serial batches.
+        const journaledMaxSeq = batch.reduce((maxSeq, entry) => Math.max(maxSeq, entry.seq), 0);
         const durability = batch.some(entry => entry.strict) ? 'strict' : 'default';
         const journalRows = batch.map(entry => ({
             seq: entry.seq,
@@ -418,7 +485,7 @@ export class MutationPipeline {
         try {
             await this.#store.runTransaction(['opJournal', 'meta'], 'readwrite', tx => {
                 for (const row of journalRows) tx.put('opJournal', row);
-                tx.put('meta', { key: 'lastAllocatedSeq', value: Math.max(this.#lastAllocatedSeq, batchLastSeq) });
+                tx.put('meta', { key: 'lastAllocatedSeq', value: journaledMaxSeq });
             }, { durability });
         } catch (error) {
             const terminal = error instanceof Error ? error : new Error(String(error));
@@ -529,7 +596,7 @@ export class MutationPipeline {
     }
 
     #resolveDrainWaitersIfIdle() {
-        if (!this.#terminalError && (this.#consumerRunning || this.#ring.length > 0 || this.#replaying || !this.#initialized)) return;
+        if (!this.#terminalError && !this.#initError && (this.#consumerRunning || this.#ring.length > 0 || this.#replaying || (!this.#initialized && !this.#closed))) return;
         const waiters = this.#drainWaiters;
         this.#drainWaiters = [];
         for (const resolve of waiters) resolve();
