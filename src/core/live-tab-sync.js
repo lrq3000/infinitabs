@@ -95,7 +95,8 @@ export class LiveTabSync {
         clock = () => Date.now(),
         sessionService = null,
         ownership = new LiveTabOwnership(),
-        ungroupSettleMs = 30
+        ungroupSettleMs = 30,
+        mountTokenTimeoutMs = 2000
     } = {}) {
         if (!chrome || !chrome.tabs) throw new TypeError('LiveTabSync requires a Chrome-like object with tabs APIs');
         if (!repository) throw new TypeError('LiveTabSync requires a LogicalRepository instance');
@@ -110,13 +111,18 @@ export class LiveTabSync {
         this.sessionService = sessionService;
         this.ownership = ownership;
         this.ungroupSettleMs = Number.isFinite(ungroupSettleMs) && ungroupSettleMs >= 0 ? ungroupSettleMs : 30;
+        // Bounded wait used by tabs.onCreated to learn which native tab a still-unresolved chrome.tabs.create call
+        // belongs to. The default 2000 ms keeps event handling responsive when a create promise hangs.
+        this.mountTokenTimeoutMs = Number.isFinite(mountTokenTimeoutMs) && mountTokenTimeoutMs > 0 ? mountTokenTimeoutMs : 2000;
 
         this.started = false;
         this.listenerGeneration = 0;
         this.listeners = [];
 
-        // Pending mount tokens are bounded by in-flight mounts. Each token is shared by the mount method and the
-        // tabs.onCreated listener so whichever observes the created tab first performs the single attachment.
+        // Pending mount tokens are bounded by in-flight mounts. Each token records the exact native Tab object
+        // returned by one specific chrome.tabs.create call through createdTabPromise; tabs.onCreated must prove the
+        // observed native tab id equals that resolved tab's id before treating it as a mount result. URL matching or
+        // positional fallback is never used, so unrelated tabs can never consume a mount token or inherit its attachment.
         this.pendingMountTokens = [];
         this.inFlightMounts = new Map();
 
@@ -666,26 +672,128 @@ export class LiveTabSync {
         }
     }
 
-    #findPendingMountToken(tab) {
-        if (!tab) return null;
-        const tabUrl = getTabUrl(tab);
-        let singleCandidate = null;
-        for (const token of this.pendingMountTokens) {
-            if (token.released) continue;
+    #createMountToken(windowId, logicalId, expectedUrl) {
+        let resolveCreatedTab;
+        let rejectCreatedTab;
+        const createdTabPromise = new Promise((resolve, reject) => {
+            resolveCreatedTab = resolve;
+            rejectCreatedTab = reject;
+        });
+        // A token whose create call fails may never be observed by tabs.onCreated; suppress unhandled rejection noise
+        // while keeping the original createdTabPromise rejection state inspectable.
+        createdTabPromise.catch(() => {});
+        const settled = createdTabPromise.then(tab => tab, () => null);
+        return {
+            tokenId: `${this.clock()}:${Math.random().toString(36).slice(2)}`,
+            windowId,
+            logicalId,
+            expectedUrl: typeof expectedUrl === 'string' ? expectedUrl : '',
+            tabId: null,
+            createdTab: null,
+            createdTabPromise,
+            settled,
+            resolveCreatedTab,
+            rejectCreatedTab,
+            attachPromise: null,
+            released: false
+        };
+    }
+
+    /**
+     * Waits for a specific mount token's chrome.tabs.create call to resolve its exact native tab, with a bounded
+     * safety timeout cleared as soon as the token settles. Returns null on timeout or create failure.
+     */
+    #waitForTokenCreatedTab(token) {
+        if (token.createdTab) return Promise.resolve(token.createdTab);
+        return new Promise(resolve => {
+            let finished = false;
+            const timer = setTimeout(() => {
+                if (finished) return;
+                finished = true;
+                resolve(null);
+            }, this.mountTokenTimeoutMs);
+            if (timer && typeof timer.unref === 'function') timer.unref();
+            token.settled.then(tab => {
+                if (finished) return;
+                finished = true;
+                clearTimeout(timer);
+                resolve(tab && typeof tab === 'object' ? tab : null);
+            });
+        });
+    }
+
+    /**
+     * Resolves whether a tabs.onCreated observation belongs to a pending mount. A token is a match only when its
+     * known tabId equals the observed native id, or its createdTabPromise resolves to a native tab with that exact id.
+     * Unrelated tabs return null and fall through to normal unmapped placement; no URL or positional matching occurs.
+     */
+    async #resolveMountTokenForCreatedTab(tab) {
+        if (!tab || tab.id === undefined || tab.id === null) return null;
+        const candidates = this.pendingMountTokens.filter(token => !token.released && token.windowId === tab.windowId);
+        if (candidates.length === 0) return null;
+        for (const token of candidates) {
             if (token.tabId !== null && token.tabId === tab.id) return token;
-            if (token.tabId !== null) continue;
-            if (token.windowId !== tab.windowId) continue;
-            if (token.url && tabUrl && token.url === tabUrl) return token;
-            if (!singleCandidate) singleCandidate = token;
         }
-        return singleCandidate;
+        const unresolved = candidates.filter(token => token.tabId === null);
+        if (unresolved.length === 0) return null;
+        const resolved = await Promise.all(unresolved.map(async token => ({
+            token,
+            resolvedTab: await this.#waitForTokenCreatedTab(token)
+        })));
+        for (const entry of resolved) {
+            if (entry.resolvedTab && entry.resolvedTab.id === tab.id) return entry.token;
+        }
+        // A concurrent create resolution may have populated tabId while the waits above were pending.
+        for (const token of unresolved) {
+            if (token.tabId !== null && token.tabId === tab.id) return token;
+        }
+        return null;
     }
 
     #releasePendingMountToken(token) {
-        if (!token || token.released) return;
-        token.released = true;
+        if (!token) return;
         const index = this.pendingMountTokens.indexOf(token);
-        if (index !== -1) this.pendingMountTokens.splice(index, 1);
+        if (index === -1) {
+            // Only the mount invocation that registered a token releases it; never remove another mount's token.
+            if (token.released) return;
+            token.released = true;
+            return;
+        }
+        token.released = true;
+        this.pendingMountTokens.splice(index, 1);
+    }
+
+    /**
+     * Reads a native tab by id and, when tabs.get throws or returns nothing, confirms absence with one
+     * chrome.tabs.query({}) fallback so a transient tabs.get rejection is never mistaken for confirmed closure.
+     * Returns { exists: true, tab }, { exists: false } when confirmed gone, or { exists: null, error } when liveness
+     * cannot be established.
+     */
+    async #locateNativeTab(tabId) {
+        let lastError = null;
+        let getReturnedAbsent = false;
+        try {
+            const tab = await this.chrome.tabs.get(tabId);
+            if (tab && typeof tab === 'object') return { exists: true, tab };
+            getReturnedAbsent = true;
+        } catch (error) {
+            lastError = error;
+        }
+        if (this.chrome?.tabs && typeof this.chrome.tabs.query === 'function') {
+            try {
+                const allTabs = await this.chrome.tabs.query({});
+                if (Array.isArray(allTabs)) {
+                    const found = allTabs.find(tab => tab && tab.id === tabId);
+                    if (found) return { exists: true, tab: found };
+                    return { exists: false };
+                }
+            } catch (error) {
+                // Query failed too: fall through to the uncertainty rules below.
+                if (!getReturnedAbsent) return { exists: null, error: lastError ?? error };
+            }
+        }
+        if (getReturnedAbsent) return { exists: false };
+        return { exists: null, error: lastError };
     }
 
     /**
@@ -697,6 +805,9 @@ export class LiveTabSync {
         if (token.attachPromise) return token.attachPromise;
         if (!nativeTab || nativeTab.id === undefined || nativeTab.id === null) {
             return Promise.reject(new Error('Cannot attach a mount token without a native tab id'));
+        }
+        if (token.tabId !== null && token.tabId !== nativeTab.id) {
+            return Promise.reject(new Error(`Mount token ${token.tokenId} belongs to native tab ${token.tabId}, not ${nativeTab.id}`));
         }
         token.tabId = nativeTab.id;
         const attachment = (async () => {
@@ -810,15 +921,7 @@ export class LiveTabSync {
             }
         }
 
-        const token = {
-            token: `${this.clock()}:${Math.random().toString(36).slice(2)}`,
-            windowId,
-            logicalId,
-            url: node.url ?? '',
-            tabId: null,
-            attachPromise: null,
-            released: false
-        };
+        const token = this.#createMountToken(windowId, logicalId, node.url ?? '');
         this.pendingMountTokens.push(token);
         try {
             let createdTab;
@@ -826,13 +929,20 @@ export class LiveTabSync {
                 createdTab = await this.chrome.tabs.create({ windowId, url: node.url, active: true });
             } catch (error) {
                 // Native creation failure leaves the logical node unchanged; the token is released in finally.
+                token.rejectCreatedTab(error);
                 console.warn('[LiveTabSync] failed to create native tab for mount', logicalId, error);
                 throw error;
             }
             if (!createdTab || createdTab.id === undefined || createdTab.id === null) {
-                throw new Error('chrome.tabs.create did not return a native tab with an id');
+                const error = new Error('chrome.tabs.create did not return a native tab with an id');
+                token.rejectCreatedTab(error);
+                throw error;
             }
+            // Publish the exact native tab identity before awaiting attachment so tabs.onCreated can disambiguate
+            // this mount from unrelated tabs created in the same window while create was in flight.
             token.tabId = createdTab.id;
+            token.createdTab = createdTab;
+            token.resolveCreatedTab(createdTab);
             await this.#attachMountedTab(token, createdTab);
             return { action: 'mounted', tabId: createdTab.id, logicalId, windowId: createdTab.windowId ?? windowId };
         } finally {
@@ -882,13 +992,13 @@ export class LiveTabSync {
 
     async #importCreatedTab(initialTab) {
         const tabId = initialTab.id;
-        let current = null;
-        try { current = await this.chrome.tabs.get(tabId); } catch { return; }
-        if (!current) return;
+        const located = await this.#locateNativeTab(tabId);
+        if (!located.tab) return;
+        const current = located.tab;
         if (this.#isInternalTab(current)) return;
         if (this.repository.liveByNativeTabId.get(tabId)) return;
 
-        const token = this.#findPendingMountToken(current);
+        const token = await this.#resolveMountTokenForCreatedTab(current);
         if (token) {
             try {
                 await this.#attachMountedTab(token, current);
@@ -900,13 +1010,13 @@ export class LiveTabSync {
 
         const sessionId = await this.#getWindowSession(current.windowId);
         if (!sessionId) return;
-        // Re-read native facts after the session lookup because the tab may have closed or moved while awaiting.
-        let latest = null;
-        try { latest = await this.chrome.tabs.get(tabId); } catch { return; }
-        if (!latest) return;
+        // Re-read native facts after the session lookup and token wait because the tab may have closed or moved.
+        const locatedLatest = await this.#locateNativeTab(tabId);
+        if (!locatedLatest.tab) return;
+        const latest = locatedLatest.tab;
         if (this.#isInternalTab(latest)) return;
         if (this.repository.liveByNativeTabId.get(tabId)) return;
-        const lateToken = this.#findPendingMountToken(latest);
+        const lateToken = await this.#resolveMountTokenForCreatedTab(latest);
         if (lateToken) {
             try { await this.#attachMountedTab(lateToken, latest); } catch (error) {
                 console.warn('[LiveTabSync] late pending mount attachment failed in onCreated', tabId, error);
@@ -1383,7 +1493,14 @@ export class LiveTabSync {
         if (current.windowId !== windowId) return 'skipped';
         if (this.#isInternalTab(current, { includeBridge })) return 'skipped';
         // Existing native-id attachment wins (including one established by a concurrent tabs.onCreated owner ahead in the per-tab queue).
-        if (this.repository.liveByNativeTabId.get(tabId)) return 'attached';
+        // Never count an existing mapping as attached to this session unless its logical node actually belongs to it.
+        const existingLogicalId = this.repository.liveByNativeTabId.get(tabId);
+        if (existingLogicalId) {
+            const existingNode = await this.repository.getNode(existingLogicalId);
+            if (!existingNode || existingNode.kind !== 'tab') return 'skipped';
+            if (existingNode.sessionId !== sessionId) return 'skipped';
+            return 'attached';
+        }
 
         const matched = this.#selectRestartCandidate(current, sessionId, windowId, candidatesByUrl, consumedCandidateIds);
         if (matched) {
@@ -1391,7 +1508,7 @@ export class LiveTabSync {
             consumedCandidateIds.add(matched.nativeTabId);
             const logicalId = matched.logicalId;
             const node = await this.repository.getNode(logicalId);
-            if (node && node.kind === 'tab') {
+            if (node && node.kind === 'tab' && node.sessionId === sessionId) {
                 if (matched.nativeTabId !== tabId) {
                     try {
                         const detachReceipt = await this.repository.detachLive(matched.nativeTabId, { expectedLogicalId: logicalId });
@@ -1418,14 +1535,19 @@ export class LiveTabSync {
                 if (attachReceipt?.materialized) await attachReceipt.materialized;
                 return 'attached';
             }
-            // Persisted link points at a missing logical node; clean it up and fall through to creating a fresh node.
+            // Persisted link points at a missing logical node or a node owned by another session; clean the stale
+            // link (its native tab was already confirmed closed) and fall through to creating a fresh node.
             try {
                 const detachReceipt = await this.repository.detachLive(matched.nativeTabId, { expectedLogicalId: logicalId });
                 if (detachReceipt?.materialized) await detachReceipt.materialized;
             } catch { /* best effort cleanup */ }
         }
 
-        if (this.repository.liveByNativeTabId.get(tabId)) return 'attached';
+        const lateMappedLogicalId = this.repository.liveByNativeTabId.get(tabId);
+        if (lateMappedLogicalId) {
+            const lateNode = await this.repository.getNode(lateMappedLogicalId);
+            return lateNode && lateNode.kind === 'tab' && lateNode.sessionId === sessionId ? 'attached' : 'skipped';
+        }
         await this.#createLogicalTabForNative(current, sessionId);
         return 'created';
     }
@@ -1465,6 +1587,23 @@ export class LiveTabSync {
                 return leftIndex - rightIndex || Number(left.id) - Number(right.id);
             });
 
+        // One bounded query over all open native tabs builds the set of live native ids in the whole browser.
+        // Persisted live links whose native tab still exists anywhere (including another window) must never be
+        // re-matched to a new native tab in this window nor detached as stale.
+        let allOpenNativeIds = null;
+        try {
+            if (this.chrome?.tabs && typeof this.chrome.tabs.query === 'function') {
+                const allTabs = await this.chrome.tabs.query({});
+                if (Array.isArray(allTabs)) {
+                    allOpenNativeIds = new Set(allTabs
+                        .filter(tab => tab && tab.id !== undefined && tab.id !== null)
+                        .map(tab => tab.id));
+                }
+            }
+        } catch (error) {
+            console.warn('[LiveTabSync] failed to query all open native tabs for live-link protection', error);
+        }
+
         const windowLinks = await this.repository.getLiveLinksForWindow(windowId).catch(error => {
             console.warn('[LiveTabSync] failed to read live links for window sync', windowId, error);
             return [];
@@ -1500,6 +1639,15 @@ export class LiveTabSync {
         for (const link of sessionLinkMap.values()) {
             if (link.sessionId !== sessionId) continue;
             if (currentNativeIds.has(link.nativeTabId)) continue;
+            if (allOpenNativeIds) {
+                if (allOpenNativeIds.has(link.nativeTabId)) continue;
+            } else {
+                // Without the global open-tab set, confirm closure per candidate; open or uncertain tabs are preserved.
+                const located = await this.#locateNativeTab(link.nativeTabId);
+                if (located.exists !== false) continue;
+            }
+            // Only confirmed-closed native tab ids enter restart matching; stale links for them are detached when
+            // matched or in the cleanup pass below so they can never be reused.
             candidateLinks.push(link);
         }
         // Operation-local candidate map keyed by lastKnownUrl over at most M live links; no per-tab search over N logical nodes.
@@ -1553,11 +1701,11 @@ export class LiveTabSync {
             if (consumedCandidateIds.has(link.nativeTabId)) continue;
             if (currentNativeIds.has(link.nativeTabId)) continue;
             let stillExists = true;
-            try {
-                const tab = await this.chrome.tabs.get(link.nativeTabId);
-                stillExists = Boolean(tab);
-            } catch {
-                stillExists = false;
+            if (allOpenNativeIds) {
+                stillExists = allOpenNativeIds.has(link.nativeTabId);
+            } else {
+                const located = await this.#locateNativeTab(link.nativeTabId);
+                stillExists = located.exists !== false;
             }
             if (stillExists) continue;
             try {

@@ -56,6 +56,9 @@ class MockChrome {
         this.operationLog = [];
         this.createHook = null;
         this.queryGate = null;
+        // When true, chrome.tabs.create resolves its native tab without delivering tabs.onCreated yet; tests use this
+        // to model Chrome emitting onCreated independently of when the create promise settles.
+        this.deferCreatedEmit = false;
 
         const throwBookmarks = new Proxy({}, {
             get(_target, property) {
@@ -115,8 +118,10 @@ class MockChrome {
                     this.#deactivateOthers(tab.windowId, tab.id);
                 }
                 const snapshot = this.#snapshot(tab);
-                this.tabs.onCreated.emit(snapshot);
-                if (tab.active) this.tabs.onActivated.emit({ tabId: tab.id, windowId: tab.windowId });
+                if (!this.deferCreatedEmit) {
+                    this.tabs.onCreated.emit(snapshot);
+                    if (tab.active) this.tabs.onActivated.emit({ tabId: tab.id, windowId: tab.windowId });
+                }
                 if (typeof this.createHook === 'function') await this.createHook(snapshot);
                 return this.#snapshot(tab);
             },
@@ -417,6 +422,9 @@ const createSyncHarness = async ({
     windowId = 1,
     ungroupSettleMs = 0,
     isInternalTab = undefined,
+    mountTokenTimeoutMs = undefined,
+    onTabVisited = undefined,
+    mru = undefined,
     mock = new MockChrome()
 } = {}) => {
     let uuidCounter = 0;
@@ -441,6 +449,9 @@ const createSyncHarness = async ({
         repository,
         getWindowSession: id => windowSessions.get(id) ?? null,
         isInternalTab,
+        mountTokenTimeoutMs,
+        onTabVisited,
+        mru,
         clock: () => 5000 + (++clockCounter),
         ungroupSettleMs
     });
@@ -1042,4 +1053,136 @@ test('metadata onUpdated updates logical URL/title and URL checkpoints flush bef
     const stored = (await harness.readNodes()).find(node => node.logicalId === logicalId);
     assert.equal(stored.url, 'https://navigated.test/article');
     assert.equal(stored.title, 'Navigated title');
+});
+
+// ---------------------------------------------------------------------------
+// Review finding C1: pending mount token disambiguation
+// ---------------------------------------------------------------------------
+
+test('pending mount token never mis-associates an unrelated tab created while chrome.tabs.create is unresolved', async () => {
+    const harness = await createSyncHarness({ mountTokenTimeoutMs: 40 });
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const unrelated = mock.seedTab({ windowId: 1, index: 0, id: 777, url: 'https://unrelated.example/b', title: 'Unrelated' });
+    // Force the next chrome.tabs.create call to return the reviewer witness native id 1000.
+    mock.nextTabId = 1000;
+    const saved = await harness.createLogicalTab({ url: 'https://saved.example/a', title: 'Saved L2' });
+    mock.deferCreatedEmit = true;
+    let releaseCreate;
+    const createGate = new Promise(resolve => { releaseCreate = resolve; });
+    let enteredCreateResolve;
+    const enteredCreate = new Promise(resolve => { enteredCreateResolve = resolve; });
+    mock.createHook = async () => {
+        enteredCreateResolve();
+        await createGate;
+    };
+    const mountPromise = liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    await enteredCreate;
+    // While chrome.tabs.create is unresolved and the mount token still has tabId === null, an unrelated native tab fires onCreated.
+    mock.emitCreated(unrelated.id);
+    // Give the onCreated import a chance to consult pending mount tokens before the create call resolves.
+    await new Promise(resolve => setTimeout(resolve, 20));
+    releaseCreate();
+    const result = await mountPromise;
+    mock.createHook = null;
+    mock.deferCreatedEmit = false;
+    // Deliver the mount tab's onCreated late; it must be an idempotent no-op because the mount already attached it.
+    mock.emitCreated(1000);
+    assert.equal(result.action, 'mounted');
+    assert.equal(result.tabId, 1000);
+    assert.equal(result.logicalId, saved.logicalId);
+    await waitFor(async () => {
+        const nodes = await harness.readNodes();
+        const links = await harness.readLiveLinks();
+        return nodes.some(node => node.logicalId !== saved.logicalId && node.url === 'https://unrelated.example/b')
+            && links.some(link => link.nativeTabId === 1000 && link.logicalId === saved.logicalId)
+            && links.some(link => link.nativeTabId === unrelated.id);
+    }, 'mount tab and unrelated tab each attached to their own logical records', 1500);
+    const unrelatedLogicalId = repository.liveByNativeTabId.get(unrelated.id);
+    assert.ok(unrelatedLogicalId && unrelatedLogicalId !== saved.logicalId, 'unrelated tab must own a distinct logical record');
+    const links = await harness.readLiveLinks();
+    assert.equal(links.length, 2);
+    assert.equal(links.some(link => link.nativeTabId === unrelated.id && link.logicalId === saved.logicalId), false, 'unrelated tab must never attach to the mount logical id');
+    assert.equal(repository.liveByNativeTabId.get(1000), saved.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(unrelated.id), unrelatedLogicalId);
+    assert.equal((await harness.readNodes()).length, 2, 'exactly the saved logical node and the unrelated tab node exist');
+});
+
+test('two concurrent same-URL mounts for different logical tabs never cross-associate', async () => {
+    const harness = await createSyncHarness({ mountTokenTimeoutMs: 80 });
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const firstLogical = await harness.createLogicalTab({ url: 'https://same-mount.example/page', title: 'First' });
+    const secondLogical = await harness.createLogicalTab({ url: 'https://same-mount.example/page', title: 'Second' });
+    mock.deferCreatedEmit = true;
+    let createCount = 0;
+    let releaseAll;
+    const gate = new Promise(resolve => { releaseAll = resolve; });
+    mock.createHook = async () => {
+        createCount += 1;
+        await gate;
+    };
+    const mountPromise = Promise.all([
+        liveTabSync.focusOrMountLogicalTab(1, firstLogical.logicalId),
+        liveTabSync.focusOrMountLogicalTab(1, secondLogical.logicalId)
+    ]);
+    // Both tokens now exist with tabId === null and identical expected URLs. Deliver onCreated in reverse native order
+    // while both create promises are still held unresolved so URL-based or positional matching would cross-associate.
+    await waitFor(() => createCount === 2, 'both chrome.tabs.create calls entered', 1000);
+    const createdTabs = await mock.tabs.query({ windowId: 1 });
+    assert.equal(createdTabs.length, 2);
+    mock.emitCreated(createdTabs[1].id);
+    mock.emitCreated(createdTabs[0].id);
+    releaseAll();
+    const [firstResult, secondResult] = await mountPromise;
+    mock.createHook = null;
+    mock.deferCreatedEmit = false;
+    assert.equal(firstResult.action, 'mounted');
+    assert.equal(secondResult.action, 'mounted');
+    assert.notEqual(firstResult.tabId, secondResult.tabId, 'each logical mount must create its own native tab');
+    assert.equal(firstResult.logicalId, firstLogical.logicalId);
+    assert.equal(secondResult.logicalId, secondLogical.logicalId);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 2, 'both mounts attached');
+    const links = await harness.readLiveLinks();
+    assert.equal(links.length, 2);
+    assert.equal(repository.liveByNativeTabId.get(firstResult.tabId), firstLogical.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(secondResult.tabId), secondLogical.logicalId);
+    assert.equal(links.find(link => link.nativeTabId === firstResult.tabId)?.logicalId, firstLogical.logicalId);
+    assert.equal(links.find(link => link.nativeTabId === secondResult.tabId)?.logicalId, secondLogical.logicalId);
+    assert.equal((await mock.tabs.query({ windowId: 1 })).length, 2);
+    assert.equal((await harness.readNodes()).length, 2, 'mounts must reuse both existing logical records');
+});
+
+// ---------------------------------------------------------------------------
+// Review finding C2: cross-window live links are never stolen
+// ---------------------------------------------------------------------------
+
+test('syncWindowToSession never steals or detaches a live link whose native tab exists in another window', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    const sharedUrl = 'https://shared-cross-window.example/page';
+    const l2 = await harness.createLogicalTab({ url: sharedUrl, title: 'L2' });
+    // Window 2 is bound to the same session for this witness; the live link row carries windowId 2.
+    harness.windowSessions.set(2, sessionId);
+    mock.addWindow(2);
+    const tab501 = mock.seedTab({ windowId: 2, index: 0, id: 501, url: sharedUrl, title: 'L2 live' });
+    await harness.attachNative(tab501, l2.logicalId);
+    // An unmapped tab in window 1 has the same URL and must become its own logical record.
+    const tab101 = mock.seedTab({ windowId: 1, index: 0, id: 101, url: sharedUrl, title: 'Window 1 copy' });
+    const result = await liveTabSync.syncWindowToSession(1, sessionId);
+    assert.equal(result.attached, 0);
+    assert.equal(result.created, 1);
+    assert.equal(result.skipped, 0);
+    const links = await harness.readLiveLinks();
+    const link501 = links.find(link => link.nativeTabId === 501);
+    assert.ok(link501, 'live link for window 2 native tab must still exist');
+    assert.equal(link501.logicalId, l2.logicalId);
+    assert.equal(link501.windowId, 2);
+    assert.equal(link501.sessionId, sessionId);
+    assert.equal(repository.liveByNativeTabId.get(501), l2.logicalId);
+    const link101 = links.find(link => link.nativeTabId === 101);
+    assert.ok(link101, 'window 1 tab must be imported');
+    assert.notEqual(link101.logicalId, l2.logicalId, 'window 1 tab must never be attached to the window 2 logical id');
+    assert.equal(links.length, 2);
+    assert.equal((await harness.readNodes()).length, 2);
 });
