@@ -1,8 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { ChromeBookmarkSimulator } from '../helpers/chrome-bookmark-simulator.js';
+import { MemoryLogicalDriver } from '../helpers/memory-logical-driver.js';
+import { BookmarkGateway } from '../../src/core/bookmark-gateway.js';
 
 const importerModule = await import('../../src/core/bookmark-importer.js').catch(() => ({}));
-const { buildSessionImportPlan, validateBookmarkImportPlan, BookmarkImportValidationError } = importerModule;
+const {
+    buildSessionImportPlan,
+    validateBookmarkImportPlan,
+    BookmarkImportValidationError,
+    collectSessionLinksForShadowContainers,
+    BookmarkImporter
+} = importerModule;
 
 function requireImporterExports() {
     assert.equal(typeof buildSessionImportPlan, 'function', 'implement buildSessionImportPlan');
@@ -428,4 +437,126 @@ test('validateBookmarkImportPlan rejects duplicate logical IDs, invalid parents,
     const wrongSession = structuredClone(valid);
     wrongSession.tabNodes[0].sessionId = 'other-session';
     expectInvalid(wrongSession, /session/i);
+});
+
+test('collectSessionLinksForShadowContainers derives root and group container mappings from an import plan', () => {
+    assert.equal(typeof collectSessionLinksForShadowContainers, 'function', 'export collectSessionLinksForShadowContainers');
+    const session = folder('sess-root', 'Session root', [
+        bookmark('tab-a', 'A', 'https://a.example/'),
+        folder('group-folder', 'Dev [blue]', [
+            bookmark('tab-b', 'B', 'https://b.example/'),
+            folder('nested-folder', 'Nested [red]', [bookmark('tab-c', 'C', 'https://c.example/')])
+        ])
+    ]);
+    const plan = buildSessionImportPlan(session, { createUuid: createUuidFactory(), now: 777 });
+    const derived = collectSessionLinksForShadowContainers(plan, { now: 999 });
+    assert.equal(derived.links.length, plan.links.length);
+    assert.deepEqual(derived.links, plan.links);
+    assert.notEqual(derived.links[0], plan.links[0], 'links are cloned');
+    assert.equal(derived.containers.length, 3);
+    const sessionContainer = derived.containers.find(container => container.containerId === plan.sessionPlan.sessionId);
+    assert.deepEqual(sessionContainer, {
+        containerId: plan.sessionPlan.sessionId,
+        bookmarkContainerId: 'sess-root',
+        baseOrderHash: null,
+        status: 'ok',
+        updatedAt: 999
+    });
+    const groupNode = plan.groupNodes.find(node => node.name === 'Dev');
+    const groupLink = plan.links.find(link => link.logicalId === groupNode.logicalId);
+    assert.equal(groupLink.bookmarkId, 'group-folder');
+    const groupContainer = derived.containers.find(container => container.containerId === groupNode.logicalId);
+    assert.equal(groupContainer.bookmarkContainerId, 'group-folder');
+    assert.equal(groupContainer.status, 'ok');
+    assert.equal(groupContainer.baseOrderHash, null);
+    const nestedNode = plan.groupNodes.find(node => node.name === 'Nested');
+    const nestedLink = plan.links.find(link => link.logicalId === nestedNode.logicalId);
+    assert.equal(derived.containers.find(container => container.containerId === nestedNode.logicalId).bookmarkContainerId, nestedLink.bookmarkId);
+    assert.equal(derived.containers.find(container => container.containerId === nestedNode.logicalId).bookmarkContainerId, 'nested-folder');
+});
+
+test('BookmarkImporter discovers exact/legacy/duplicate roots and imports selected session folders with empty outbox', async () => {
+    assert.equal(typeof BookmarkImporter, 'function', 'export BookmarkImporter');
+    const simulator = new ChromeBookmarkSimulator();
+    const gateway = new BookmarkGateway({ chrome: { bookmarks: simulator } });
+    const store = new MemoryLogicalDriver();
+    const domain = new class ImportOnlyDomain {
+        constructor(sharedStore) {
+            this.store = sharedStore;
+            this.plans = [];
+        }
+
+        async importBookmarkPlan(plan) {
+            this.plans.push(plan);
+            const oldNodes = await this.store.getAllByIndex('nodes', 'bySessionId', plan.sessionPlan.sessionId);
+            const sessionRecord = {
+                sessionId: plan.sessionPlan.sessionId,
+                name: plan.sessionPlan.name ?? plan.sessionPlan.title ?? '',
+                title: plan.sessionPlan.title ?? '',
+                createdAt: 1,
+                updatedAt: 1,
+                logicalTabCount: plan.sessionPlan.logicalTabCount,
+                rootItemCount: plan.sessionPlan.rootItemCount,
+                revision: plan.sessionPlan.revision ?? 0
+            };
+            await this.store.runTransaction(['sessions', 'nodes'], 'readwrite', tx => {
+                for (const oldNode of oldNodes) tx.delete('nodes', oldNode.logicalId);
+                tx.put('sessions', sessionRecord);
+                for (const node of [...plan.groupNodes, ...plan.tabNodes]) tx.put('nodes', structuredClone(node));
+            });
+            return { sessionId: plan.sessionPlan.sessionId, nodeCount: plan.groupNodes.length + plan.tabNodes.length };
+        }
+    }(store);
+    const importer = new BookmarkImporter({ gateway, domain, shadowStore: store, now: () => 4242 });
+    // No root yet.
+    const missing = await importer.discoverRoot();
+    assert.equal(missing.rootId, null);
+    assert.deepEqual(missing.candidates, []);
+    // Legacy title is found only when no exact current title exists.
+    const legacyRoot = await simulator.create({ parentId: '1', title: 'LazyTabs Sessions' });
+    const legacyFound = await importer.discoverRoot();
+    assert.equal(legacyFound.rootId, legacyRoot.id);
+    assert.equal(legacyFound.candidates.length, 1);
+    const exactRoot = await simulator.create({ parentId: '1', title: 'InfiniTabs Sessions' });
+    const exactFound = await importer.discoverRoot();
+    assert.equal(exactFound.rootId, exactRoot.id);
+    assert.equal(exactFound.candidates.length, 2, 'both legacy and exact candidates are surfaced');
+    const duplicateRoot = await simulator.create({ parentId: '1', title: 'InfiniTabs Sessions' });
+    const duplicateFound = await importer.discoverRoot();
+    assert.equal(duplicateFound.rootId, exactRoot.id, 'first exact titled root chosen without merging duplicates');
+    assert.equal(duplicateFound.candidates.filter(candidate => candidate.title === 'InfiniTabs Sessions').length, 2);
+    // Build session folders under the exact root; selected import ignores the legacy root and unselected folders.
+    const selectedFolder = await simulator.create({ parentId: exactRoot.id, title: 'Selected session' });
+    await simulator.create({ parentId: selectedFolder.id, title: 'Selected tab', url: 'https://selected.example/' });
+    const unselectedFolder = await simulator.create({ parentId: exactRoot.id, title: 'Unselected session' });
+    await simulator.create({ parentId: unselectedFolder.id, title: 'Unselected tab', url: 'https://unselected.example/' });
+    const imported = await importer.importInitialFromBookmarks({ rootBookmarkId: exactRoot.id, sessionFolderIds: [selectedFolder.id] });
+    assert.equal(imported.length, 1);
+    assert.equal(imported[0].bookmarkFolderId, selectedFolder.id);
+    assert.equal(imported[0].nodeCount, 1);
+    assert.equal(domain.plans.length, 1);
+    const links = await store.readAll('shadowLinks');
+    const containers = await store.readAll('shadowContainers');
+    assert.equal(links.length, 1);
+    assert.equal(links[0].bookmarkId, (await simulator.getChildren(selectedFolder.id))[0].id);
+    assert.equal(containers.length, 1);
+    assert.equal(containers[0].containerId, imported[0].sessionId);
+    assert.equal(containers[0].bookmarkContainerId, selectedFolder.id);
+    assert.ok(/^[0-9a-f]{64}$/.test(containers[0].baseOrderHash));
+    assert.equal((await store.readAll('exportOutbox')).length, 0);
+    // Restore requires explicit confirmation before reading or replacing anything.
+    let confirmationError = null;
+    try {
+        await importer.restoreSession({ sessionId: imported[0].sessionId, bookmarkFolderId: selectedFolder.id });
+    } catch (error) {
+        confirmationError = error;
+    }
+    assert.equal(confirmationError?.code, 'CONFIRMATION_REQUIRED');
+    assert.equal(domain.plans.length, 1, 'unconfirmed restore never calls domain import');
+    const restored = await importer.restoreSession({ sessionId: imported[0].sessionId, bookmarkFolderId: selectedFolder.id, confirmed: true });
+    assert.equal(restored.sessionId, imported[0].sessionId);
+    assert.equal(restored.bookmarkFolderId, selectedFolder.id);
+    assert.equal(restored.nodeCount, 1);
+    assert.equal(domain.plans.length, 2);
+    assert.equal(domain.plans[1].sessionPlan.sessionId, imported[0].sessionId);
 });
