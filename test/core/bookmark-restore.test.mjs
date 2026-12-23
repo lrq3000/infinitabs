@@ -486,6 +486,10 @@ test('BookmarkImporter discovers exact/legacy/duplicate roots and imports select
             this.plans = [];
         }
 
+        async runExclusive(fn) {
+            return await fn();
+        }
+
         async importBookmarkPlan(plan) {
             this.plans.push(plan);
             const oldNodes = await this.store.getAllByIndex('nodes', 'bySessionId', plan.sessionPlan.sessionId);

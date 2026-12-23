@@ -28,9 +28,38 @@ const LEGACY_SHADOW_ROOT_TITLE = 'LazyTabs Sessions';
 const SHADOW_STATUS_META_KEY = 'bookmarkShadowStatus';
 const SYNTHETIC_BOOKMARK_PREFIX = '\u0000unlinked-bookmark:';
 
+const EXTERNAL_CONTENT_IMPORT_POLICIES = new Set(['unmounted-only', 'ignore', 'off']);
+const EXTERNAL_ORDER_IMPORT_POLICIES = new Set(['nonconflicting', 'ignore', 'off']);
+const EXTERNAL_DELETE_POLICIES = new Set(['confirm', 'ignore', 'retain', 'never', 'off']);
+const EXTERNAL_LIVE_CHANGE_POLICIES = new Set(['never-auto-navigate']);
+
+function validateBookmarkShadowSettings(settings) {
+    if (typeof settings.enabled !== 'boolean') throw new TypeError('bookmarkShadow.enabled must be a boolean');
+    for (const key of ['quietDelayMs', 'maxDelayMs', 'batchSize']) {
+        if (typeof settings[key] !== 'number' || !Number.isFinite(settings[key]) || settings[key] < 0) {
+            throw new TypeError(`bookmarkShadow.${key} must be a non-negative finite number`);
+        }
+    }
+    if (!EXTERNAL_CONTENT_IMPORT_POLICIES.has(settings.externalContentImport)) {
+        throw new TypeError(`Unsupported bookmarkShadow.externalContentImport policy: ${settings.externalContentImport}`);
+    }
+    if (!EXTERNAL_ORDER_IMPORT_POLICIES.has(settings.externalOrderImport)) {
+        throw new TypeError(`Unsupported bookmarkShadow.externalOrderImport policy: ${settings.externalOrderImport}`);
+    }
+    if (!EXTERNAL_DELETE_POLICIES.has(settings.externalDeletePolicy)) {
+        throw new TypeError(`Unsupported bookmarkShadow.externalDeletePolicy policy: ${settings.externalDeletePolicy}`);
+    }
+    if (!EXTERNAL_LIVE_CHANGE_POLICIES.has(settings.externalLiveChangePolicy)) {
+        throw new TypeError(`Unsupported bookmarkShadow.externalLiveChangePolicy policy: ${settings.externalLiveChangePolicy}`);
+    }
+    if (typeof settings.importManualBookmarksInManagedFolders !== 'boolean') {
+        throw new TypeError('bookmarkShadow.importManualBookmarksInManagedFolders must be a boolean');
+    }
+}
+
 /**
  * Merges a partial settings object field-by-field over Section 10.1 defaults so upgrading never drops defaults.
- * Only known setting keys are copied and undefined values never erase an existing setting.
+ * Only known setting keys are copied and undefined values never erase an existing setting. Enum values are validated with TypeError so an unsupported policy never silently drops events.
  * @param {object} partial
  * @param {object} base
  * @returns {object}
@@ -42,6 +71,7 @@ export function mergeBookmarkShadowSettings(partial = {}, base = DEFAULT_BOOKMAR
             if (partial[key] !== undefined) merged[key] = partial[key];
         }
     }
+    validateBookmarkShadowSettings(merged);
     return merged;
 }
 
@@ -526,11 +556,11 @@ function managedContainerSet(value) {
 }
 
 function isIgnoreContentPolicy(policy) {
-    return policy === 'ignore' || policy === 'never' || policy === 'disabled' || policy === 'manual';
+    return policy === 'ignore' || policy === 'off' || policy === 'never' || policy === 'disabled' || policy === 'manual';
 }
 
 function isIgnoreDeletePolicy(policy) {
-    return policy === 'ignore' || policy === 'retain' || policy === 'never';
+    return policy === 'ignore' || policy === 'off' || policy === 'retain' || policy === 'never';
 }
 
 /**
@@ -614,7 +644,24 @@ function cloneJson(value) {
 }
 
 function isIgnoredDeletePolicy(policy) {
-    return policy === 'ignore' || policy === 'retain' || policy === 'never';
+    return policy === 'ignore' || policy === 'retain' || policy === 'never' || policy === 'off';
+}
+
+function isIgnoredContentPolicy(policy) {
+    return policy === 'ignore' || policy === 'off';
+}
+
+function isIgnoredOrderPolicy(policy) {
+    return policy === 'ignore' || policy === 'off';
+}
+
+/** Internal cancellation marker used to unwind export/reconcile passes without recording them as failures. */
+class BookmarkShadowCancellationError extends Error {
+    constructor(message = 'Bookmark shadow pass was cancelled') {
+        super(message);
+        this.name = 'BookmarkShadowCancellationError';
+        this.code = 'PASS_CANCELLED';
+    }
 }
 
 /**
@@ -665,6 +712,17 @@ export class BookmarkShadowCoordinator {
         this._inboxSeq = 0;
         this._inboxQueue = Promise.resolve();
         this._operationTail = Promise.resolve();
+        // Synchronous generation counters: event callbacks bump these before any async work so a pass can tell
+        // whether a reorder (or any inbox change) arrived while it was awaiting Chrome bookmark calls or IndexedDB.
+        this._inboxEventGeneration = 0;
+        this._reorderGeneration = 0;
+        this._lastAppliedOrderGeneration = 0;
+        this._containerAppliedOrderGeneration = new Map();
+        this._containerAppliedReorderSeq = new Map();
+        this._passCounter = 0;
+        this._activePasses = new Set();
+        this._currentOwnWrites = [];
+        this._disposePromise = null;
         this._quietTimer = null;
         this._maxTimer = null;
         this._inboxTimer = null;
@@ -692,6 +750,49 @@ export class BookmarkShadowCoordinator {
         const run = this._operationTail.then(task, task);
         this._operationTail = run.catch(() => {});
         return run;
+    }
+
+    /**
+     * Serial inbox task queue: every bookmarkInbox write, delete and reconciliation pass runs here exactly once at a time.
+     * Event listeners only enqueue onto this queue (and bump synchronous generation counters); they never touch the store directly.
+     */
+    _enqueueInboxTask(task) {
+        const run = this._inboxQueue.then(task, task);
+        this._inboxQueue = run.catch(() => {});
+        return run;
+    }
+
+    /** Executes the domain exclusive gate required around all exportOutbox reads-conditional-writes/deletes. */
+    _runDomainExclusive(fn) {
+        if (typeof this._domain.runExclusive !== 'function') {
+            throw new Error('ShadowDomainPort.runExclusive is required for atomic outbox and shadow bookkeeping');
+        }
+        return this._domain.runExclusive(fn);
+    }
+
+    _beginPass(label = 'pass') {
+        const token = { generation: ++this._passCounter, cancelled: false, label };
+        this._activePasses.add(token);
+        return token;
+    }
+
+    _endPass(token) {
+        if (token) this._activePasses.delete(token);
+    }
+
+    _cancelActivePasses() {
+        for (const token of this._activePasses) token.cancelled = true;
+        this._activePasses.clear();
+    }
+
+    _isCancellation(error) {
+        return error?.code === 'PASS_CANCELLED' || error instanceof BookmarkShadowCancellationError;
+    }
+
+    async _awaitInboxPersistence() {
+        // Capture the current tail; awaiting it drains tasks accepted before or during the pass without spinning.
+        const tail = this._inboxQueue;
+        await tail;
     }
 
     _clearFlushTimers() {
@@ -813,18 +914,15 @@ export class BookmarkShadowCoordinator {
         return this._statusObjectFromCache();
     }
 
-    /**
-     * Returns a synchronous status snapshot from the last refreshed shadow-table counters; awaiting it also
-     * refreshes counts from the shadow tables so both `coordinator.getStatus().field` and `await coordinator.getStatus()` work.
-     */
+    /** Returns a plain, synchronous, non-thenable status snapshot from the last refreshed counters. */
     getStatus() {
-        const status = this._statusObjectFromCache();
-        Object.defineProperty(status, 'then', {
-            enumerable: false,
-            configurable: true,
-            value: (resolve, reject) => this._computeStatusObject().then(resolve, reject)
-        });
-        return status;
+        return this._statusObjectFromCache();
+    }
+
+    /** Refreshes counts from shadowStore and returns a plain status snapshot for callers/tests that want fresh counts. */
+    async refreshStatus() {
+        await this._refreshStatusCache();
+        return this._statusObjectFromCache();
     }
 
     _subscribeAll() {
@@ -834,8 +932,16 @@ export class BookmarkShadowCoordinator {
             ['onMoved', (bookmarkId, moveInfo) => this._handleBookmarkEvent('moved', bookmarkId, { moveInfo })],
             ['onRemoved', (bookmarkId, removeInfo) => this._handleBookmarkEvent('removed', bookmarkId, { removeInfo })],
             ['onChildrenReordered', (parentId, reorderInfo) => this._handleBookmarkEvent('reordered', parentId, { reorderInfo })],
-            ['onImportBegan', () => { this._importInProgress = true; this._clearInboxTimer(); }],
-            ['onImportEnded', () => { this._importInProgress = false; this._scheduleInboxReconcile(); }]
+            ['onImportBegan', () => {
+                if (!this._enabled || this._disposed) return;
+                this._importInProgress = true;
+                this._clearInboxTimer();
+            }],
+            ['onImportEnded', () => {
+                if (!this._enabled || this._disposed) return;
+                this._importInProgress = false;
+                this._scheduleInboxReconcile();
+            }]
         ];
         for (const [eventName, listener] of handlers) {
             const subscribe = this._gateway[eventName];
@@ -849,9 +955,37 @@ export class BookmarkShadowCoordinator {
         }
     }
 
+    _isOwnBookmarkEvent(type, primaryId, payload) {
+        const stack = this._currentOwnWrites;
+        if (!stack || stack.length === 0) return false;
+        const current = stack[stack.length - 1];
+        if (type === 'created' && current.method === 'create') return true;
+        if (type === 'changed' && current.method === 'update' && current.targetId === primaryId) return true;
+        if (type === 'removed' && current.method === 'remove' && current.targetId === primaryId) return true;
+        if (type === 'moved' && current.method === 'move' && current.targetId === primaryId) {
+            const destination = current.details ?? {};
+            const moveInfo = payload?.moveInfo ?? null;
+            if (destination.parentId !== undefined && moveInfo && moveInfo.parentId !== destination.parentId) return false;
+            if (moveInfo && destination.index !== undefined && Number.isFinite(moveInfo.oldIndex)) {
+                const sameParent = moveInfo.oldParentId === undefined || moveInfo.oldParentId === moveInfo.parentId;
+                const expectedFinal = sameParent && moveInfo.oldIndex < destination.index ? destination.index - 1 : destination.index;
+                if (moveInfo.index !== expectedFinal) return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
     _handleBookmarkEvent(type, primaryId, payload) {
         if (!this._enabled || this._disposed) return;
+        // Own bookmark writes echoed synchronously by Chrome are ignored, exactly like isOwnExport in the pure classifier,
+        // so they cannot masquerade as external reorder events or self-trigger inbox reconciliation.
+        if (this._isOwnBookmarkEvent(type, primaryId, payload)) return;
         const now = this._clock();
+        // Reorder generations must advance synchronously in the event callback, before its IndexedDB write is queued,
+        // otherwise an export pass could observe a stale generation and overwrite baseOrderHash while hiding the reorder.
+        if (type === 'moved' || type === 'reordered') this._reorderGeneration++;
+        this._inboxEventGeneration++;
         const rows = [];
         const nextSeq = () => {
             this._inboxSeq += 1;
@@ -943,15 +1077,21 @@ export class BookmarkShadowCoordinator {
         } else {
             return;
         }
-        this._inboxQueue = this._inboxQueue.then(() => this._persistInboxEntries(rows)).catch(error => {
-            this._lastError = error instanceof Error ? error.message : String(error);
+        this._enqueueInboxTask(async () => {
+            if (!this._enabled || this._disposed) return;
+            try {
+                await this._persistInboxEntries(rows);
+            } catch (error) {
+                this._lastError = error instanceof Error ? error.message : String(error);
+            }
         });
         this._scheduleInboxReconcile();
     }
 
     async _persistInboxEntries(rows) {
         for (const incoming of rows) {
-            if (this._disposed) return;
+            // Do not write new inbox rows while disabled or disposed; rows already persisted stay for a later pass.
+            if (!this._enabled || this._disposed) return;
             const existing = await this._shadowStore.read('bookmarkInbox', incoming.key);
             let merged;
             if (!existing) {
@@ -1011,9 +1151,12 @@ export class BookmarkShadowCoordinator {
 
     setSettings(partial = {}) {
         const wasEnabled = this._enabled;
-        this._settings = mergeBookmarkShadowSettings(partial, this._settings);
-        this._enabled = Boolean(this._settings.enabled);
+        // Validate/merge before mutating so an unsupported enum throws without changing live settings.
+        const merged = mergeBookmarkShadowSettings(partial, this._settings);
+        this._settings = merged;
+        this._enabled = Boolean(merged.enabled);
         if (!this._enabled) {
+            this._cancelActivePasses();
             this._clearAllTimers();
         } else if (!wasEnabled) {
             this.scheduleFlush();
@@ -1028,14 +1171,20 @@ export class BookmarkShadowCoordinator {
         const next = Boolean(enabled);
         this._settings.enabled = next;
         if (next === this._enabled) {
-            if (!next) this._clearAllTimers();
+            if (!next) {
+                this._cancelActivePasses();
+                this._clearAllTimers();
+            }
             return;
         }
-        this._enabled = next;
         if (!next) {
+            // Synchronous cancellation before any await: active tokens are marked immediately and assertActive stops every next write.
+            this._enabled = false;
+            this._cancelActivePasses();
             this._clearAllTimers();
             return;
         }
+        this._enabled = true;
         await this._runExclusive(async () => {
             await this._flushCore({ reconcileInbox: true });
         });
@@ -1076,8 +1225,10 @@ export class BookmarkShadowCoordinator {
                 await this._reconcileInboxCore();
                 await this._refreshStatusCache();
             } catch (error) {
-                this._lastError = error instanceof Error ? error.message : String(error);
-                this._scheduleRetry();
+                if (!this._isCancellation(error)) {
+                    this._lastError = error instanceof Error ? error.message : String(error);
+                    this._scheduleRetry();
+                }
                 await this._refreshStatusCache();
             }
         });
@@ -1085,20 +1236,27 @@ export class BookmarkShadowCoordinator {
 
     async _flushCore({ reconcileInbox = true } = {}) {
         if (!this._enabled || this._disposed) {
-            return this._computeStatusObject();
+            await this._refreshStatusCache();
+            return this._statusObjectFromCache();
         }
         this._clearFlushTimers();
         this._clearInboxTimer();
         try {
             await this._exportOutboxCore();
-            if (reconcileInbox && !this._importInProgress) await this._reconcileInboxCore();
+            if (reconcileInbox && !this._importInProgress) {
+                if (!this._enabled || this._disposed) throw new BookmarkShadowCancellationError();
+                await this._reconcileInboxCore();
+            }
+            if (!this._enabled || this._disposed) throw new BookmarkShadowCancellationError();
             this._lastSuccessfulExportAt = this._clock();
             this._lastError = null;
             this._resetBackoff();
             await this._persistStatusMeta();
         } catch (error) {
-            this._lastError = error instanceof Error ? error.message : String(error);
-            this._scheduleRetry();
+            if (!this._isCancellation(error)) {
+                this._lastError = error instanceof Error ? error.message : String(error);
+                this._scheduleRetry();
+            }
             await this._persistStatusMeta();
         }
         await this._refreshStatusCache();
@@ -1123,17 +1281,54 @@ export class BookmarkShadowCoordinator {
         }
     }
 
-    _makeContext() {
-        return {
+    _makeContext({ token = null, label = 'export' } = {}) {
+        const ownsToken = token === null;
+        const passToken = token ?? this._beginPass(label);
+        const ctx = {
+            token: passToken,
+            ownsToken,
+            passGeneration: passToken.generation,
             writeCalls: 0,
             batchSize: Number.isFinite(this._settings.batchSize) && this._settings.batchSize > 0 ? Math.floor(this._settings.batchSize) : 100,
             completions: [],
             containerFolderCache: new Map(),
+            createdFolders: new Set(),
             missingContainers: new Set(),
             touched: new Set(),
             skipBaseHash: new Set(),
-            rootFolderId: null
+            resolvedOrderMergeContainers: new Set(),
+            divergedContainers: new Set(),
+            rootFolderId: null,
+            startReorderGeneration: this._reorderGeneration,
+            startInboxEventGeneration: this._inboxEventGeneration,
+            cleanSuccess: false,
+            isActive: () => !passToken.cancelled && !this._disposed && this._enabled,
+            assertActive: () => {
+                if (passToken.cancelled || this._disposed || !this._enabled) {
+                    throw new BookmarkShadowCancellationError();
+                }
+            }
         };
+        return ctx;
+    }
+
+    _endContext(ctx) {
+        if (ctx?.ownsToken) this._endPass(ctx.token);
+    }
+
+    /** Single bookmark-write gate: assert before every write and account for batch yielding afterwards. */
+    async _writeBookmark(ctx, method, ...args) {
+        ctx.assertActive();
+        const tracking = { method, targetId: args[0] ?? null, details: args[1] ?? null };
+        this._currentOwnWrites.push(tracking);
+        let result;
+        try {
+            result = await this._gateway[method](...args);
+        } finally {
+            this._currentOwnWrites.pop();
+        }
+        await this._afterWrite(ctx);
+        return result;
     }
 
     _formatSessionTitle(session) {
@@ -1153,7 +1348,7 @@ export class BookmarkShadowCoordinator {
         if (this._rootFolderId) {
             try {
                 const existing = await this._gateway.get(this._rootFolderId);
-                if (existing && existing.url === undefined) {
+                if (existing && existing.url == null) {
                     ctx.rootFolderId = this._rootFolderId;
                     return ctx.rootFolderId;
                 }
@@ -1161,11 +1356,11 @@ export class BookmarkShadowCoordinator {
             this._rootFolderId = null;
         }
         const barChildren = await this._gateway.getChildren('1');
-        let found = barChildren.find(child => child.url === undefined && child.title === SHADOW_ROOT_TITLE)
-            ?? barChildren.find(child => child.url === undefined && child.title === LEGACY_SHADOW_ROOT_TITLE);
+        ctx.assertActive();
+        let found = barChildren.find(child => child.url == null && child.title === SHADOW_ROOT_TITLE)
+            ?? barChildren.find(child => child.url == null && child.title === LEGACY_SHADOW_ROOT_TITLE);
         if (!found) {
-            found = await this._gateway.create({ parentId: '1', title: SHADOW_ROOT_TITLE });
-            await this._afterWrite(ctx);
+            found = await this._writeBookmark(ctx, 'create', { parentId: '1', title: SHADOW_ROOT_TITLE });
         }
         this._rootFolderId = found.id;
         ctx.rootFolderId = found.id;
@@ -1174,17 +1369,41 @@ export class BookmarkShadowCoordinator {
                 tx.put('meta', { key: 'rootBookmarkFolderId', value: found.id });
             });
         } catch { /* meta is diagnostic for injected stores */ }
+        ctx.assertActive();
         return found.id;
     }
 
-    async _ensureContainerFolder(containerId, ctx) {
+    async _ensureContainerFolder(containerId, ctx, { index = undefined } = {}) {
         if (ctx.containerFolderCache.has(containerId)) return ctx.containerFolderCache.get(containerId);
         if (ctx.missingContainers.has(containerId)) return null;
         const existing = await this._shadowStore.read('shadowContainers', containerId);
         if (existing) {
-            if (existing.status === 'missing-folder') {
+            // A missing-folder container is intentional (dismissed conflict) and must never be exported into.
+            if (existing.status !== 'ok' || !existing.bookmarkContainerId) {
                 ctx.missingContainers.add(containerId);
                 return null;
+            }
+            // Never trust a stale shadowContainers mapping: verify the folder still exists before returning it.
+            let mapped = null;
+            try {
+                mapped = await this._gateway.get(existing.bookmarkContainerId);
+            } catch {
+                mapped = null;
+            }
+            if (!mapped || mapped.url != null) {
+                const updated = { ...existing, status: 'missing-folder', updatedAt: this._clock() };
+                await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => tx.put('shadowContainers', updated));
+                ctx.missingContainers.add(containerId);
+                return null;
+            }
+            // Verify the ancestor chain as well: a group whose session folder is missing must not be recreated inside a stale parent.
+            const containerNode = await this._domain.getNode(containerId);
+            if (containerNode && containerNode.kind === 'group') {
+                const parentFolderId = await this._ensureContainerFolder(containerNode.containerId, ctx);
+                if (!parentFolderId) {
+                    ctx.missingContainers.add(containerId);
+                    return null;
+                }
             }
             ctx.containerFolderCache.set(containerId, existing.bookmarkContainerId);
             return existing.bookmarkContainerId;
@@ -1193,26 +1412,43 @@ export class BookmarkShadowCoordinator {
         if (groupNode && groupNode.kind === 'group') {
             const existingLink = await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', containerId);
             if (existingLink) {
-                const children = await this._gateway.getChildren(existingLink.bookmarkId);
-                const containerRecord = {
-                    containerId,
-                    bookmarkContainerId: existingLink.bookmarkId,
-                    baseOrderHash: await computeBookmarkOrderHash(children.map(child => child.id)),
-                    status: 'ok',
-                    updatedAt: this._clock()
-                };
-                await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => {
-                    tx.put('shadowContainers', containerRecord);
-                });
-                ctx.containerFolderCache.set(containerId, existingLink.bookmarkId);
-                ctx.touched.add(containerId);
-                return existingLink.bookmarkId;
+                let linkedBookmark = null;
+                try {
+                    linkedBookmark = await this._gateway.get(existingLink.bookmarkId);
+                } catch {
+                    linkedBookmark = null;
+                }
+                if (linkedBookmark && linkedBookmark.url == null) {
+                    const parentFolderId = await this._ensureContainerFolder(groupNode.containerId, ctx);
+                    if (!parentFolderId) {
+                        ctx.missingContainers.add(containerId);
+                        return null;
+                    }
+                    const children = await this._gateway.getChildren(existingLink.bookmarkId);
+                    const containerRecord = {
+                        containerId,
+                        bookmarkContainerId: existingLink.bookmarkId,
+                        baseOrderHash: await computeBookmarkOrderHash(children.map(child => child.id)),
+                        status: 'ok',
+                        updatedAt: this._clock()
+                    };
+                    await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => {
+                        tx.put('shadowContainers', containerRecord);
+                    });
+                    ctx.containerFolderCache.set(containerId, existingLink.bookmarkId);
+                    ctx.touched.add(containerId);
+                    return existingLink.bookmarkId;
+                }
             }
             const parentFolderId = await this._ensureContainerFolder(groupNode.containerId, ctx);
-            if (!parentFolderId) return null;
+            if (!parentFolderId) {
+                ctx.missingContainers.add(containerId);
+                return null;
+            }
             const title = formatGroupTitle(groupNode.name, groupNode.color);
-            const created = await this._gateway.create({ parentId: parentFolderId, title });
-            await this._afterWrite(ctx);
+            const details = { parentId: parentFolderId, title };
+            if (index !== undefined && index !== null) details.index = index;
+            const created = await this._writeBookmark(ctx, 'create', details);
             const now = this._clock();
             const link = {
                 bookmarkId: created.id,
@@ -1236,7 +1472,10 @@ export class BookmarkShadowCoordinator {
                 tx.put('shadowContainers', containerRecord);
             });
             ctx.containerFolderCache.set(containerId, created.id);
+            ctx.createdFolders.add(containerId);
             ctx.touched.add(containerId);
+            // Persist the mapping for a finished create even if disable arrived during the awaited bookmark call.
+            ctx.assertActive();
             return created.id;
         }
         // A container without a group node is a session root folder mapped through shadowContainers.
@@ -1247,8 +1486,9 @@ export class BookmarkShadowCoordinator {
         }
         const rootId = await this._getRootFolder(ctx);
         const title = this._formatSessionTitle(session);
-        const created = await this._gateway.create({ parentId: rootId, title });
-        await this._afterWrite(ctx);
+        const details = { parentId: rootId, title };
+        if (index !== undefined && index !== null) details.index = index;
+        const created = await this._writeBookmark(ctx, 'create', details);
         const now = this._clock();
         const containerRecord = {
             containerId,
@@ -1261,7 +1501,9 @@ export class BookmarkShadowCoordinator {
             tx.put('shadowContainers', containerRecord);
         });
         ctx.containerFolderCache.set(containerId, created.id);
+        ctx.createdFolders.add(containerId);
         ctx.touched.add(containerId);
+        ctx.assertActive();
         return created.id;
     }
 
@@ -1314,17 +1556,93 @@ export class BookmarkShadowCoordinator {
         return { title: node.title ?? '', url: node.url ?? null };
     }
 
+    /**
+     * Applies local dirty content with a three-way comparison against shadowLinks base and the live bookmark.
+     * Conflict records are written BEFORE an IDB-wins update so an external value is never silently lost.
+     * Returns the resulting bookmark plus the base content that a completion may commit for this pass.
+     */
     async _applyContentToExistingItem(item, state, ctx) {
-        if (!state.bookmarkId || !state.currentBookmark) return state.currentBookmark;
-        const { node } = item;
+        if (!state.bookmarkId || !state.currentBookmark) {
+            return { bookmark: state.currentBookmark, contentBase: null, verifiedDesired: false };
+        }
+        const { node, logicalId } = item;
+        const link = state.link ?? await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', logicalId);
         const desired = this._desiredContent(node);
-        const changes = {};
-        if ((state.currentBookmark.title ?? '') !== desired.title) changes.title = desired.title;
-        if (node.kind === 'tab' && desired.url !== null && (state.currentBookmark.url ?? null) !== desired.url) changes.url = desired.url;
-        if (Object.keys(changes).length === 0) return state.currentBookmark;
-        const updated = await this._gateway.update(state.bookmarkId, changes);
-        await this._afterWrite(ctx);
-        return updated;
+        const current = {
+            title: state.currentBookmark.title ?? '',
+            url: node.kind === 'group' ? null : (state.currentBookmark.url ?? null)
+        };
+        if (sameContent(desired, current)) {
+            // Already equal (verified in this pass): base may safely advance to the desired content.
+            return { bookmark: state.currentBookmark, contentBase: desired, verifiedDesired: true };
+        }
+        const base = {
+            title: link?.baseTitle ?? desired.title,
+            url: node.kind === 'group' ? null : (link?.baseUrl ?? desired.url ?? null)
+        };
+        const decision = threeWayContentDecision({ base, idb: desired, bookmark: current });
+        const writeDesired = async () => {
+            const changes = {};
+            if (current.title !== desired.title) changes.title = desired.title;
+            if (node.kind === 'tab' && desired.url !== null && current.url !== desired.url) changes.url = desired.url;
+            if (Object.keys(changes).length === 0) return state.currentBookmark;
+            const updated = await this._writeBookmark(ctx, 'update', state.bookmarkId, changes);
+            // Check cancellation immediately after the awaited write before deciding any further write.
+            ctx.assertActive();
+            return updated;
+        };
+        if (decision === 'export-local') {
+            const updated = await writeDesired();
+            return { bookmark: updated, contentBase: desired, verifiedDesired: true };
+        }
+        if (decision === 'converged' || decision === 'none') {
+            return { bookmark: state.currentBookmark, contentBase: desired, verifiedDesired: true };
+        }
+        if (decision === 'conflict') {
+            // Preserve external B in shadowConflicts BEFORE the IDB-wins local C write overwrites the bookmark.
+            await this._upsertPendingConflict({
+                type: 'content',
+                logicalId,
+                bookmarkId: state.bookmarkId,
+                localSnapshot: { title: desired.title, url: desired.url, localValue: desired },
+                externalSnapshot: { title: current.title, url: current.url, externalValue: current },
+                baseSnapshot: { title: base.title, url: base.url, base },
+                extra: { base, localValue: desired, externalValue: current }
+            });
+            const updated = await writeDesired();
+            return { bookmark: updated, contentBase: desired, verifiedDesired: true };
+        }
+        // decision === 'import-external': only the bookmark differs from base; local desired equals base.
+        const policy = this._settings.externalContentImport;
+        if (isIgnoredContentPolicy(policy)) {
+            // Intentionally ignore external content while acknowledging the external value as the new base.
+            return { bookmark: state.currentBookmark, contentBase: current, verifiedDesired: false };
+        }
+        const liveLinks = node.kind === 'group' ? [] : await this._domain.getLiveLinksForLogical(logicalId);
+        const isLive = Array.isArray(liveLinks) && liveLinks.length > 0;
+        if (isLive) {
+            await this._upsertPendingConflict({
+                type: 'content',
+                logicalId,
+                bookmarkId: state.bookmarkId,
+                localSnapshot: { title: node.title ?? '', url: node.url ?? null, live: true, localValue: desired },
+                externalSnapshot: { title: current.title, url: current.url, externalValue: current },
+                baseSnapshot: { title: base.title, url: base.url, base },
+                extra: { base, localValue: desired, externalValue: current }
+            });
+            return { bookmark: state.currentBookmark, contentBase: current, verifiedDesired: false };
+        }
+        // Unmounted: import the external bookmark content through the import-origin domain method and skip local overwrite.
+        if (node.kind === 'group') {
+            const parsed = parseGroupTitle(current.title ?? '');
+            await this._domain.applyExternalGroupMetadata(logicalId, { name: parsed.name, color: parsed.color });
+            return { bookmark: state.currentBookmark, contentBase: { title: current.title ?? '', url: null }, verifiedDesired: true };
+        }
+        await this._domain.applyExternalTabMetadata(logicalId, {
+            title: current.title ?? '',
+            url: current.url ?? node.url ?? ''
+        });
+        return { bookmark: state.currentBookmark, contentBase: { title: current.title ?? '', url: current.url ?? null }, verifiedDesired: true };
     }
 
     async _claimRecoveredBookmark(node, folderId) {
@@ -1338,7 +1656,7 @@ export class BookmarkShadowCoordinator {
         const matches = [];
         for (const child of children) {
             if (node.kind === 'group') {
-                if (child.url !== undefined || (child.title ?? '') !== desired.title) continue;
+                if (child.url != null || (child.title ?? '') !== desired.title) continue;
             } else {
                 if (child.url !== desired.url || (child.title ?? '') !== desired.title) continue;
             }
@@ -1353,8 +1671,10 @@ export class BookmarkShadowCoordinator {
         let state = await this._loadItemState(item);
         if (state.bookmarkId && state.currentBookmark) return state;
         if (node.kind === 'group') {
-            const groupFolderId = await this._ensureContainerFolder(logicalId, ctx);
+            const hadFolder = ctx.createdFolders.has(logicalId);
+            const groupFolderId = await this._ensureContainerFolder(logicalId, ctx, { index });
             if (!groupFolderId) return null;
+            const createdNow = ctx.createdFolders.has(logicalId) && !hadFolder;
             const link = await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', logicalId);
             if (link) {
                 let bookmark = null;
@@ -1363,24 +1683,46 @@ export class BookmarkShadowCoordinator {
                 } catch {
                     bookmark = null;
                 }
-                if (bookmark) return { bookmarkId: bookmark.id, currentBookmark: bookmark, link, oldBookmarkIdForCleanup: state.oldBookmarkIdForCleanup };
+                if (bookmark) {
+                    return {
+                        bookmarkId: bookmark.id,
+                        currentBookmark: bookmark,
+                        link,
+                        oldBookmarkIdForCleanup: state.oldBookmarkIdForCleanup,
+                        newlyCreated: createdNow,
+                        folderCreatedWithIndex: createdNow && index !== undefined && index !== null
+                    };
+                }
             }
         }
         if (!skipClaim) {
             const claimed = await this._claimRecoveredBookmark(node, folderId);
             if (claimed) {
                 const link = await this._persistNewShadowLink(node, claimed, { replaceBookmarkId: state.oldBookmarkIdForCleanup });
-                return { bookmarkId: claimed.id, currentBookmark: claimed, link, oldBookmarkIdForCleanup: state.oldBookmarkIdForCleanup };
+                return {
+                    bookmarkId: claimed.id,
+                    currentBookmark: claimed,
+                    link,
+                    oldBookmarkIdForCleanup: state.oldBookmarkIdForCleanup,
+                    newlyCreated: true
+                };
             }
         }
         const desired = this._desiredContent(node);
         const details = { parentId: folderId, title: desired.title };
         if (node.kind === 'tab') details.url = desired.url ?? node.url ?? '';
         if (index !== undefined && index !== null) details.index = index;
-        const created = await this._gateway.create(details);
-        await this._afterWrite(ctx);
+        const created = await this._writeBookmark(ctx, 'create', details);
         const link = await this._persistNewShadowLink(node, created, { replaceBookmarkId: state.oldBookmarkIdForCleanup });
-        return { bookmarkId: created.id, currentBookmark: created, link, oldBookmarkIdForCleanup: state.oldBookmarkIdForCleanup };
+        // Persist mapping before the completion/outbox ack can run; creation result is verified even if disabled mid-write.
+        ctx.assertActive();
+        return {
+            bookmarkId: created.id,
+            currentBookmark: created,
+            link,
+            oldBookmarkIdForCleanup: state.oldBookmarkIdForCleanup,
+            newlyCreated: true
+        };
     }
 
     async _anchorBookmarkInFolder(logicalId, folderId, excludeBookmarkId = null) {
@@ -1413,8 +1755,9 @@ export class BookmarkShadowCoordinator {
         const direction = relation === 'before' ? 'next' : 'prev';
         const exclude = new Set([logicalId]);
         let neighbor = await this._domain.getAdjacentInContainer(containerId, node.label, direction, exclude);
-        let hops = 0;
-        while (neighbor && hops < 16) {
+        // No arbitrary 16-hop cut: walk the container neighbours until a mapped anchor is found or the container ends.
+        while (neighbor) {
+            ctx.assertActive();
             const resolved = await this._anchorBookmarkInFolder(neighbor.logicalId, folderId, bookmarkId);
             if (resolved.ok) {
                 return {
@@ -1423,16 +1766,24 @@ export class BookmarkShadowCoordinator {
                     anchorBookmark: resolved.bookmark
                 };
             }
-            if (resolved.existsButWrongParent) ctx.divergedContainers?.add(containerId);
+            if (resolved.existsButWrongParent) ctx.divergedContainers.add(containerId);
             exclude.add(neighbor.logicalId);
             neighbor = await this._domain.getAdjacentInContainer(containerId, neighbor.label, direction, exclude);
-            hops++;
         }
         return { anchorBookmarkId: null, relation: relation === 'before' ? 'before' : 'after' };
     }
 
-    async _computeRequestedIndex(currentBookmark, anchor, folderId) {
+    async _computeCreateIndex(ctx, anchor, folderId) {
+        if (!anchor.anchorBookmarkId) return anchor.relation === 'before' ? 0 : undefined;
+        const anchorNode = anchor.anchorBookmark ?? await this._gateway.get(anchor.anchorBookmarkId);
+        ctx.assertActive();
+        if (anchorNode.parentId !== folderId) throw new Error(`Anchor bookmark ${anchor.anchorBookmarkId} left target folder ${folderId}`);
+        return anchor.relation === 'before' ? anchorNode.index : anchorNode.index + 1;
+    }
+
+    async _computeRequestedIndex(currentBookmark, anchor, folderId, ctx = null) {
         const targetChildren = await this._gateway.getChildren(folderId);
+        if (ctx) ctx.assertActive();
         const destLength = targetChildren.length;
         const sameParent = currentBookmark.parentId === folderId;
         const oldIndex = currentBookmark.index;
@@ -1446,6 +1797,7 @@ export class BookmarkShadowCoordinator {
             return toRequested(sameParent ? Math.max(0, destLength - 1) : destLength);
         }
         const anchorBookmark = anchor.anchorBookmark ?? await this._gateway.get(anchor.anchorBookmarkId);
+        if (ctx) ctx.assertActive();
         if (anchorBookmark.parentId !== folderId) {
             throw new Error(`Anchor bookmark ${anchor.anchorBookmarkId} is not inside target folder ${folderId}`);
         }
@@ -1459,60 +1811,94 @@ export class BookmarkShadowCoordinator {
     }
 
     async _positionExistingItem(item, state, anchor, ctx) {
-        const requestedIndex = await this._computeRequestedIndex(state.currentBookmark, anchor, item.folderId);
-        const moved = await this._gateway.move(state.bookmarkId, { parentId: item.folderId, index: requestedIndex });
-        await this._afterWrite(ctx);
+        const requestedIndex = await this._computeRequestedIndex(state.currentBookmark, anchor, item.folderId, ctx);
+        const moved = await this._writeBookmark(ctx, 'move', state.bookmarkId, { parentId: item.folderId, index: requestedIndex });
+        ctx.assertActive();
         return moved;
     }
 
     async _processFastItem(item, ctx) {
         const { row, node, containerId, folderId } = item;
+        ctx.assertActive();
         ctx.touched.add(containerId);
         const needsPosition = Boolean(row.dirtyPosition) || row.bookmarkId === null;
         let state = await this._loadItemState(item);
-        if (state.bookmarkId && state.currentBookmark && (row.dirtyContent || row.dirtyGroupMeta || row.bookmarkId === null)) {
-            state.currentBookmark = await this._applyContentToExistingItem(item, state, ctx);
+        const previousLink = state.link ?? null;
+        let contentBase = null;
+        let contentVerified = false;
+        const hasContentDirty = Boolean(row.dirtyContent || row.dirtyGroupMeta || row.bookmarkId === null);
+        if (state.bookmarkId && state.currentBookmark && hasContentDirty) {
+            ctx.assertActive();
+            const result = await this._applyContentToExistingItem(item, state, ctx);
+            state.currentBookmark = result.bookmark;
+            contentBase = result.contentBase;
+            contentVerified = result.verifiedDesired;
         }
+        let newlyCreated = false;
         if (!state.bookmarkId || !state.currentBookmark) {
             const anchor = await this._resolveFastAnchor(item, ctx);
+            ctx.assertActive();
             if (node.kind === 'group') {
-                state = await this._createItemBookmark(item, ctx, {});
+                const index = await this._computeCreateIndex(ctx, anchor, folderId);
+                state = await this._createItemBookmark(item, ctx, { index });
                 if (!state) return;
-                state.currentBookmark = await this._positionExistingItem(item, state, anchor, ctx);
+                newlyCreated = Boolean(state.newlyCreated);
+                if (!state.folderCreatedWithIndex) {
+                    ctx.assertActive();
+                    state.currentBookmark = await this._positionExistingItem(item, state, anchor, ctx);
+                }
             } else {
                 const claimed = await this._claimRecoveredBookmark(node, folderId);
+                ctx.assertActive();
                 if (claimed) {
                     const link = await this._persistNewShadowLink(node, claimed, { replaceBookmarkId: state.oldBookmarkIdForCleanup });
                     state = { bookmarkId: claimed.id, currentBookmark: claimed, link, oldBookmarkIdForCleanup: state.oldBookmarkIdForCleanup };
+                    newlyCreated = true;
+                    ctx.assertActive();
                     state.currentBookmark = await this._positionExistingItem(item, state, anchor, ctx);
                 } else {
-                    let index;
-                    if (anchor.anchorBookmarkId) {
-                        const anchorNode = anchor.anchorBookmark ?? await this._gateway.get(anchor.anchorBookmarkId);
-                        if (anchorNode.parentId !== folderId) throw new Error(`Anchor bookmark ${anchor.anchorBookmarkId} left target folder ${folderId}`);
-                        index = anchor.relation === 'before' ? anchorNode.index : anchorNode.index + 1;
-                    } else if (anchor.relation === 'before') {
-                        index = 0;
-                    }
+                    const index = await this._computeCreateIndex(ctx, anchor, folderId);
                     state = await this._createItemBookmark(item, ctx, { index, skipClaim: true });
                     if (!state) return;
+                    newlyCreated = Boolean(state.newlyCreated);
                 }
             }
         } else if (needsPosition) {
             const anchor = await this._resolveFastAnchor(item, ctx);
+            ctx.assertActive();
             state.currentBookmark = await this._positionExistingItem(item, state, anchor, ctx);
         }
+        ctx.assertActive();
         const desired = this._desiredContent(node);
         const bookmark = state.currentBookmark;
+        let baseTitle;
+        let baseUrl;
+        if (newlyCreated) {
+            // Created bookmark content is node-desired content.
+            baseTitle = bookmark?.title ?? desired.title;
+            baseUrl = node.kind === 'group' ? null : (bookmark?.url ?? desired.url ?? null);
+        } else if (contentBase) {
+            // Content was written, verified equal to desired, or externally imported/acknowledged in this pass.
+            baseTitle = contentBase.title;
+            baseUrl = node.kind === 'group' ? null : (contentBase.url ?? null);
+        } else if (previousLink) {
+            // Position-only or no content write: NEVER promote an unverified external bookmark title/url into base.
+            baseTitle = previousLink.baseTitle;
+            baseUrl = node.kind === 'group' ? null : (previousLink.baseUrl ?? null);
+        } else {
+            baseTitle = desired.title;
+            baseUrl = desired.url;
+        }
         ctx.completions.push({
             row,
             logicalId: row.logicalId,
             bookmarkId: state.bookmarkId,
             kind: node.kind,
-            baseTitle: bookmark?.title ?? desired.title,
-            baseUrl: node.kind === 'group' ? null : (bookmark?.url ?? desired.url ?? null),
+            baseTitle,
+            baseUrl,
             baseParentBookmarkId: bookmark?.parentId ?? folderId,
-            lastExportedRevision: node.revision ?? row.revision ?? 0
+            lastExportedRevision: node.revision ?? row.revision ?? 0,
+            contentVerified
         });
     }
 
@@ -1527,6 +1913,21 @@ export class BookmarkShadowCoordinator {
             afterLabel = items[items.length - 1].label;
         }
         return ids;
+    }
+
+    /** Batches getNodesByIds (max 500 per call) and keeps only IDs that really belong to containerId. */
+    async _filterContainerLogicalIds(containerId, ids) {
+        const filtered = [];
+        for (let offset = 0; offset < ids.length; offset += 500) {
+            const slice = ids.slice(offset, offset + 500);
+            const nodes = await this._domain.getNodesByIds(slice);
+            const byId = new Map((Array.isArray(nodes) ? nodes : []).map(node => [node.logicalId, node]));
+            for (const logicalId of slice) {
+                const node = byId.get(logicalId);
+                if (node && node.containerId === containerId) filtered.push(logicalId);
+            }
+        }
+        return filtered;
     }
 
     async _recordResolvedOrderMerge({ containerId, bookmarkId, mergedLogicalIds, externalBookmarkIds }) {
@@ -1551,23 +1952,31 @@ export class BookmarkShadowCoordinator {
 
     async _processContainerConflict(containerInfo, ctx) {
         const { containerId, folderId, containerBookmarkId, items, deleteRows = [] } = containerInfo;
+        ctx.assertActive();
         ctx.touched.add(containerId);
         const states = new Map();
+        const contentByLogicalId = new Map();
         for (const item of items) {
-            if (!this._enabled) break;
+            ctx.assertActive();
             let state = await this._loadItemState(item);
+            let contentBase = null;
+            const hasContentDirty = Boolean(item.row.dirtyContent || item.row.dirtyGroupMeta || item.row.bookmarkId === null);
             if (state.bookmarkId && state.currentBookmark) {
-                if (item.row.dirtyContent || item.row.dirtyGroupMeta || item.row.bookmarkId === null) {
-                    state.currentBookmark = await this._applyContentToExistingItem(item, state, ctx);
+                if (hasContentDirty) {
+                    const result = await this._applyContentToExistingItem(item, state, ctx);
+                    state.currentBookmark = result.bookmark;
+                    contentBase = result.contentBase;
                 }
             } else {
                 state = await this._createItemBookmark(item, ctx, {});
                 if (!state) continue;
             }
             states.set(item.logicalId, state);
+            if (contentBase) contentByLogicalId.set(item.logicalId, contentBase);
         }
-        if (!this._enabled) return;
+        ctx.assertActive();
         const children = await this._gateway.getChildren(folderId);
+        ctx.assertActive();
         const currentBookmarkIds = children.map(child => child.id);
         const currentSet = new Set(currentBookmarkIds);
         const bookmarkOrderLogicalIds = [];
@@ -1606,8 +2015,16 @@ export class BookmarkShadowCoordinator {
         }
         if (realMerged.length > 0 && typeof this._domain.applyExternalContainerOrder === 'function') {
             // Internal conflict-merge use: applyExternalContainerOrder updates only node labels and preserves all outbox flags.
-            await this._domain.applyExternalContainerOrder(containerId, realMerged);
+            const owned = await this._filterContainerLogicalIds(containerId, realMerged);
+            const generationAtApply = this._reorderGeneration;
+            const inboxRow = await this._shadowStore.read('bookmarkInbox', `container:${containerBookmarkId}`);
+            if (owned.length > 0) await this._domain.applyExternalContainerOrder(containerId, owned);
+            ctx.resolvedOrderMergeContainers.add(containerId);
+            this._lastAppliedOrderGeneration = generationAtApply;
+            this._containerAppliedOrderGeneration.set(containerId, generationAtApply);
+            if (Number.isFinite(inboxRow?.lastSeq)) this._containerAppliedReorderSeq.set(containerId, inboxRow.lastSeq);
         }
+        ctx.assertActive();
         await this._recordResolvedOrderMerge({
             containerId,
             bookmarkId: containerBookmarkId,
@@ -1645,21 +2062,39 @@ export class BookmarkShadowCoordinator {
             desiredIds: desired
         });
         for (const move of applied.moves) {
-            if (!this._enabled) break;
-            await this._gateway.move(move.id, { parentId: folderId, index: move.index });
-            await this._afterWrite(ctx);
+            ctx.assertActive();
+            await this._writeBookmark(ctx, 'move', move.id, { parentId: folderId, index: move.index });
+            ctx.assertActive();
         }
         for (const item of items) {
+            ctx.assertActive();
             const state = states.get(item.logicalId);
             if (!state || !state.bookmarkId) continue;
             const desiredContent = this._desiredContent(item.node);
+            const previousLink = await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', item.logicalId);
+            const contentBase = contentByLogicalId.get(item.logicalId);
+            let baseTitle;
+            let baseUrl;
+            if (state.newlyCreated) {
+                baseTitle = state.currentBookmark?.title ?? desiredContent.title;
+                baseUrl = item.node.kind === 'group' ? null : (state.currentBookmark?.url ?? desiredContent.url ?? null);
+            } else if (contentBase) {
+                baseTitle = contentBase.title;
+                baseUrl = item.node.kind === 'group' ? null : (contentBase.url ?? null);
+            } else if (previousLink) {
+                baseTitle = previousLink.baseTitle;
+                baseUrl = item.node.kind === 'group' ? null : (previousLink.baseUrl ?? null);
+            } else {
+                baseTitle = desiredContent.title;
+                baseUrl = desiredContent.url;
+            }
             ctx.completions.push({
                 row: item.row,
                 logicalId: item.logicalId,
                 bookmarkId: state.bookmarkId,
                 kind: item.node.kind,
-                baseTitle: desiredContent.title,
-                baseUrl: item.node.kind === 'group' ? null : (desiredContent.url ?? null),
+                baseTitle,
+                baseUrl,
                 baseParentBookmarkId: folderId,
                 lastExportedRevision: item.node.revision ?? item.row.revision ?? 0
             });
@@ -1682,6 +2117,7 @@ export class BookmarkShadowCoordinator {
     }
 
     async _processDeleteRow(row, ctx) {
+        ctx.assertActive();
         const logicalId = row.logicalId;
         let link = row.bookmarkId ? await this._shadowStore.read('shadowLinks', row.bookmarkId) : null;
         if (!link) link = await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', logicalId);
@@ -1696,27 +2132,32 @@ export class BookmarkShadowCoordinator {
         } catch {
             bookmark = null;
         }
+        ctx.assertActive();
         if (!bookmark) {
             const containerId = link?.kind === 'group' ? link.logicalId : null;
             ctx.completions.push({ row, logicalId, bookmarkId, deleteLink: true, deleteContainerId: containerId });
             return;
         }
-        const isGroup = bookmark.url === undefined || link?.kind === 'group' || row.nodeKind === 'group';
+        const isGroup = bookmark.url == null || link?.kind === 'group' || row.nodeKind === 'group';
         if (isGroup) {
             const parentId = bookmark.parentId ?? row.tombstone?.parentBookmarkId ?? null;
             try {
                 if (!parentId) throw new Error(`Group folder ${bookmarkId} has no surviving parent folder`);
                 const children = await this._gateway.getChildren(bookmarkId);
+                ctx.assertActive();
                 if (children.length > 0) {
                     const parentChildren = await this._gateway.getChildren(parentId);
+                    ctx.assertActive();
                     let insertIndex = parentChildren.length;
                     for (const child of children) {
-                        await this._gateway.move(child.id, { parentId, index: insertIndex });
-                        await this._afterWrite(ctx);
+                        ctx.assertActive();
+                        await this._writeBookmark(ctx, 'move', child.id, { parentId, index: insertIndex });
+                        ctx.assertActive();
                         insertIndex++;
                     }
                 }
                 const remaining = await this._gateway.getChildren(bookmarkId);
+                ctx.assertActive();
                 if (remaining.length > 0) {
                     await this._upsertPendingConflict({
                         type: 'folder',
@@ -1728,8 +2169,8 @@ export class BookmarkShadowCoordinator {
                     });
                     return;
                 }
-                await this._gateway.remove(bookmarkId);
-                await this._afterWrite(ctx);
+                await this._writeBookmark(ctx, 'remove', bookmarkId);
+                ctx.assertActive();
                 ctx.completions.push({
                     row,
                     logicalId,
@@ -1739,6 +2180,7 @@ export class BookmarkShadowCoordinator {
                 });
                 await this._markTouchedByFolder(parentId, ctx);
             } catch (error) {
+                if (this._isCancellation(error)) throw error;
                 await this._upsertPendingConflict({
                     type: 'folder',
                     logicalId,
@@ -1764,48 +2206,58 @@ export class BookmarkShadowCoordinator {
             });
             return;
         }
-        await this._gateway.remove(bookmarkId);
-        await this._afterWrite(ctx);
+        await this._writeBookmark(ctx, 'remove', bookmarkId);
+        ctx.assertActive();
         ctx.completions.push({ row, logicalId, bookmarkId, deleteLink: true, deleteContainerId: null });
         await this._markTouchedByFolder(bookmark.parentId ?? link?.baseParentBookmarkId, ctx);
     }
 
     async _commitCompletions(completions) {
         if (!completions || completions.length === 0) return;
-        // Final materialization barrier immediately before conditional outbox deletion so any domain edit enqueued during
-        // bookmark API calls materializes with a larger seq and survives because the seq check below skips its delete.
+        // Materialize first outside the exclusive gate; then hold domain.runExclusive for the pre-read + conditional
+        // delete transaction so no pipeline materialization can interleave mid-ack. Higher-seq outbox rows survive.
         await this._domain.materializePending();
-        const inspected = await Promise.all(completions.map(async completion => {
-            const currentOutbox = await this._shadowStore.read('exportOutbox', completion.logicalId);
-            if (!currentOutbox || currentOutbox.seq !== completion.row.seq) return null;
-            const link = completion.deleteLink ? null : await this._shadowStore.read('shadowLinks', completion.bookmarkId);
-            return { completion, link };
-        }));
-        const candidates = inspected.filter(Boolean);
-        if (candidates.length === 0) return;
-        const now = this._clock();
-        await this._shadowStore.runTransaction(['exportOutbox', 'shadowLinks', 'shadowContainers'], 'readwrite', tx => {
-            for (const { completion, link } of candidates) {
-                tx.delete('exportOutbox', completion.logicalId);
-                if (completion.deleteLink) {
-                    if (completion.bookmarkId) tx.delete('shadowLinks', completion.bookmarkId);
-                    if (completion.deleteContainerId) tx.delete('shadowContainers', completion.deleteContainerId);
-                } else if (link) {
-                    tx.put('shadowLinks', {
-                        ...link,
-                        baseTitle: completion.baseTitle ?? link.baseTitle,
-                        baseUrl: completion.baseUrl ?? null,
-                        baseParentBookmarkId: completion.baseParentBookmarkId ?? link.baseParentBookmarkId,
-                        lastExportedRevision: completion.lastExportedRevision ?? link.lastExportedRevision,
-                        updatedAt: now
-                    });
-                }
+        await this._runDomainExclusive(async () => {
+            const candidates = [];
+            for (const completion of completions) {
+                const currentOutbox = await this._shadowStore.read('exportOutbox', completion.logicalId);
+                if (!currentOutbox || currentOutbox.seq !== completion.row.seq) continue;
+                const link = completion.deleteLink ? null : await this._shadowStore.read('shadowLinks', completion.bookmarkId);
+                candidates.push({ completion, link });
             }
+            if (candidates.length === 0) return;
+            const now = this._clock();
+            // Synchronous transaction scope: no tx.get and no non-IDB await inside the callback.
+            await this._shadowStore.runTransaction(['exportOutbox', 'shadowLinks', 'shadowContainers'], 'readwrite', tx => {
+                for (const { completion, link } of candidates) {
+                    tx.delete('exportOutbox', completion.logicalId);
+                    if (completion.deleteLink) {
+                        if (completion.bookmarkId) tx.delete('shadowLinks', completion.bookmarkId);
+                        if (completion.deleteContainerId) tx.delete('shadowContainers', completion.deleteContainerId);
+                    } else if (link) {
+                        tx.put('shadowLinks', {
+                            ...link,
+                            baseTitle: completion.baseTitle ?? link.baseTitle,
+                            baseUrl: completion.baseUrl ?? null,
+                            baseParentBookmarkId: completion.baseParentBookmarkId ?? link.baseParentBookmarkId,
+                            lastExportedRevision: completion.lastExportedRevision ?? link.lastExportedRevision,
+                            updatedAt: now
+                        });
+                    }
+                }
+            });
         });
     }
 
     async _refreshTouchedContainerHashes(ctx) {
+        if (!ctx.cleanSuccess || !ctx.isActive()) return;
+        // Wait for inbox persistence accepted before/during this pass, then require that no reorder event arrived
+        // anywhere in the pass. A reorder whose IDB row is still queued already bumped reorderGeneration synchronously.
+        await this._awaitInboxPersistence();
+        if (!ctx.isActive()) return;
+        if (this._reorderGeneration !== ctx.startReorderGeneration) return;
         for (const containerId of ctx.touched) {
+            if (!ctx.isActive()) return;
             if (ctx.skipBaseHash?.has(containerId)) continue;
             let record;
             try {
@@ -1813,10 +2265,17 @@ export class BookmarkShadowCoordinator {
             } catch {
                 continue;
             }
-            if (!record || record.status === 'missing-folder') continue;
+            if (!record || record.status !== 'ok') continue;
+            // Re-check after the persistence await: a queued dirtyReorder row must never be hidden by a refreshed hash,
+            // except when this pass itself resolved that container's external order merge and reconciled IDB order.
+            const pendingReorder = await this._hasExternalReorderFlag(record.bookmarkContainerId);
+            if (pendingReorder && !ctx.resolvedOrderMergeContainers.has(containerId)) continue;
             try {
                 const children = await this._gateway.getChildren(record.bookmarkContainerId);
+                if (!ctx.isActive()) return;
+                if (this._reorderGeneration !== ctx.startReorderGeneration) return;
                 const orderHash = await computeBookmarkOrderHash(children.map(child => child.id));
+                if (this._reorderGeneration !== ctx.startReorderGeneration) return;
                 record.baseOrderHash = orderHash;
                 record.updatedAt = this._clock();
                 await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => {
@@ -1826,95 +2285,143 @@ export class BookmarkShadowCoordinator {
         }
     }
 
+    /** True when any ancestor group/session container is missing or has a missing/mapped-not-live folder bookmark. */
+    async _hasMissingContainerAncestor(node, ctx) {
+        let containerId = node.containerId;
+        const seen = new Set();
+        while (containerId && !seen.has(containerId)) {
+            seen.add(containerId);
+            if (ctx.missingContainers.has(containerId)) return true;
+            const record = await this._shadowStore.read('shadowContainers', containerId);
+            if (record && record.status !== 'ok') {
+                ctx.missingContainers.add(containerId);
+                return true;
+            }
+            const containerNode = await this._domain.getNode(containerId);
+            if (!containerNode || containerNode.kind !== 'group') break;
+            containerId = containerNode.containerId;
+        }
+        return false;
+    }
+
     async _exportOutboxCore() {
-        // Materialization barrier: only committed IndexedDB state may be exported; never inside an IDB transaction or bookmark call.
-        await this._domain.materializePending();
-        const rawRows = await this._shadowStore.readAll('exportOutbox');
-        if (!rawRows || rawRows.length === 0) return;
-        const startMaxSeq = rawRows.reduce((max, row) => Math.max(max, Number.isFinite(row.seq) ? row.seq : 0), 0);
-        const rows = coalesceOutboxEntries(rawRows).filter(row => row.seq <= startMaxSeq);
-        if (rows.length === 0) return;
-        const conflicts = await this._shadowStore.readAll('shadowConflicts');
-        const blockedLogicalIds = new Set(conflicts
-            .filter(conflict => conflict.status === 'pending' && (conflict.type === 'delete' || conflict.type === 'session-folder' || conflict.type === 'folder'))
-            .map(conflict => conflict.logicalId)
-            .filter(Boolean));
-        const containerRecords = await this._shadowStore.readAll('shadowContainers');
-        const missingContainers = new Set(containerRecords.filter(record => record.status === 'missing-folder').map(record => record.containerId));
-        const ctx = this._makeContext();
-        ctx.missingContainers = missingContainers;
-        const upsertItems = [];
-        const deleteRows = [];
-        for (const row of rows) {
-            if (blockedLogicalIds.has(row.logicalId)) continue;
-            if (row.operation === 'delete') {
-                deleteRows.push(row);
-                continue;
-            }
-            const node = await this._domain.getNode(row.logicalId);
-            if (!node) continue;
-            if (missingContainers.has(node.containerId)) continue;
-            upsertItems.push({ row, node, logicalId: row.logicalId });
-        }
-        const itemsByContainer = new Map();
-        for (const item of upsertItems) {
-            let list = itemsByContainer.get(item.node.containerId);
-            if (!list) {
-                list = [];
-                itemsByContainer.set(item.node.containerId, list);
-            }
-            list.push(item);
-        }
-        for (const list of itemsByContainer.values()) {
-            list.sort((left, right) => (left.node.label ?? 0) - (right.node.label ?? 0) || (left.node.logicalId < right.node.logicalId ? -1 : left.node.logicalId > right.node.logicalId ? 1 : 0));
-        }
+        // Pass token created before materialization so any disable during the barrier cancels this pass as well.
+        const ctx = this._makeContext({ label: 'export' });
         try {
-            const containerEntries = [...itemsByContainer.entries()];
-            // Parent containers (sessions/shallower groups) are ensured recursively; sorting here keeps deterministic folder creation order.
-            containerEntries.sort((left, right) => (left[1][0].node.kind === 'group' ? 1 : 0) - (right[1][0].node.kind === 'group' ? 1 : 0));
-            for (const [containerId, items] of containerEntries) {
-                if (!this._enabled) break;
-                const folderId = await this._ensureContainerFolder(containerId, ctx);
-                if (!folderId) continue;
-                const containerRecord = await this._shadowStore.read('shadowContainers', containerId);
-                const containerBookmarkId = containerRecord?.bookmarkContainerId ?? folderId;
-                const hasExternalReorder = await this._hasExternalReorderFlag(containerBookmarkId);
-                const localDirtyPositionCount = items.filter(item => item.row.dirtyPosition || item.row.bookmarkId === null).length;
-                const useConflictPath = hasExternalReorder && localDirtyPositionCount > 0;
-                if (hasExternalReorder && !useConflictPath) ctx.skipBaseHash.add(containerId);
-                if (useConflictPath) {
-                    await this._processContainerConflict({
-                        containerId,
-                        folderId,
-                        containerBookmarkId,
-                        items,
-                        deleteRows
-                    }, ctx);
-                } else {
-                    for (const item of items) {
-                        if (!this._enabled) break;
-                        await this._processFastItem({ ...item, containerId, folderId }, ctx);
+            // Materialization barrier: only committed IndexedDB state may be exported; never inside an IDB transaction or bookmark call.
+            await this._domain.materializePending();
+            ctx.assertActive();
+            const rawRows = await this._shadowStore.readAll('exportOutbox');
+            if (!rawRows || rawRows.length === 0) {
+                ctx.cleanSuccess = true;
+                return;
+            }
+            const startMaxSeq = rawRows.reduce((max, row) => Math.max(max, Number.isFinite(row.seq) ? row.seq : 0), 0);
+            const rows = coalesceOutboxEntries(rawRows).filter(row => row.seq <= startMaxSeq);
+            if (rows.length === 0) {
+                ctx.cleanSuccess = true;
+                return;
+            }
+            const conflicts = await this._shadowStore.readAll('shadowConflicts');
+            const blockedLogicalIds = new Set(conflicts
+                .filter(conflict => conflict.status === 'pending' && (conflict.type === 'delete' || conflict.type === 'session-folder' || conflict.type === 'folder'))
+                .map(conflict => conflict.logicalId)
+                .filter(Boolean));
+            const containerRecords = await this._shadowStore.readAll('shadowContainers');
+            const missingContainers = new Set(containerRecords.filter(record => record.status !== 'ok').map(record => record.containerId));
+            ctx.missingContainers = missingContainers;
+            const upsertItems = [];
+            const deleteRows = [];
+            for (const row of rows) {
+                ctx.assertActive();
+                if (blockedLogicalIds.has(row.logicalId)) continue;
+                if (row.operation === 'delete') {
+                    deleteRows.push(row);
+                    continue;
+                }
+                const node = await this._domain.getNode(row.logicalId);
+                ctx.assertActive();
+                if (!node) continue;
+                if (await this._hasMissingContainerAncestor(node, ctx)) continue;
+                upsertItems.push({ row, node, logicalId: row.logicalId });
+            }
+            const itemsByContainer = new Map();
+            for (const item of upsertItems) {
+                let list = itemsByContainer.get(item.node.containerId);
+                if (!list) {
+                    list = [];
+                    itemsByContainer.set(item.node.containerId, list);
+                }
+                list.push(item);
+            }
+            for (const list of itemsByContainer.values()) {
+                list.sort((left, right) => (left.node.label ?? 0) - (right.node.label ?? 0) || (left.node.logicalId < right.node.logicalId ? -1 : left.node.logicalId > right.node.logicalId ? 1 : 0));
+            }
+            try {
+                const containerEntries = [...itemsByContainer.entries()];
+                // Parent containers (sessions/shallower groups) are ensured recursively; sorting here keeps deterministic folder creation order.
+                containerEntries.sort((left, right) => (left[1][0].node.kind === 'group' ? 1 : 0) - (right[1][0].node.kind === 'group' ? 1 : 0));
+                for (const [containerId, items] of containerEntries) {
+                    ctx.assertActive();
+                    const folderId = await this._ensureContainerFolder(containerId, ctx);
+                    ctx.assertActive();
+                    if (!folderId) continue;
+                    const containerRecord = await this._shadowStore.read('shadowContainers', containerId);
+                    const containerBookmarkId = containerRecord?.bookmarkContainerId ?? folderId;
+                    const hasExternalReorder = await this._hasExternalReorderFlag(containerBookmarkId);
+                    const localDirtyPositionCount = items.filter(item => item.row.dirtyPosition || item.row.bookmarkId === null).length;
+                    const useConflictPath = hasExternalReorder && localDirtyPositionCount > 0;
+                    if (hasExternalReorder && !useConflictPath) ctx.skipBaseHash.add(containerId);
+                    if (useConflictPath) {
+                        await this._processContainerConflict({
+                            containerId,
+                            folderId,
+                            containerBookmarkId,
+                            items,
+                            deleteRows
+                        }, ctx);
+                    } else {
+                        for (const item of items) {
+                            ctx.assertActive();
+                            await this._processFastItem({ ...item, containerId, folderId }, ctx);
+                        }
+                        // Wrong-parent anchor divergence switches the touched container to the full conflict/order merge path.
+                        if (ctx.divergedContainers.has(containerId)) {
+                            ctx.assertActive();
+                            const itemIds = new Set(items.map(item => item.logicalId));
+                            ctx.completions = ctx.completions.filter(completion => !itemIds.has(completion.logicalId));
+                            await this._processContainerConflict({
+                                containerId,
+                                folderId,
+                                containerBookmarkId,
+                                items,
+                                deleteRows
+                            }, ctx);
+                        }
                     }
                 }
-            }
-            const sortedDeletes = [...deleteRows].sort((left, right) => {
-                const leftGroup = left.nodeKind === 'group' ? 1 : 0;
-                const rightGroup = right.nodeKind === 'group' ? 1 : 0;
-                return leftGroup - rightGroup || left.seq - right.seq;
-            });
-            for (const row of sortedDeletes) {
-                if (!this._enabled) break;
-                if (blockedLogicalIds.has(row.logicalId)) continue;
-                await this._processDeleteRow(row, ctx);
-            }
-            await this._commitCompletions(ctx.completions.splice(0));
-        } catch (error) {
-            try {
+                const sortedDeletes = [...deleteRows].sort((left, right) => {
+                    const leftGroup = left.nodeKind === 'group' ? 1 : 0;
+                    const rightGroup = right.nodeKind === 'group' ? 1 : 0;
+                    return leftGroup - rightGroup || left.seq - right.seq;
+                });
+                for (const row of sortedDeletes) {
+                    ctx.assertActive();
+                    if (blockedLogicalIds.has(row.logicalId)) continue;
+                    await this._processDeleteRow(row, ctx);
+                }
                 await this._commitCompletions(ctx.completions.splice(0));
-            } catch { /* Preserve the original bookmark failure. */ }
-            throw error;
+                ctx.cleanSuccess = true;
+                // Refresh baseOrderHash ONLY at the end of a fully successful clean pass.
+                await this._refreshTouchedContainerHashes(ctx);
+            } catch (error) {
+                try {
+                    await this._commitCompletions(ctx.completions.splice(0));
+                } catch { /* Preserve the original bookmark failure. */ }
+                throw error;
+            }
         } finally {
-            if (this._enabled) await this._refreshTouchedContainerHashes(ctx);
+            this._endContext(ctx);
         }
     }
 
@@ -1928,7 +2435,7 @@ export class BookmarkShadowCoordinator {
         });
     }
 
-    async _upsertPendingConflict({ type, logicalId, bookmarkId, localSnapshot, externalSnapshot, baseSnapshot }) {
+    async _upsertPendingConflict({ type, logicalId, bookmarkId, localSnapshot, externalSnapshot, baseSnapshot, extra = null }) {
         const all = await this._shadowStore.readAll('shadowConflicts');
         const existing = all.find(conflict => conflict.status === 'pending'
             && conflict.type === type
@@ -1937,6 +2444,7 @@ export class BookmarkShadowCoordinator {
         if (existing) {
             const updated = {
                 ...existing,
+                ...(extra ? cloneJson(extra) : {}),
                 localSnapshot: localSnapshot === undefined ? existing.localSnapshot : cloneJson(localSnapshot),
                 externalSnapshot: externalSnapshot === undefined ? existing.externalSnapshot : cloneJson(externalSnapshot),
                 baseSnapshot: baseSnapshot === undefined ? existing.baseSnapshot : cloneJson(baseSnapshot)
@@ -1951,6 +2459,7 @@ export class BookmarkShadowCoordinator {
             type,
             logicalId: logicalId ?? null,
             bookmarkId: bookmarkId ?? null,
+            ...(extra ? cloneJson(extra) : {}),
             localSnapshot: cloneJson(localSnapshot) ?? null,
             externalSnapshot: cloneJson(externalSnapshot) ?? null,
             baseSnapshot: cloneJson(baseSnapshot) ?? null,
@@ -1963,6 +2472,10 @@ export class BookmarkShadowCoordinator {
         return record;
     }
 
+    /**
+     * Conditional bookmarkInbox row removal. Callers already run inside the single serial inbox task queue, so no
+     * concurrent event persistence can write the same key between this read and the synchronous delete transaction.
+     */
     async _deleteInboxRowConditional(key, seq) {
         const current = await this._shadowStore.read('bookmarkInbox', key);
         if (!current || current.lastSeq !== seq) return;
@@ -2050,9 +2563,16 @@ export class BookmarkShadowCoordinator {
             externalSnapshot: { removed: true, removeInfo: row.latestPayload?.removeInfo ?? null },
             baseSnapshot: link
         });
-        await this._shadowStore.runTransaction(['shadowLinks', 'exportOutbox'], 'readwrite', tx => {
-            tx.delete('shadowLinks', row.bookmarkId);
-            tx.delete('exportOutbox', link.logicalId);
+        // Detach the shadow link and clear the stale bookmarkId on any pending outbox row WITHOUT deleting newer
+        // content/position flags. Delete tombstones become never-mapped deletes (coalesced away); upserts remain pending.
+        await this._runDomainExclusive(async () => {
+            const outboxRow = await this._shadowStore.read('exportOutbox', link.logicalId);
+            await this._shadowStore.runTransaction(['shadowLinks', 'exportOutbox'], 'readwrite', tx => {
+                tx.delete('shadowLinks', row.bookmarkId);
+                if (outboxRow) {
+                    tx.put('exportOutbox', { ...outboxRow, bookmarkId: null });
+                }
+            });
         });
         if (container && container.status !== 'missing-folder') {
             try {
@@ -2066,7 +2586,7 @@ export class BookmarkShadowCoordinator {
         const bookmarkId = row.bookmarkId;
         const containers = await this._shadowStore.readAll('shadowContainers');
         const container = containers.find(candidate => candidate.bookmarkContainerId === bookmarkId);
-        if (!container || container.status === 'missing-folder') return;
+        if (!container || container.status !== 'ok') return;
         const link = await this._shadowStore.read('shadowLinks', bookmarkId);
         const possibleGroup = await this._domain.getNode(container.containerId);
         const isGroup = link?.kind === 'group' || (possibleGroup && possibleGroup.kind === 'group');
@@ -2096,7 +2616,9 @@ export class BookmarkShadowCoordinator {
         }
     }
 
-    async _reconcileNodeRow(row) {
+    async _reconcileNodeRow(row, ctx = null) {
+        const assertActive = () => ctx?.assertActive();
+        assertActive();
         const bookmarkId = row.bookmarkId;
         let currentBookmark = null;
         let missing = false;
@@ -2105,10 +2627,11 @@ export class BookmarkShadowCoordinator {
         } catch {
             missing = true;
         }
+        assertActive();
         const link = await this._shadowStore.read('shadowLinks', bookmarkId);
         if (!link) {
             if (!currentBookmark) return;
-            if (currentBookmark.url === undefined) return;
+            if (currentBookmark.url == null) return;
             if (!this._settings.importManualBookmarksInManagedFolders) return;
             const containers = await this._shadowStore.readAll('shadowContainers');
             const container = containers.find(candidate => candidate.bookmarkContainerId === currentBookmark.parentId && candidate.status === 'ok');
@@ -2118,11 +2641,12 @@ export class BookmarkShadowCoordinator {
         }
         if (missing || !currentBookmark || row.latestEventType === 'removed') {
             const node = await this._domain.getNode(link.logicalId);
+            assertActive();
             const containers = await this._shadowStore.readAll('shadowContainers');
             let container = null;
             if (node) container = containers.find(candidate => candidate.containerId === node.containerId) ?? null;
             if (!container && link.kind === 'group') container = containers.find(candidate => candidate.containerId === link.logicalId) ?? null;
-            if (container && container.status === 'missing-folder') return;
+            if (container && container.status !== 'ok') return;
             await this._handleLinkedDeletion(row, link, node, container);
             return;
         }
@@ -2133,12 +2657,17 @@ export class BookmarkShadowCoordinator {
                 const targetContainer = containers.find(candidate => candidate.bookmarkContainerId === currentBookmark.parentId);
                 if (!targetContainer) {
                     const oldParentBookmarkId = link.baseParentBookmarkId;
-                    await this._shadowStore.runTransaction(['shadowLinks', 'exportOutbox'], 'readwrite', tx => {
-                        tx.delete('shadowLinks', bookmarkId);
-                        tx.delete('exportOutbox', link.logicalId);
+                    // External detachment: delete only the shadow link and clear stale bookmarkId on any pending outbox
+                    // row while preserving newer content/position flags.
+                    await this._runDomainExclusive(async () => {
+                        const outboxRow = await this._shadowStore.read('exportOutbox', link.logicalId);
+                        await this._shadowStore.runTransaction(['shadowLinks', 'exportOutbox'], 'readwrite', tx => {
+                            tx.delete('shadowLinks', bookmarkId);
+                            if (outboxRow) tx.put('exportOutbox', { ...outboxRow, bookmarkId: null });
+                        });
                     });
                     const source = containers.find(candidate => candidate.bookmarkContainerId === oldParentBookmarkId);
-                    if (source && source.status !== 'missing-folder') {
+                    if (source && source.status === 'ok') {
                         try {
                             const children = await this._gateway.getChildren(source.bookmarkContainerId);
                             await this._updateContainerOrderHash(source.containerId, await computeBookmarkOrderHash(children.map(child => child.id)));
@@ -2158,8 +2687,9 @@ export class BookmarkShadowCoordinator {
                     });
                     return;
                 }
-                const oldParentBookmarkId = link.baseParentBookmarkId;
+                assertActive();
                 const anchor = await this._resolveAnchorForBookmark(currentBookmark, currentBookmark.parentId);
+                assertActive();
                 await this._domain.applyExternalMove(link.logicalId, targetContainer.containerId, {
                     anchorLogicalId: anchor.anchorLogicalId,
                     relation: anchor.relation
@@ -2169,15 +2699,7 @@ export class BookmarkShadowCoordinator {
                 await this._shadowStore.runTransaction(['shadowLinks'], 'readwrite', tx => {
                     tx.put('shadowLinks', link);
                 });
-                for (const candidateFolder of [oldParentBookmarkId, currentBookmark.parentId]) {
-                    const record = containers.find(candidate => candidate.bookmarkContainerId === candidateFolder);
-                    if (record && record.status !== 'missing-folder') {
-                        try {
-                            const children = await this._gateway.getChildren(candidateFolder);
-                            await this._updateContainerOrderHash(record.containerId, await computeBookmarkOrderHash(children.map(child => child.id)));
-                        } catch { /* folder missing */ }
-                    }
-                }
+                // Container order rows emitted for this move reconcile order and refresh hashes under generation control.
                 return;
             }
             return;
@@ -2185,6 +2707,7 @@ export class BookmarkShadowCoordinator {
         // Content changes: compare shadow base, IDB node and current bookmark with the pure three-way planner.
         if (link.kind === 'group') {
             const node = await this._domain.getNode(link.logicalId);
+            assertActive();
             if (!node) return;
             const idbTitle = formatGroupTitle(node.name, node.color);
             const bookmarkTitle = currentBookmark.title ?? '';
@@ -2212,6 +2735,12 @@ export class BookmarkShadowCoordinator {
                 return;
             }
             if (decision === 'import-external') {
+                if (isIgnoredContentPolicy(this._settings.externalContentImport)) {
+                    link.baseTitle = bookmarkTitle;
+                    link.updatedAt = this._clock();
+                    await this._shadowStore.runTransaction(['shadowLinks'], 'readwrite', tx => tx.put('shadowLinks', link));
+                    return;
+                }
                 const parsed = parseGroupTitle(bookmarkTitle);
                 await this._domain.applyExternalGroupMetadata(link.logicalId, { name: parsed.name, color: parsed.color });
                 link.baseTitle = bookmarkTitle;
@@ -2221,6 +2750,7 @@ export class BookmarkShadowCoordinator {
             return;
         }
         const node = await this._domain.getNode(link.logicalId);
+        assertActive();
         if (!node) return;
         const decision = threeWayContentDecision({
             base: { title: link.baseTitle, url: link.baseUrl },
@@ -2248,7 +2778,16 @@ export class BookmarkShadowCoordinator {
             return;
         }
         if (decision === 'import-external') {
+            if (isIgnoredContentPolicy(this._settings.externalContentImport)) {
+                link.baseTitle = currentBookmark.title ?? '';
+                link.baseUrl = currentBookmark.url ?? node.url ?? null;
+                link.baseParentBookmarkId = currentBookmark.parentId;
+                link.updatedAt = this._clock();
+                await this._shadowStore.runTransaction(['shadowLinks'], 'readwrite', tx => tx.put('shadowLinks', link));
+                return;
+            }
             const liveLinks = await this._domain.getLiveLinksForLogical(link.logicalId);
+            assertActive();
             const isLive = Array.isArray(liveLinks) && liveLinks.length > 0;
             if (isLive) {
                 await this._upsertPendingConflict({
@@ -2274,20 +2813,40 @@ export class BookmarkShadowCoordinator {
         }
     }
 
-    async _reconcileContainerRow(row) {
+    _markContainerOrderApplied(containerId, row) {
+        this._lastAppliedOrderGeneration = this._reorderGeneration;
+        this._containerAppliedOrderGeneration.set(containerId, this._reorderGeneration);
+        if (row && Number.isFinite(row.lastSeq)) this._containerAppliedReorderSeq.set(containerId, row.lastSeq);
+    }
+
+    async _reconcileContainerRow(row, ctx = null) {
+        const assertActive = () => ctx?.assertActive();
         const bookmarkContainerId = row.bookmarkContainerId;
         const containers = await this._shadowStore.readAll('shadowContainers');
         const container = containers.find(candidate => candidate.bookmarkContainerId === bookmarkContainerId);
-        if (!container || container.status === 'missing-folder') return;
+        if (!container || container.status !== 'ok') return;
         const children = await this._gateway.getChildren(bookmarkContainerId);
+        assertActive();
         const currentIds = children.map(child => child.id);
         const currentHash = await computeBookmarkOrderHash(currentIds);
-        if (currentHash === container.baseOrderHash) return;
-        const orderedLogicalIds = [];
+        const appliedGeneration = this._containerAppliedOrderGeneration.has(container.containerId)
+            ? this._containerAppliedOrderGeneration.get(container.containerId)
+            : this._lastAppliedOrderGeneration;
+        const appliedSeq = this._containerAppliedReorderSeq.get(container.containerId) ?? 0;
+        const reorderPending = this._reorderGeneration !== this._lastAppliedOrderGeneration
+            || appliedGeneration !== this._reorderGeneration
+            || (row.dirtyReorder && Number.isFinite(row.lastSeq) && row.lastSeq > appliedSeq);
+        if (currentHash === container.baseOrderHash && !reorderPending) {
+            this._markContainerOrderApplied(container.containerId, row);
+            return;
+        }
+        const rawOrderedLogicalIds = [];
         for (const child of children) {
             const link = await this._shadowStore.read('shadowLinks', child.id);
-            if (link?.logicalId) orderedLogicalIds.push(link.logicalId);
+            if (link?.logicalId) rawOrderedLogicalIds.push(link.logicalId);
         }
+        // Never pass foreign/unknown logical IDs to applyExternalContainerOrder: verify they still belong to this container.
+        const orderedLogicalIds = await this._filterContainerLogicalIds(container.containerId, rawOrderedLogicalIds);
         const outbox = await this._shadowStore.readAll('exportOutbox');
         const dirtyPositionRows = [];
         const deletedIds = new Set();
@@ -2300,14 +2859,26 @@ export class BookmarkShadowCoordinator {
             const node = await this._domain.getNode(entry.logicalId);
             if (node && node.containerId === container.containerId) dirtyPositionRows.push(entry);
         }
+        if (isIgnoredOrderPolicy(this._settings.externalOrderImport)) {
+            // Intentionally ignore external order changes (whether or not local dirty positions exist), but acknowledge
+            // the current bookmark order as base and record the applied generation/seq so hash equality does not block later valid events.
+            await this._updateContainerOrderHash(container.containerId, currentHash);
+            this._markContainerOrderApplied(container.containerId, row);
+            return;
+        }
         if (dirtyPositionRows.length === 0) {
             if (orderedLogicalIds.length > 0 && typeof this._domain.applyExternalContainerOrder === 'function') {
                 await this._domain.applyExternalContainerOrder(container.containerId, orderedLogicalIds);
             }
             await this._updateContainerOrderHash(container.containerId, currentHash);
+            this._markContainerOrderApplied(container.containerId, row);
             return;
         }
-        if (this._settings.externalOrderImport !== 'nonconflicting') return;
+        if (this._settings.externalOrderImport !== 'nonconflicting') {
+            await this._updateContainerOrderHash(container.containerId, currentHash);
+            this._markContainerOrderApplied(container.containerId, row);
+            return;
+        }
         const idbOrder = await this._readContainerLogicalOrder(container.containerId);
         const idbSet = new Set(idbOrder);
         const dirtyIds = new Set(dirtyPositionRows.map(entry => entry.logicalId).filter(logicalId => idbSet.has(logicalId)));
@@ -2316,6 +2887,7 @@ export class BookmarkShadowCoordinator {
                 await this._domain.applyExternalContainerOrder(container.containerId, orderedLogicalIds);
             }
             await this._updateContainerOrderHash(container.containerId, currentHash);
+            this._markContainerOrderApplied(container.containerId, row);
             return;
         }
         const merged = this._planners.mergeOrderWithLocalIntents({
@@ -2331,46 +2903,61 @@ export class BookmarkShadowCoordinator {
             seen.add(logicalId);
             realMerged.push(logicalId);
         }
-        if (realMerged.length > 0 && typeof this._domain.applyExternalContainerOrder === 'function') {
-            await this._domain.applyExternalContainerOrder(container.containerId, realMerged);
+        const ownedMerged = await this._filterContainerLogicalIds(container.containerId, realMerged);
+        if (ownedMerged.length > 0 && typeof this._domain.applyExternalContainerOrder === 'function') {
+            await this._domain.applyExternalContainerOrder(container.containerId, ownedMerged);
         }
         await this._recordResolvedOrderMerge({
             containerId: container.containerId,
             bookmarkId: bookmarkContainerId,
-            mergedLogicalIds: realMerged,
+            mergedLogicalIds: ownedMerged,
             externalBookmarkIds: currentIds
         });
         await this._updateContainerOrderHash(container.containerId, currentHash);
+        this._markContainerOrderApplied(container.containerId, row);
     }
 
     async _reconcileInboxCore() {
         if (!this._enabled || this._importInProgress) return;
-        const pendingInboxWrites = this._inboxQueue;
-        await pendingInboxWrites;
-        await this._domain.materializePending();
-        const rows = (await this._shadowStore.readAll('bookmarkInbox')).sort((left, right) => left.lastSeq - right.lastSeq);
-        if (rows.length === 0) return;
-        const containers = await this._shadowStore.readAll('shadowContainers');
-        const containerFolderIds = new Set(containers.map(container => container.bookmarkContainerId));
-        const removalRows = rows.filter(row => row.kind === 'node' && row.latestEventType === 'removed' && containerFolderIds.has(row.bookmarkId));
-        const handledKeys = new Set();
-        for (const row of removalRows) {
-            if (!this._enabled) return;
-            if (this._importInProgress) return;
-            await this._reconcileContainerRemovalRow(row);
-            await this._deleteInboxRowConditional(row.key, row.lastSeq);
-            handledKeys.add(row.key);
-        }
-        for (const row of rows) {
-            if (!this._enabled) return;
-            if (this._importInProgress) return;
-            if (handledKeys.has(row.key)) continue;
-            if (row.kind === 'container') {
-                await this._reconcileContainerRow(row);
-            } else {
-                await this._reconcileNodeRow(row);
+        // Enqueue the whole reconciliation pass on the single serial inbox task queue: previously queued event
+        // persistence tasks drain first, and events arriving during the paused pass run afterward and survive.
+        return this._enqueueInboxTask(() => this._reconcileInboxTask());
+    }
+
+    async _reconcileInboxTask() {
+        if (!this._enabled || this._disposed || this._importInProgress) return;
+        const ctx = this._makeContext({ label: 'inbox-reconcile' });
+        try {
+            await this._domain.materializePending();
+            ctx.assertActive();
+            const rows = (await this._shadowStore.readAll('bookmarkInbox')).sort((left, right) => left.lastSeq - right.lastSeq);
+            if (rows.length === 0) return;
+            const containers = await this._shadowStore.readAll('shadowContainers');
+            const containerFolderIds = new Set(containers.map(container => container.bookmarkContainerId));
+            const removalRows = rows.filter(row => row.kind === 'node' && row.latestEventType === 'removed' && containerFolderIds.has(row.bookmarkId));
+            const handledKeys = new Set();
+            for (const row of removalRows) {
+                ctx.assertActive();
+                if (this._importInProgress) return;
+                await this._reconcileContainerRemovalRow(row);
+                ctx.assertActive();
+                await this._deleteInboxRowConditional(row.key, row.lastSeq);
+                handledKeys.add(row.key);
             }
-            await this._deleteInboxRowConditional(row.key, row.lastSeq);
+            for (const row of rows) {
+                ctx.assertActive();
+                if (this._importInProgress) return;
+                if (handledKeys.has(row.key)) continue;
+                if (row.kind === 'container') {
+                    await this._reconcileContainerRow(row, ctx);
+                } else {
+                    await this._reconcileNodeRow(row, ctx);
+                }
+                ctx.assertActive();
+                await this._deleteInboxRowConditional(row.key, row.lastSeq);
+            }
+        } finally {
+            this._endContext(ctx);
         }
     }
 
@@ -2396,10 +2983,196 @@ export class BookmarkShadowCoordinator {
         return { anchorBookmarkId: null, relation: 'after', anchorBookmark: null };
     }
 
+    /** Recursively reads a session's container tree from the domain via paged getContainerPage calls. */
+    async _readSessionTreeFromDomain(sessionId) {
+        const summary = { nodes: [], allLogicalIds: [], groupIds: [] };
+        const walk = async containerId => {
+            let afterLabel = null;
+            for (let guard = 0; guard < 100000; guard++) {
+                const page = await this._domain.getContainerPage(containerId, { afterLabel, limit: 200 });
+                const items = Array.isArray(page?.items) ? page.items : [];
+                for (const node of items) {
+                    summary.nodes.push({ node, containerId });
+                    summary.allLogicalIds.push(node.logicalId);
+                    if (node.kind === 'group') {
+                        summary.groupIds.push(node.logicalId);
+                        await walk(node.logicalId);
+                    }
+                }
+                if (!page?.hasMoreAfter || items.length === 0) break;
+                afterLabel = items[items.length - 1].label;
+            }
+        };
+        await walk(sessionId);
+        return summary;
+    }
+
     /**
-     * Resolves one pending shadow conflict. delete-logical requires explicit confirmed:true; restore-bookmark recreates
-     * a new bookmark at the logical node's current position and persists its new shadow link; dismiss-keep-detached keeps
-     * the logical record without a bookmark.
+     * Rebuilds a complete bookmark mirror for one session from current domain state after explicit restore-bookmark
+     * on a session-folder conflict. O(N_session) is acceptable because this runs only on explicit user confirmation.
+     */
+    async _rebuildSessionMirrorFromDomain(sessionId, conflict, ctx) {
+        ctx.assertActive();
+        await this._domain.materializePending();
+        ctx.assertActive();
+        const tree = await this._readSessionTreeFromDomain(sessionId);
+        ctx.assertActive();
+        const sessionLogicalIds = new Set([sessionId, ...tree.allLogicalIds, ...tree.groupIds]);
+        const oldContainerIds = new Set([sessionId, ...tree.groupIds]);
+        const allLinksBefore = await this._shadowStore.readAll('shadowLinks');
+        for (const link of allLinksBefore) {
+            if (sessionLogicalIds.has(link.logicalId)) sessionLogicalIds.add(link.logicalId);
+        }
+        const oldOutbox = await this._shadowStore.readAll('exportOutbox');
+        const outboxSeqByLogicalId = new Map();
+        for (const row of oldOutbox) {
+            if (sessionLogicalIds.has(row.logicalId) && Number.isFinite(row.seq)) {
+                outboxSeqByLogicalId.set(row.logicalId, row.seq);
+            }
+        }
+        const staleBookmarkIds = allLinksBefore
+            .filter(link => sessionLogicalIds.has(link.logicalId))
+            .map(link => link.bookmarkId);
+        const allContainersBefore = await this._shadowStore.readAll('shadowContainers');
+        const staleContainerIds = allContainersBefore
+            .filter(container => oldContainerIds.has(container.containerId))
+            .map(container => container.containerId);
+        // 1. Clear stale shadowLinks and shadowContainers entries belonging to this session only.
+        await this._shadowStore.runTransaction(['shadowLinks', 'shadowContainers'], 'readwrite', tx => {
+            for (const bookmarkId of staleBookmarkIds) tx.delete('shadowLinks', bookmarkId);
+            for (const containerId of staleContainerIds) tx.delete('shadowContainers', containerId);
+        });
+        // 2. Create a fresh root session folder and root shadowContainers entry.
+        const session = await this._shadowStore.read('sessions', sessionId);
+        const rootFolderId = await this._getRootFolder(ctx);
+        ctx.assertActive();
+        const rootTitle = this._formatSessionTitle(session ?? { sessionId });
+        const createdRoot = await this._writeBookmark(ctx, 'create', { parentId: rootFolderId, title: rootTitle });
+        ctx.assertActive();
+        const now = this._clock();
+        const containerOrders = new Map();
+        const rootRecord = {
+            containerId: sessionId,
+            bookmarkContainerId: createdRoot.id,
+            baseOrderHash: await computeBookmarkOrderHash([]),
+            status: 'ok',
+            updatedAt: now
+        };
+        await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => {
+            tx.put('shadowContainers', rootRecord);
+        });
+        // 3. Read group/tab nodes via getContainerPage recursively and recreate folder/bookmark mirror + shadowLinks bases.
+        const createChildren = async (containerId, parentFolderId) => {
+            const orderedBookmarkIds = [];
+            let afterLabel = null;
+            for (let guard = 0; guard < 100000; guard++) {
+                ctx.assertActive();
+                const page = await this._domain.getContainerPage(containerId, { afterLabel, limit: 200 });
+                ctx.assertActive();
+                const items = Array.isArray(page?.items) ? page.items : [];
+                for (const node of items) {
+                    ctx.assertActive();
+                    if (node.kind === 'group') {
+                        const title = formatGroupTitle(node.name, node.color);
+                        const folder = await this._writeBookmark(ctx, 'create', { parentId: parentFolderId, title });
+                        ctx.assertActive();
+                        const linkNow = this._clock();
+                        const link = {
+                            bookmarkId: folder.id,
+                            logicalId: node.logicalId,
+                            kind: 'group',
+                            baseTitle: folder.title ?? title,
+                            baseUrl: null,
+                            baseParentBookmarkId: folder.parentId ?? parentFolderId,
+                            lastExportedRevision: node.revision ?? 0,
+                            updatedAt: linkNow
+                        };
+                        const containerRecord = {
+                            containerId: node.logicalId,
+                            bookmarkContainerId: folder.id,
+                            baseOrderHash: await computeBookmarkOrderHash([]),
+                            status: 'ok',
+                            updatedAt: linkNow
+                        };
+                        await this._shadowStore.runTransaction(['shadowLinks', 'shadowContainers'], 'readwrite', tx => {
+                            tx.put('shadowLinks', link);
+                            tx.put('shadowContainers', containerRecord);
+                        });
+                        orderedBookmarkIds.push(folder.id);
+                        await createChildren(node.logicalId, folder.id);
+                    } else {
+                        const bookmark = await this._writeBookmark(ctx, 'create', {
+                            parentId: parentFolderId,
+                            title: node.title ?? '',
+                            url: node.url ?? ''
+                        });
+                        ctx.assertActive();
+                        const linkNow = this._clock();
+                        const link = {
+                            bookmarkId: bookmark.id,
+                            logicalId: node.logicalId,
+                            kind: 'tab',
+                            baseTitle: bookmark.title ?? node.title ?? '',
+                            baseUrl: bookmark.url ?? node.url ?? null,
+                            baseParentBookmarkId: bookmark.parentId ?? parentFolderId,
+                            lastExportedRevision: node.revision ?? 0,
+                            updatedAt: linkNow
+                        };
+                        await this._shadowStore.runTransaction(['shadowLinks'], 'readwrite', tx => {
+                            tx.put('shadowLinks', link);
+                        });
+                        orderedBookmarkIds.push(bookmark.id);
+                    }
+                }
+                if (!page?.hasMoreAfter || items.length === 0) break;
+                afterLabel = items[items.length - 1].label;
+            }
+            containerOrders.set(containerId, orderedBookmarkIds);
+        };
+        await createChildren(sessionId, createdRoot.id);
+        // 4. Mark root status ok, refresh every recreated container's baseOrderHash, and resolve the conflict.
+        const containersNow = await this._shadowStore.readAll('shadowContainers');
+        const containerById = new Map(containersNow.map(container => [container.containerId, container]));
+        const updates = [];
+        for (const [containerId, bookmarkIds] of containerOrders) {
+            const record = containerById.get(containerId);
+            if (!record) continue;
+            record.baseOrderHash = await computeBookmarkOrderHash(bookmarkIds);
+            record.status = 'ok';
+            record.updatedAt = this._clock();
+            updates.push(record);
+        }
+        for (let offset = 0; offset < updates.length; offset += 200) {
+            const slice = updates.slice(offset, offset + 200);
+            await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => {
+                for (const record of slice) tx.put('shadowContainers', record);
+            });
+        }
+        // Clear only superseded outbox rows (same seq as captured before mirror rebuild) inside the exclusive gate.
+        await this._runDomainExclusive(async () => {
+            const clearLogicalIds = [];
+            for (const [logicalId, expectedSeq] of outboxSeqByLogicalId) {
+                const current = await this._shadowStore.read('exportOutbox', logicalId);
+                if (current && current.seq === expectedSeq) clearLogicalIds.push(logicalId);
+            }
+            const resolvedAt = this._clock();
+            await this._shadowStore.runTransaction(['exportOutbox', 'shadowConflicts'], 'readwrite', tx => {
+                for (const logicalId of clearLogicalIds) tx.delete('exportOutbox', logicalId);
+                tx.put('shadowConflicts', {
+                    ...conflict,
+                    status: 'resolved',
+                    resolution: 'restore-bookmark',
+                    resolvedAt
+                });
+            });
+        });
+        return createdRoot.id;
+    }
+
+    /**
+     * Resolves one pending shadow conflict. delete-logical requires explicit confirmed:true; restore-bookmark reuses
+     * a still-existing bookmark or creates a new one at the logical node's current position and persists its shadow link;
+     * dismiss-keep-detached keeps the logical record without a bookmark and never exports into missing folders.
      */
     async resolveConflict(conflictId, choice, { confirmed = false } = {}) {
         return this._runExclusive(async () => {
@@ -2410,32 +3183,88 @@ export class BookmarkShadowCoordinator {
             }
             if (choice === 'delete-logical') {
                 if (confirmed !== true) throw makeServiceError('delete-logical requires confirmed: true', 'CONFIRMATION_REQUIRED');
+                const now = this._clock();
+                if (conflict.type === 'session-folder') {
+                    const sessionId = conflict.logicalId;
+                    const tree = sessionId ? await this._readSessionTreeFromDomain(sessionId) : { allLogicalIds: [], groupIds: [] };
+                    const sessionContainerIds = new Set([sessionId, ...tree.groupIds].filter(Boolean));
+                    const sessionLogicalIds = new Set([...tree.allLogicalIds, ...tree.groupIds]);
+                    await this._domain.materializePending();
+                    // Session-folder conflicts MUST use the explicit deleteSession contract, never deleteNodes([sessionId]).
+                    await this._domain.deleteSession(sessionId);
+                    await this._runDomainExclusive(async () => {
+                        const currentLinks = await this._shadowStore.readAll('shadowLinks');
+                        const currentContainers = await this._shadowStore.readAll('shadowContainers');
+                        const linkIds = currentLinks
+                            .filter(link => sessionLogicalIds.has(link.logicalId))
+                            .map(link => link.bookmarkId);
+                        const containerIds = currentContainers
+                            .filter(container => sessionContainerIds.has(container.containerId))
+                            .map(container => container.containerId);
+                        await this._shadowStore.runTransaction(['shadowLinks', 'shadowContainers', 'shadowConflicts'], 'readwrite', tx => {
+                            for (const bookmarkId of linkIds) tx.delete('shadowLinks', bookmarkId);
+                            for (const containerId of containerIds) tx.delete('shadowContainers', containerId);
+                            tx.put('shadowConflicts', { ...conflict, status: 'resolved', resolution: 'delete-logical', resolvedAt: now });
+                        });
+                    });
+                    await this._refreshStatusCache();
+                    return { conflictId, choice, status: 'resolved' };
+                }
                 await this._domain.materializePending();
                 const receipt = conflict.logicalId ? await this._domain.deleteNodes([conflict.logicalId]) : null;
                 if (receipt && receipt.materialized && typeof receipt.materialized.then === 'function') await receipt.materialized;
-                const existingLink = conflict.logicalId
-                    ? await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', conflict.logicalId)
-                    : null;
-                const bookmarkIds = new Set([conflict.bookmarkId, existingLink?.bookmarkId].filter(Boolean));
-                const now = this._clock();
-                await this._shadowStore.runTransaction(['shadowLinks', 'exportOutbox', 'shadowConflicts'], 'readwrite', tx => {
-                    for (const bookmarkId of bookmarkIds) tx.delete('shadowLinks', bookmarkId);
-                    if (conflict.logicalId) tx.delete('exportOutbox', conflict.logicalId);
-                    tx.put('shadowConflicts', { ...conflict, status: 'resolved', resolution: 'delete-logical', resolvedAt: now });
+                await this._domain.materializePending();
+                const expectedOutbox = conflict.logicalId ? await this._shadowStore.read('exportOutbox', conflict.logicalId) : null;
+                const expectedSeq = expectedOutbox?.seq ?? null;
+                await this._runDomainExclusive(async () => {
+                    const currentOutbox = conflict.logicalId ? await this._shadowStore.read('exportOutbox', conflict.logicalId) : null;
+                    const currentLinks = await this._shadowStore.readAll('shadowLinks');
+                    const bookmarkIds = new Set([conflict.bookmarkId, ...currentLinks.filter(link => link.logicalId === conflict.logicalId).map(link => link.bookmarkId)].filter(Boolean));
+                    await this._shadowStore.runTransaction(['shadowLinks', 'exportOutbox', 'shadowConflicts'], 'readwrite', tx => {
+                        for (const bookmarkId of bookmarkIds) tx.delete('shadowLinks', bookmarkId);
+                        // Conditional seq check: a newer outbox edit enqueued after materialization survives.
+                        if (conflict.logicalId && currentOutbox && expectedSeq !== null && currentOutbox.seq === expectedSeq) {
+                            tx.delete('exportOutbox', conflict.logicalId);
+                        }
+                        tx.put('shadowConflicts', { ...conflict, status: 'resolved', resolution: 'delete-logical', resolvedAt: now });
+                    });
                 });
                 await this._refreshStatusCache();
                 return { conflictId, choice, status: 'resolved' };
             }
             if (choice === 'dismiss-keep-detached') {
-                const existingLink = conflict.logicalId
-                    ? await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', conflict.logicalId)
-                    : null;
-                const bookmarkIds = new Set([conflict.bookmarkId, existingLink?.bookmarkId].filter(Boolean));
                 const now = this._clock();
-                await this._shadowStore.runTransaction(['shadowLinks', 'exportOutbox', 'shadowConflicts'], 'readwrite', tx => {
-                    for (const bookmarkId of bookmarkIds) tx.delete('shadowLinks', bookmarkId);
-                    if (conflict.logicalId) tx.delete('exportOutbox', conflict.logicalId);
-                    tx.put('shadowConflicts', { ...conflict, status: 'resolved', resolution: 'dismiss-keep-detached', resolvedAt: now });
+                if (conflict.type === 'session-folder') {
+                    // Missing-folder status stays intact; no child export runs because export skips missing containers.
+                    const resolved = {
+                        ...conflict,
+                        status: 'resolved',
+                        resolution: 'dismiss-keep-detached',
+                        resolutionState: 'resolved-detached',
+                        detached: true,
+                        resolvedAt: now
+                    };
+                    await this._shadowStore.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+                        tx.put('shadowConflicts', resolved);
+                    });
+                    await this._refreshStatusCache();
+                    return { conflictId, choice, status: 'resolved', resolutionState: 'resolved-detached' };
+                }
+                await this._runDomainExclusive(async () => {
+                    const currentOutbox = conflict.logicalId ? await this._shadowStore.read('exportOutbox', conflict.logicalId) : null;
+                    const currentLinks = await this._shadowStore.readAll('shadowLinks');
+                    const bookmarkIds = new Set([
+                        conflict.bookmarkId,
+                        ...currentLinks.filter(link => link.logicalId === conflict.logicalId).map(link => link.bookmarkId)
+                    ].filter(Boolean));
+                    await this._shadowStore.runTransaction(['shadowLinks', 'exportOutbox', 'shadowConflicts'], 'readwrite', tx => {
+                        for (const bookmarkId of bookmarkIds) tx.delete('shadowLinks', bookmarkId);
+                        // Never delete newer outbox work: preserve flags/revision and only clear the stale bookmark mapping.
+                        if (conflict.logicalId && currentOutbox) {
+                            tx.put('exportOutbox', { ...currentOutbox, bookmarkId: null });
+                        }
+                        tx.put('shadowConflicts', { ...conflict, status: 'resolved', resolution: 'dismiss-keep-detached', resolvedAt: now });
+                    });
                 });
                 await this._refreshStatusCache();
                 return { conflictId, choice, status: 'resolved' };
@@ -2444,114 +3273,155 @@ export class BookmarkShadowCoordinator {
                 if (!this._enabled) throw makeServiceError('Cannot restore bookmark while bookmark shadow is disabled', 'SHADOW_DISABLED');
                 await this._domain.materializePending();
                 if (conflict.type === 'session-folder') {
-                    const containers = await this._shadowStore.readAll('shadowContainers');
-                    const container = containers.find(candidate => candidate.containerId === conflict.logicalId || candidate.bookmarkContainerId === conflict.bookmarkId);
-                    if (!container) throw makeServiceError(`Container not found for conflict ${conflictId}`, 'CONTAINER_NOT_FOUND');
-                    const ctx = this._makeContext();
-                    const rootId = await this._getRootFolder(ctx);
-                    const possibleGroup = await this._domain.getNode(container.containerId);
-                    const title = possibleGroup && possibleGroup.kind === 'group'
-                        ? formatGroupTitle(possibleGroup.name, possibleGroup.color)
-                        : this._formatSessionTitle(await this._shadowStore.read('sessions', container.containerId));
-                    const created = await this._gateway.create({ parentId: rootId, title });
-                    const now = this._clock();
-                    container.bookmarkContainerId = created.id;
-                    container.status = 'ok';
-                    container.baseOrderHash = await computeBookmarkOrderHash([]);
-                    container.updatedAt = now;
-                    await this._shadowStore.runTransaction(['shadowContainers', 'shadowConflicts'], 'readwrite', tx => {
-                        tx.put('shadowContainers', container);
-                        tx.put('shadowConflicts', { ...conflict, status: 'resolved', resolution: 'restore-bookmark', resolvedAt: now });
-                    });
-                    await this._refreshStatusCache();
-                    return { conflictId, choice, status: 'resolved', bookmarkId: created.id };
+                    if (!conflict.logicalId) throw makeServiceError(`Session-folder conflict ${conflictId} has no sessionId`, 'LOGICAL_NOT_FOUND');
+                    const ctx = this._makeContext({ label: 'restore-session' });
+                    try {
+                        const rootBookmarkId = await this._rebuildSessionMirrorFromDomain(conflict.logicalId, conflict, ctx);
+                        await this._refreshStatusCache();
+                        return { conflictId, choice, status: 'resolved', bookmarkId: rootBookmarkId };
+                    } finally {
+                        this._endContext(ctx);
+                    }
                 }
                 const node = conflict.logicalId ? await this._domain.getNode(conflict.logicalId) : null;
                 if (!node) throw makeServiceError(`Logical node not found for conflict ${conflictId}`, 'LOGICAL_NOT_FOUND');
-                const ctx = this._makeContext();
-                const folderId = await this._ensureContainerFolder(node.containerId, ctx);
-                if (!folderId) throw makeServiceError('Container folder is unavailable for restore', 'CONTAINER_NOT_FOUND');
-                const oldLink = await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', node.logicalId);
-                const oldConflictLink = conflict.bookmarkId ? await this._shadowStore.read('shadowLinks', conflict.bookmarkId) : null;
-                const anchor = await this._resolveAnchorForNode(node, folderId, ctx);
-                let created;
-                if (node.kind === 'group') {
-                    let existingContainer = await this._shadowStore.read('shadowContainers', node.logicalId);
+                const ctx = this._makeContext({ label: 'restore-bookmark' });
+                try {
+                    ctx.assertActive();
+                    const folderId = await this._ensureContainerFolder(node.containerId, ctx);
+                    if (!folderId) throw makeServiceError('Container folder is unavailable for restore', 'CONTAINER_NOT_FOUND');
+                    const oldLink = await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', node.logicalId);
+                    const oldConflictLink = conflict.bookmarkId ? await this._shadowStore.read('shadowLinks', conflict.bookmarkId) : null;
+                    const existingContainer = node.kind === 'group' ? await this._shadowStore.read('shadowContainers', node.logicalId) : null;
+                    const outboxBefore = await this._shadowStore.read('exportOutbox', node.logicalId);
+                    const expectedSeq = outboxBefore?.seq ?? null;
+                    const anchor = await this._resolveAnchorForNode(node, folderId, ctx);
+                    ctx.assertActive();
+                    // Prefer an existing live bookmark from link/conflict/container over creating a duplicate.
+                    const candidateIds = [...new Set([
+                        oldLink?.bookmarkId,
+                        oldConflictLink?.bookmarkId,
+                        conflict.bookmarkId,
+                        existingContainer?.bookmarkContainerId
+                    ].filter(Boolean))];
                     let existingBookmark = null;
-                    if (existingContainer?.bookmarkContainerId) {
+                    for (const candidateId of candidateIds) {
+                        let candidate = null;
                         try {
-                            existingBookmark = await this._gateway.get(existingContainer.bookmarkContainerId);
+                            candidate = await this._gateway.get(candidateId);
                         } catch {
-                            existingBookmark = null;
+                            candidate = null;
+                        }
+                        ctx.assertActive();
+                        if (!candidate) continue;
+                        if (node.kind === 'group' ? candidate.url == null : candidate.url != null) {
+                            existingBookmark = candidate;
+                            break;
                         }
                     }
+                    const desired = this._desiredContent(node);
+                    let bookmark;
                     if (existingBookmark) {
-                        created = existingBookmark;
+                        bookmark = existingBookmark;
+                        if (node.kind === 'group') {
+                            if ((bookmark.title ?? '') !== desired.title) {
+                                bookmark = await this._writeBookmark(ctx, 'update', bookmark.id, { title: desired.title });
+                                ctx.assertActive();
+                            }
+                        } else {
+                            const changes = {};
+                            if ((bookmark.title ?? '') !== desired.title) changes.title = desired.title;
+                            if ((bookmark.url ?? null) !== desired.url) changes.url = desired.url ?? '';
+                            if (Object.keys(changes).length > 0) {
+                                bookmark = await this._writeBookmark(ctx, 'update', bookmark.id, changes);
+                                ctx.assertActive();
+                            }
+                        }
+                        let destinationIndex = null;
+                        if (bookmark.parentId !== folderId) {
+                            destinationIndex = await this._computeRequestedIndex(bookmark, anchor, folderId, ctx);
+                        } else if (anchor.anchorBookmarkId) {
+                            const anchorBookmark = anchor.anchorBookmark ?? await this._gateway.get(anchor.anchorBookmarkId);
+                            ctx.assertActive();
+                            if (anchorBookmark.parentId !== folderId) throw new Error(`Anchor bookmark ${anchor.anchorBookmarkId} left target folder`);
+                            const oldIndex = bookmark.index;
+                            const anchorPosWithoutMover = anchorBookmark.index - (oldIndex < anchorBookmark.index ? 1 : 0);
+                            const desiredFinal = anchor.relation === 'after' ? anchorPosWithoutMover + 1 : anchorPosWithoutMover;
+                            if (oldIndex !== desiredFinal) destinationIndex = await this._computeRequestedIndex(bookmark, anchor, folderId, ctx);
+                        }
+                        if (destinationIndex !== null) {
+                            bookmark = await this._writeBookmark(ctx, 'move', bookmark.id, { parentId: folderId, index: destinationIndex });
+                            ctx.assertActive();
+                        }
                     } else {
                         let index;
                         if (anchor.anchorBookmarkId) {
                             const anchorNode = anchor.anchorBookmark ?? await this._gateway.get(anchor.anchorBookmarkId);
+                            ctx.assertActive();
                             if (anchorNode.parentId !== folderId) throw new Error(`Anchor bookmark ${anchor.anchorBookmarkId} left target folder`);
                             index = anchor.relation === 'before' ? anchorNode.index : anchorNode.index + 1;
                         } else if (anchor.relation === 'before') {
                             index = 0;
                         }
-                        const details = { parentId: folderId, title: formatGroupTitle(node.name, node.color) };
+                        const details = { parentId: folderId, title: desired.title };
+                        if (node.kind === 'tab') details.url = desired.url ?? node.url ?? '';
                         if (index !== undefined) details.index = index;
-                        created = await this._gateway.create(details);
+                        bookmark = await this._writeBookmark(ctx, 'create', details);
+                        ctx.assertActive();
                     }
-                } else {
-                    let index;
-                    if (anchor.anchorBookmarkId) {
-                        const anchorNode = anchor.anchorBookmark ?? await this._gateway.get(anchor.anchorBookmarkId);
-                        if (anchorNode.parentId !== folderId) throw new Error(`Anchor bookmark ${anchor.anchorBookmarkId} left target folder`);
-                        index = anchor.relation === 'before' ? anchorNode.index : anchorNode.index + 1;
-                    } else if (anchor.relation === 'before') {
-                        index = 0;
-                    }
-                    const details = { parentId: folderId, title: node.title ?? '', url: node.url ?? '' };
-                    if (index !== undefined) details.index = index;
-                    created = await this._gateway.create(details);
+                    const now = this._clock();
+                    const newLink = {
+                        bookmarkId: bookmark.id,
+                        logicalId: node.logicalId,
+                        kind: node.kind,
+                        baseTitle: bookmark.title ?? desired.title,
+                        baseUrl: node.kind === 'group' ? null : (bookmark.url ?? desired.url ?? null),
+                        baseParentBookmarkId: bookmark.parentId ?? folderId,
+                        lastExportedRevision: node.revision ?? 0,
+                        updatedAt: now
+                    };
+                    const containerRecord = node.kind === 'group' ? {
+                        containerId: node.logicalId,
+                        bookmarkContainerId: bookmark.id,
+                        baseOrderHash: existingContainer?.baseOrderHash ?? await computeBookmarkOrderHash([]),
+                        status: 'ok',
+                        updatedAt: now
+                    } : null;
+                    // Persist the new shadowLinks mapping BEFORE any conditional outbox acknowledgement.
+                    await this._shadowStore.runTransaction(['shadowLinks', 'shadowContainers'], 'readwrite', tx => {
+                        if (oldLink && oldLink.bookmarkId !== bookmark.id) tx.delete('shadowLinks', oldLink.bookmarkId);
+                        if (oldConflictLink && oldConflictLink.bookmarkId !== bookmark.id) tx.delete('shadowLinks', oldConflictLink.bookmarkId);
+                        tx.put('shadowLinks', newLink);
+                        if (containerRecord) tx.put('shadowContainers', containerRecord);
+                    });
+                    // Conditional outbox cleanup inside domain.runExclusive; never delete newer outbox work.
+                    await this._runDomainExclusive(async () => {
+                        const currentOutbox = await this._shadowStore.read('exportOutbox', node.logicalId);
+                        const resolvedAt = this._clock();
+                        await this._shadowStore.runTransaction(['exportOutbox', 'shadowConflicts'], 'readwrite', tx => {
+                            if (currentOutbox && expectedSeq !== null && currentOutbox.seq === expectedSeq) {
+                                tx.delete('exportOutbox', node.logicalId);
+                            }
+                            tx.put('shadowConflicts', { ...conflict, status: 'resolved', resolution: 'restore-bookmark', resolvedAt });
+                        });
+                    });
+                    ctx.touched.add(node.containerId);
+                    ctx.cleanSuccess = true;
+                    await this._refreshTouchedContainerHashes(ctx);
+                    await this._refreshStatusCache();
+                    return { conflictId, choice, status: 'resolved', bookmarkId: bookmark.id };
+                } finally {
+                    this._endContext(ctx);
                 }
-                const now = this._clock();
-                const newLink = {
-                    bookmarkId: created.id,
-                    logicalId: node.logicalId,
-                    kind: node.kind,
-                    baseTitle: created.title ?? (node.kind === 'group' ? formatGroupTitle(node.name, node.color) : (node.title ?? '')),
-                    baseUrl: node.kind === 'group' ? null : (created.url ?? node.url ?? null),
-                    baseParentBookmarkId: created.parentId ?? folderId,
-                    lastExportedRevision: node.revision ?? 0,
-                    updatedAt: now
-                };
-                const existingContainer = node.kind === 'group' ? await this._shadowStore.read('shadowContainers', node.logicalId) : null;
-                const containerRecord = node.kind === 'group' ? {
-                    containerId: node.logicalId,
-                    bookmarkContainerId: created.id,
-                    baseOrderHash: existingContainer?.baseOrderHash ?? await computeBookmarkOrderHash([]),
-                    status: 'ok',
-                    updatedAt: now
-                } : null;
-                await this._shadowStore.runTransaction(['shadowLinks', 'shadowContainers', 'exportOutbox', 'shadowConflicts'], 'readwrite', tx => {
-                    if (oldLink && oldLink.bookmarkId !== created.id) tx.delete('shadowLinks', oldLink.bookmarkId);
-                    if (oldConflictLink && oldConflictLink.bookmarkId !== created.id) tx.delete('shadowLinks', oldConflictLink.bookmarkId);
-                    tx.put('shadowLinks', newLink);
-                    if (containerRecord) tx.put('shadowContainers', containerRecord);
-                    tx.delete('exportOutbox', node.logicalId);
-                    tx.put('shadowConflicts', { ...conflict, status: 'resolved', resolution: 'restore-bookmark', resolvedAt: now });
-                });
-                ctx.touched.add(node.containerId);
-                await this._refreshTouchedContainerHashes(ctx);
-                await this._refreshStatusCache();
-                return { conflictId, choice, status: 'resolved', bookmarkId: created.id };
             }
             throw new RangeError(`Unsupported conflict resolution choice: ${choice}`);
         });
     }
 
     async dispose() {
-        if (this._disposed) return;
+        if (this._disposePromise) return this._disposePromise;
         this._disposed = true;
+        this._cancelActivePasses();
         this._clearAllTimers();
         for (const unsubscribe of this._unsubscribers) {
             try {
@@ -2559,8 +3429,8 @@ export class BookmarkShadowCoordinator {
             } catch { /* listener removal is best effort during teardown */ }
         }
         this._unsubscribers = [];
-        try {
-            await this._inboxQueue;
-        } catch { /* event persistence errors are already recorded */ }
+        // Await both active operation work and inbox serial work; allSettled prevents cancellation cleanup hanging dispose.
+        this._disposePromise = Promise.allSettled([this._operationTail, this._inboxQueue]).then(() => undefined);
+        return this._disposePromise;
     }
 }
