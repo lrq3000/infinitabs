@@ -1239,6 +1239,16 @@ def main():
     extension = artifacts / "extension"
     profile = artifacts / "profile"
     shutil.copytree(repo_root / "src", extension)
+    # Isolate this Options/shadow verifier from the production background service worker. The page injects
+    # its own chrome.runtime.sendMessage responder and drives real core modules directly; a live production
+    # background would also boot against this extension origin, create a fresh timestamp-named session for
+    # the test window, and mirror that session folder under the shared InfiniTabs Sessions bookmark root,
+    # breaking source-folder counts. Keep an empty module service worker so extension ID discovery via
+    # context.service_workers still works, without production background behavior contaminating the test.
+    (extension / "background.js").write_text(
+        "// Test-only no-op service worker: the Options/shadow harness supplies its own dispatcher.\n",
+        encoding="utf-8"
+    )
     # Generated e2e harness page: real options.html plus a harness module loaded before options.js.
     options_html = (repo_root / "src" / "options.html").read_text(encoding="utf-8")
     marker = '  <script type="module" src="options.js"></script>'
