@@ -1,0 +1,1776 @@
+// InfiniTabs background runtime: constructs and owns the IndexedDB-primary core lifecycle and
+// routes MV3 runtime messages to the repository, session service, event bridge, live-tab sync,
+// bookmark shadow coordinator, explicit restore importer, and MRU adapter.
+//
+// MV3 worker wake invariant: background.js registers chrome.runtime.onMessage synchronously at
+// module evaluation so Chrome delivers the event that woke the worker. Every handler then awaits
+// this runtime's single shared init()/ready() promise before touching core services. The mutation
+// pipeline's `ready` gate and opJournal replay complete before normal operations are served.
+//
+// Dynamic seams mandated by the Wave 3 contracts:
+//   - MRU wiring: `loadMruWiringModule()` dynamically imports `../mru/wiring.js` with a null-safe
+//     fallback shim so this branch works before the MRU lane merges; after merge the real
+//     `createMruChromeAdapter` factory is constructed and its hooks are passed into LiveTabSync.
+//   - Legacy migration: `loadLegacyMigrationModule()` dynamically imports `./legacy-migration.js`
+//     with a null-safe fallback so this branch works before the Options/migration lane merges;
+//     after merge `runLegacyMigration` runs before hot-path session switches/restores.
+//
+// Bookmark hot-path invariant: ordinary tab/session/move/group operations in this module never
+// load a session from bookmark folders and never read bookmark subtrees. Explicit restore/import
+// bookmark reads live only inside BookmarkImporter.
+
+import { LogicalStore, DATABASE_NAME } from './logical-store.js';
+import { MutationPipeline } from './mutation-pipeline.js';
+import { LogicalRepository } from './logical-repository.js';
+import { BookmarkGateway } from './bookmark-gateway.js';
+import { BookmarkShadowCoordinator, mergeBookmarkShadowSettings } from './bookmark-shadow.js';
+import { BookmarkImporter } from './bookmark-importer.js';
+import { SessionEventBridge } from './session-event-bridge.js';
+import { SessionService } from './session-service.js';
+import { LiveTabSync, defaultIsInternalTab } from './live-tab-sync.js';
+import { LogicalSearch } from './logical-search.js';
+import { formatGroupTitle } from '../utils.js';
+import { WORD_LIST } from '../words.js';
+
+const BRIDGE_QUERY_TYPES = new Set([
+    'GET_SESSION_META',
+    'GET_CONTAINER_PAGE',
+    'GET_LOGICAL_ITEMS',
+    'GET_SESSIONS_LIST'
+]);
+
+const SHADOW_MESSAGE_TYPES = new Set([
+    'GET_BOOKMARK_SHADOW_STATUS',
+    'SET_BOOKMARK_SHADOW_ENABLED',
+    'SET_BOOKMARK_SHADOW_SETTINGS',
+    'FLUSH_BOOKMARK_SHADOW',
+    'LIST_BOOKMARK_RESTORE_SOURCES',
+    'RESTORE_SESSION_FROM_BOOKMARKS',
+    'LIST_BOOKMARK_CONFLICTS',
+    'RESOLVE_BOOKMARK_CONFLICT'
+]);
+
+const STORAGE_PREFERENCE_KEYS = [
+    'windowToSession',
+    'workspaceHistory',
+    'favoriteWorkspaces',
+    'lastKnownWorkspace',
+    'historySize',
+    'reloadOnRestart',
+    'nameSessionsWithWords',
+    'selectLastActiveTab',
+    'maxTabHistory',
+    'bookmarkShadow'
+];
+
+const MIN_SHADOW_DELAY_MS = 15_000; // 0.25 minute Options UI lower clamp
+const MAX_SHADOW_DELAY_MS = 3_600_000; // 60 minute Options UI upper clamp
+const MAX_GROUP_DEPTH = 64;
+
+const clone = value => (value === undefined ? undefined : structuredClone(value));
+
+const makeCodedError = (code, message) => {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+};
+
+/**
+ * Default MRU wiring loader seam (contract Section 4). The literal dynamic import stays here so
+ * the lead can verify this branch works before `src/mru/wiring.js` exists and automatically
+ * constructs the real `createMruChromeAdapter` after the MRU lane merges.
+ */
+export async function loadMruWiringModule() {
+    return import('../mru/wiring.js').catch(() => ({}));
+}
+
+/**
+ * Default legacy-migration loader seam (contract Section 6). Returns a null-safe module shape so
+ * fresh installs and branch-local tests proceed when the migration lane is not merged yet.
+ */
+export async function loadLegacyMigrationModule() {
+    return import('./legacy-migration.js').catch(() => ({ runLegacyMigration: null }));
+}
+
+/**
+ * Factory hook consumed by BackgroundRuntime: constructs the real MRU adapter when the wiring
+ * module exports `createMruChromeAdapter`; otherwise returns null and the runtime keeps its
+ * documented null-safe shim. Exported so the post-merge seam tests can assert construction.
+ */
+export function constructMruAdapter(wiringModule, dependencies) {
+    if (!wiringModule || typeof wiringModule.createMruChromeAdapter !== 'function') return null;
+    return wiringModule.createMruChromeAdapter(dependencies);
+}
+
+/**
+ * Null-safe MRU shim exposing the exact contract method names with safe defaults. It performs no
+ * bookmark or storage work and never pretends shortcut assignments were applied.
+ */
+export function createFallbackMruAdapter(chrome, logger = console) {
+    const isWorkspaceBridgeUrl = url => {
+        if (typeof url !== 'string' || url.length === 0) return false;
+        const withoutHash = url.split('#', 1)[0];
+        const bridgeUrl = chrome?.runtime?.getURL?.('mru/popup.html?bridge=workspace');
+        if (typeof bridgeUrl === 'string' && withoutHash === bridgeUrl) return true;
+        return /^chrome-extension:\/\/[^/]+\/mru\/popup\.html\?(?:[^#]*&)?bridge=workspace(?:&|$)/i.test(withoutHash);
+    };
+    return {
+        fallback: true,
+        start() {},
+        async handleMessage() {
+            return { error: 'MRU switcher wiring is unavailable on this branch' };
+        },
+        isInternalTab(tab) {
+            return defaultIsInternalTab(tab, chrome);
+        },
+        isWorkspaceBridgeTab(tab) {
+            if (!tab || typeof tab !== 'object') return false;
+            return [tab.url, tab.pendingUrl].some(isWorkspaceBridgeUrl);
+        },
+        async isInternalWindow(window) {
+            if (!window) return false;
+            // Only popup windows whose every observed tab is internal are excluded; a bridge in a
+            // normal window can become a real browsing window after binding/mounting.
+            if (window.type !== 'popup') return false;
+            const tabs = Array.isArray(window.tabs)
+                ? window.tabs
+                : await chrome?.tabs?.query?.({ windowId: window.id }).catch(() => []);
+            return Array.isArray(tabs) && tabs.length > 0 && tabs.every(tab => defaultIsInternalTab(tab, chrome));
+        },
+        isInternalWindowId() {
+            return false;
+        },
+        windowRemoved() {
+            return false;
+        },
+        stateChanged() {},
+        observeLogicalVisit() {},
+        onTabVisited() {},
+        async captureLogicalDeletion() {},
+        async refreshWorkingSetCatalog() {},
+        logger
+    };
+}
+
+/** Default timers unref Node handles so disabled/quiet shadow timers never keep test processes alive. */
+const createDefaultTimers = () => ({
+    setTimeout(callback, delay) {
+        const handle = setTimeout(callback, delay);
+        if (handle && typeof handle.unref === 'function') handle.unref();
+        return handle;
+    },
+    clearTimeout(handle) {
+        if (handle !== null && handle !== undefined) clearTimeout(handle);
+    }
+});
+
+const comparePathLabels = (left, right) => {
+    const shared = Math.min(left.length, right.length);
+    for (let index = 0; index < shared; index += 1) {
+        if (left[index] !== right[index]) return left[index] - right[index];
+    }
+    return left.length - right.length;
+};
+
+export class BackgroundRuntime {
+    #initializing = null;
+    #initialized = false;
+    #cleaningCore = false;
+    #initOptions = {};
+
+    constructor({
+        chrome,
+        logger = console,
+        store = null,
+        pipeline = null,
+        repository = null,
+        gateway = null,
+        sessionService = null,
+        eventBridge = null,
+        liveSync = null,
+        importer = null,
+        bookmarkShadow = null,
+        mru = null,
+        importMruWiring = loadMruWiringModule,
+        importLegacyMigration = loadLegacyMigrationModule,
+        createMruAdapter = constructMruAdapter,
+        timers = createDefaultTimers(),
+        clock = () => Date.now(),
+        createUuid = null,
+        indexedDBFactory = null
+    } = {}) {
+        if (!chrome || typeof chrome !== 'object') throw new TypeError('BackgroundRuntime requires a chrome-like object');
+        this.chrome = chrome;
+        this.logger = logger && typeof logger === 'object' ? logger : console;
+        this.timers = timers;
+        this.clock = typeof clock === 'function' ? clock : () => Date.now();
+        this.importMruWiring = typeof importMruWiring === 'function' ? importMruWiring : loadMruWiringModule;
+        this.importLegacyMigration = typeof importLegacyMigration === 'function' ? importLegacyMigration : loadLegacyMigrationModule;
+        this.createMruAdapter = typeof createMruAdapter === 'function' ? createMruAdapter : constructMruAdapter;
+        this.indexedDBFactory = indexedDBFactory;
+        this.#injectedServices = new Set();
+        // Optional injected foundation services keep the lifecycle unit-testable in Node without IndexedDB.
+        if (store) this.#injectedServices.add('store');
+        if (pipeline) this.#injectedServices.add('pipeline');
+        if (repository) this.#injectedServices.add('repository');
+        if (gateway) this.#injectedServices.add('gateway');
+        if (sessionService) this.#injectedServices.add('sessionService');
+        if (eventBridge) this.#injectedServices.add('eventBridge');
+        if (liveSync) this.#injectedServices.add('liveSync');
+        if (importer) this.#injectedServices.add('importer');
+        if (bookmarkShadow) this.#injectedServices.add('bookmarkShadow');
+        if (mru) this.#injectedServices.add('mru');
+        this.store = store;
+        this.pipeline = pipeline;
+        this.repository = repository;
+        this.gateway = gateway;
+        this.sessionService = sessionService;
+        this.eventBridge = eventBridge;
+        this.liveSync = liveSync;
+        this.importer = importer;
+        this.shadowCoordinator = bookmarkShadow;
+        this.mru = mru;
+        this.logicalSearch = null;
+        this.preferences = {
+            reloadOnRestart: false,
+            nameSessionsWithWords: false,
+            selectLastActiveTab: true,
+            maxTabHistory: 100
+        };
+        this.tabHistory = new Map();
+        this.mountedState = new Map();
+        this.#startupRestorePending = false;
+        this.#mruStarted = false;
+        this.#workspaceTimer = null;
+        this.#storageChangeHandler = null;
+    }
+
+    #injectedServices = new Set();
+    #listenersAttached = false;
+    #startupRestorePending;
+    #mruStarted;
+    #workspaceTimer;
+    #storageChangeHandler;
+    #moveQueue = Promise.resolve();
+    #windowBindingQueue = new Map();
+
+    get initialized() {
+        return this.#initialized;
+    }
+
+    /** Single shared lifecycle promise: callers await ready() or init() before touching services. */
+    ready(options = {}) {
+        return this.init(options);
+    }
+
+    /**
+     * Initializes the core once and awaits opJournal replay before serving operations. A failed
+     * startup workspace restoration is retryable without tearing down already initialized services.
+     */
+    init(options = {}) {
+        if (this.#initialized) return Promise.resolve(this);
+        if (this.#initializing) return this.#initializing;
+        this.#initOptions = { ...this.#initOptions, ...options };
+        const attempt = (async () => {
+            if (!this.#coreServicesReady()) await this.#initializeCore(this.#initOptions);
+            if (this.#startupRestorePending) {
+                await this.#restoreStartupWorkspace();
+                this.#startupRestorePending = false;
+            }
+            const browserSession = this.chrome.storage?.session;
+            if (browserSession && typeof browserSession.set === 'function') {
+                try {
+                    await browserSession.set({ 'infinitabs.workspaceReady': true });
+                } catch (error) {
+                    this.logger.warn('InfiniTabs: Failed to persist browser workspace marker', error);
+                }
+            }
+            this.#initialized = true;
+            return this;
+        })();
+        this.#initializing = attempt;
+        attempt.then(
+            () => { this.#initializing = null; },
+            () => { this.#initializing = null; }
+        );
+        return attempt;
+    }
+
+    #coreServicesReady() {
+        return Boolean(
+            this.store && this.pipeline && this.repository && this.gateway &&
+            this.sessionService && this.eventBridge && this.liveSync && this.shadowCoordinator && this.mru
+        );
+    }
+
+    async #initializeCore(options = {}) {
+        try {
+            const storage = this.chrome.storage?.local;
+            let stored = {};
+            try {
+                stored = (await storage?.get?.([...STORAGE_PREFERENCE_KEYS])) ?? {};
+            } catch (error) {
+                this.logger.warn('InfiniTabs: Failed to read startup storage', error);
+                stored = {};
+            }
+            this.#applyPreferences(stored);
+            if (this.chrome.sidePanel && typeof this.chrome.sidePanel.setPanelBehavior === 'function') {
+                try {
+                    this.chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(error => {
+                        this.logger.warn?.('setPanelBehavior failed', error);
+                    });
+                } catch (error) {
+                    this.logger.warn?.('setPanelBehavior failed', error);
+                }
+            }
+            const shadowSettings = mergeBookmarkShadowSettings(stored.bookmarkShadow ?? {});
+
+            if (!this.store) {
+                const storeOptions = this.indexedDBFactory
+                    ? { databaseName: DATABASE_NAME, idbFactory: this.indexedDBFactory }
+                    : { databaseName: DATABASE_NAME };
+                this.store = new LogicalStore(storeOptions);
+            }
+            if (!this.pipeline) this.pipeline = new MutationPipeline({ store: this.store, maxBatchSize: 64 });
+            // MV3 wake gate: pipeline.ready loads opJournal watermarks and pending row maxima before
+            // any repository planning; repository.init() awaits full replay and small live-map load.
+            await this.pipeline.ready;
+            if (!this.repository) {
+                this.repository = new LogicalRepository({ store: this.store, pipeline: this.pipeline, clock: this.clock });
+            }
+            await this.repository.init();
+
+            if (!this.gateway) this.gateway = new BookmarkGateway({ chrome: this.chrome });
+            if (!this.importer) this.importer = new BookmarkImporter({ gateway: this.gateway, domain: this.repository });
+            if (!this.sessionService) {
+                this.sessionService = new SessionService({
+                    chrome: this.chrome,
+                    repository: this.repository,
+                    storage: this.chrome.storage?.local,
+                    clock: this.clock
+                });
+            }
+            if (!this.eventBridge) {
+                this.eventBridge = new SessionEventBridge({
+                    repository: this.repository,
+                    // Always pass a closure: SessionService.init() reassigns windowToSession.
+                    getWindowToSession: () => this.sessionService.windowToSession,
+                    sendMessage: message => {
+                        try {
+                            const result = this.chrome.runtime?.sendMessage?.(message);
+                            return result && typeof result.catch === 'function' ? result.catch(() => {}) : Promise.resolve();
+                        } catch {
+                            return Promise.resolve();
+                        }
+                    },
+                    maxPageSize: 200,
+                    chrome: this.chrome
+                });
+            }
+
+            // LiveTabSync receives a forwarder whose provider is replaced once the MRU adapter is
+            // built, avoiding a private-field reassignment or construction order dependency.
+            const mruProvider = { current: this.mru ?? null };
+            const mruHookForwarder = {
+                observeLogicalVisit: (logicalId, windowId) => mruProvider.current?.observeLogicalVisit?.(logicalId, windowId)
+            };
+            if (!this.liveSync) {
+                this.liveSync = new LiveTabSync({
+                    chrome: this.chrome,
+                    repository: this.repository,
+                    getWindowSession: windowId => this.sessionService.getWindowSession(windowId),
+                    sessionService: this.sessionService,
+                    mru: mruHookForwarder
+                });
+            }
+            if (typeof this.sessionService.setLiveSync === 'function') this.sessionService.setLiveSync(this.liveSync);
+            if (typeof this.sessionService.setEventBridge === 'function') this.sessionService.setEventBridge(this.eventBridge);
+
+            if (!this.mru) {
+                const wiringModule = await this.importMruWiring();
+                const dependencies = {
+                    chrome: this.chrome,
+                    repository: this.repository,
+                    liveSync: this.liveSync,
+                    sessionService: this.sessionService,
+                    windowToSessionRef: () => this.sessionService.windowToSession,
+                    getWindowSessionId: windowId => this.sessionService.getWindowSession(windowId),
+                    logger: this.logger
+                };
+                let built = null;
+                try {
+                    built = this.createMruAdapter(wiringModule, dependencies);
+                } catch (error) {
+                    this.logger.warn('InfiniTabs: Failed to construct MRU adapter; using null-safe shim', error);
+                }
+                this.mru = built ?? createFallbackMruAdapter(this.chrome, this.logger);
+            }
+            mruProvider.current = this.mru;
+            this.mruIsFallback = this.mru.fallback === true;
+
+            if (!this.shadowCoordinator) {
+                this.shadowCoordinator = new BookmarkShadowCoordinator({
+                    gateway: this.gateway,
+                    domain: this.repository,
+                    shadowStore: this.repository.store,
+                    settings: shadowSettings,
+                    timers: this.timers,
+                    clock: this.clock
+                });
+            }
+            if (typeof this.sessionService.setBookmarkShadow === 'function') {
+                this.sessionService.setBookmarkShadow(this.shadowCoordinator);
+            }
+
+            await this.sessionService.init();
+            // Legacy migration seam: when the migration lane merges, runLegacyMigration converts
+            // legacy bookmark folder bindings/workspaces before hot-path switches are accepted.
+            // A failure logs a warning and never bricks IndexedDB startup for fresh users.
+            try {
+                const legacyModule = await this.importLegacyMigration();
+                if (legacyModule && typeof legacyModule.runLegacyMigration === 'function') {
+                    // Legacy migration runs after repository/session init and before startup window
+                    // binding and hot-path session switching are served. It receives sessionService
+                    // and updates/mirrors windowToSession through that service itself (no re-init).
+                    await legacyModule.runLegacyMigration({
+                        repository: this.repository,
+                        sessionService: this.sessionService,
+                        chrome: this.chrome,
+                        importer: this.importer,
+                        mru: this.mru,
+                        logger: this.logger
+                    });
+                }
+            } catch (error) {
+                this.logger.warn('[InfiniTabs] Legacy migration deferred:', error);
+            }
+
+            await this.shadowCoordinator.init();
+
+            // Start bridge then live sync synchronously back-to-back to minimize the MV3 event gap.
+            this.eventBridge.start();
+            if (typeof this.liveSync.start === 'function') this.liveSync.start();
+            if (!this.#mruStarted) {
+                try {
+                    await this.mru.start?.();
+                } catch (error) {
+                    this.logger.warn('InfiniTabs: MRU listener startup failed', error);
+                }
+                this.#mruStarted = true;
+            }
+
+            this.logicalSearch = new LogicalSearch({ repository: this.repository });
+            this.#installStorageChangeListener();
+
+            let browserSession = null;
+            const webSessionStorage = this.chrome.storage?.session;
+            if (webSessionStorage && typeof webSessionStorage.get === 'function') {
+                try { browserSession = await webSessionStorage.get('infinitabs.workspaceReady'); } catch { browserSession = null; }
+            }
+            const isStartup = !options.isInstallation && (webSessionStorage ? !browserSession?.['infinitabs.workspaceReady'] : options.isStartup === true);
+            this.#startupRestorePending = this.#shouldRestoreWorkspaceOnStartup({ ...options, isStartup }, stored);
+            if (!this.#startupRestorePending) {
+                await this.#bindAndReconcileWindows();
+            }
+        } catch (error) {
+            await this.#cleanupFailedCore();
+            throw error;
+        }
+    }
+
+    async #cleanupFailedCore() {
+        if (this.#cleaningCore) return;
+        this.#cleaningCore = true;
+        try {
+            if (!this.#injectedServices.has('liveSync')) {
+                try { this.liveSync?.stop?.(); } catch { /* ignore */ }
+            }
+            if (!this.#injectedServices.has('eventBridge')) {
+                try { this.eventBridge?.stop?.(); } catch { /* ignore */ }
+            }
+            if (!this.#injectedServices.has('bookmarkShadow')) {
+                try { await this.shadowCoordinator?.dispose?.(); } catch { /* ignore */ }
+            }
+            if (!this.#injectedServices.has('pipeline')) {
+                try { await this.pipeline?.close?.(); } catch { /* ignore */ }
+            }
+            if (!this.#injectedServices.has('store')) {
+                try { this.store?.close?.(); } catch { /* ignore */ }
+            }
+        } finally {
+            this.#cleaningCore = false;
+        }
+        const clearIfInternal = (key, value) => (!this.#injectedServices.has(key) ? null : value);
+        this.store = clearIfInternal('store', this.store);
+        this.pipeline = clearIfInternal('pipeline', this.pipeline);
+        this.repository = clearIfInternal('repository', this.repository);
+        this.gateway = clearIfInternal('gateway', this.gateway);
+        this.sessionService = clearIfInternal('sessionService', this.sessionService);
+        this.eventBridge = clearIfInternal('eventBridge', this.eventBridge);
+        this.liveSync = clearIfInternal('liveSync', this.liveSync);
+        this.importer = clearIfInternal('importer', this.importer);
+        this.shadowCoordinator = clearIfInternal('bookmarkShadow', this.shadowCoordinator);
+        this.mru = clearIfInternal('mru', this.mru);
+        this.logicalSearch = null;
+        this.#mruStarted = false;
+    }
+
+    #applyPreferences(stored) {
+        if (!stored || typeof stored !== 'object') return;
+        if (stored.reloadOnRestart !== undefined) this.preferences.reloadOnRestart = Boolean(stored.reloadOnRestart);
+        if (stored.nameSessionsWithWords !== undefined) this.preferences.nameSessionsWithWords = Boolean(stored.nameSessionsWithWords);
+        if (stored.selectLastActiveTab !== undefined) this.preferences.selectLastActiveTab = Boolean(stored.selectLastActiveTab);
+        if (stored.maxTabHistory !== undefined) {
+            const parsed = Number.parseInt(stored.maxTabHistory, 10);
+            if (Number.isFinite(parsed) && parsed > 0) this.preferences.maxTabHistory = parsed;
+        }
+    }
+
+    #installStorageChangeListener() {
+        const event = this.chrome.storage?.onChanged;
+        if (!event || typeof event.addListener !== 'function') return;
+        this.#storageChangeHandler = (changes, areaName) => {
+            if (areaName !== 'local' || !changes) return;
+            if (changes.reloadOnRestart) this.preferences.reloadOnRestart = Boolean(changes.reloadOnRestart.newValue);
+            if (changes.nameSessionsWithWords) this.preferences.nameSessionsWithWords = Boolean(changes.nameSessionsWithWords.newValue);
+            if (changes.selectLastActiveTab) this.preferences.selectLastActiveTab = Boolean(changes.selectLastActiveTab.newValue);
+            if (changes.maxTabHistory) {
+                const parsed = Number.parseInt(changes.maxTabHistory.newValue, 10);
+                if (Number.isFinite(parsed) && parsed > 0) this.preferences.maxTabHistory = parsed;
+                for (const history of this.tabHistory.values()) {
+                    if (history.length > this.preferences.maxTabHistory) history.splice(0, history.length - this.preferences.maxTabHistory);
+                }
+            }
+        };
+        event.addListener(this.#storageChangeHandler);
+    }
+
+    #shouldRestoreWorkspaceOnStartup(options, stored) {
+        if (options?.isInstallation) return false;
+        if (options?.isStartup !== true) return false;
+        if (!this.preferences.reloadOnRestart) return false;
+        const lastKnown = stored?.lastKnownWorkspace;
+        if (!lastKnown || !Array.isArray(lastKnown.sessions) || lastKnown.sessions.length === 0) return false;
+        return true;
+    }
+
+    async #restoreStartupWorkspace() {
+        const storage = this.chrome.storage?.local;
+        let lastKnown = null;
+        try {
+            const stored = (await storage?.get?.('lastKnownWorkspace')) ?? {};
+            lastKnown = stored.lastKnownWorkspace ?? null;
+        } catch (error) {
+            this.logger.warn('InfiniTabs: Failed to read lastKnownWorkspace for startup restore', error);
+            return;
+        }
+        if (!lastKnown || !Array.isArray(lastKnown.sessions) || lastKnown.sessions.length === 0) return;
+        try {
+            await this.sessionService.restoreWorkspace(lastKnown);
+        } catch (error) {
+            // Keep startupRestorePending true so the next wake/message retries restoration.
+            this.#startupRestorePending = true;
+            throw error;
+        }
+    }
+
+    async #bindAndReconcileWindows() {
+        const windowsApi = this.chrome.windows;
+        if (!windowsApi || typeof windowsApi.getAll !== 'function') return;
+        let windows = [];
+        try {
+            windows = (await windowsApi.getAll()) ?? [];
+        } catch (error) {
+            this.logger.warn('InfiniTabs: Failed to list windows during startup reconciliation', error);
+            return;
+        }
+        if (!Array.isArray(windows)) return;
+        const sorted = [...windows].sort((left, right) => Number(left?.id) - Number(right?.id));
+        for (const win of sorted) {
+            if (!win || win.id === undefined || win.id === null) continue;
+            let internal = false;
+            try { internal = Boolean(await this.mru.isInternalWindow?.(win)); } catch { internal = false; }
+            if (internal) continue;
+            const windowId = Number(win.id);
+            if (!Number.isSafeInteger(windowId)) continue;
+            const existingSessionId = this.sessionService.getWindowSession(windowId);
+            if (existingSessionId) {
+                const session = await this.repository.getSession(existingSessionId).catch(() => null);
+                if (!session) {
+                    this.logger.warn(`InfiniTabs: Stored binding for window ${windowId} references missing session ${existingSessionId}`);
+                    continue;
+                }
+                try {
+                    await this.liveSync.syncWindowToSession(windowId, existingSessionId, {
+                        excludeNativeTabIds: [...(this.sessionService.protectedBridgeTabIds ?? [])]
+                    });
+                } catch (error) {
+                    this.logger.warn(`[InfiniTabs] Failed to sync live tabs for window ${windowId}`, error);
+                }
+                continue;
+            }
+            try {
+                await this.sessionService.createSession({ name: this.generateSessionName(), windowId });
+            } catch (error) {
+                this.logger.warn(`[InfiniTabs] Failed to bind fresh session for window ${windowId}`, error);
+            }
+        }
+    }
+
+    generateSessionName() {
+        if (!this.preferences.nameSessionsWithWords) return this.clock().toString();
+        if (!Array.isArray(WORD_LIST) || WORD_LIST.length === 0) return this.clock().toString();
+        const words = [];
+        for (let index = 0; index < 6; index += 1) {
+            const word = WORD_LIST[Math.floor(Math.random() * WORD_LIST.length)];
+            words.push(word.charAt(0).toUpperCase() + word.slice(1));
+        }
+        return words.join(' ');
+    }
+
+    // --- Event listener registration glue (called synchronously by background.js at module top) ---
+
+    /**
+     * Registers all MV3 event listeners on this runtime's chrome object. background.js calls this
+     * synchronously during module evaluation so the event that woke a suspended worker is not
+     * missed. The Node regression harness calls the same method on an injected-store runtime.
+     */
+    attachChromeListeners(chromeApi = this.chrome) {
+        if (this.#listenersAttached) return this;
+        this.#listenersAttached = true;
+        const report = (promise, label) => {
+            if (promise && typeof promise.catch === 'function') {
+                promise.catch(error => this.logger.error?.(`[InfiniTabs] ${label} failed`, error));
+            }
+            return promise;
+        };
+        // MV3 wake invariant: chrome.runtime.onMessage is registered synchronously during module
+        // evaluation. The callback performs async work, responds once via sendResponse, and returns
+        // true so Chrome keeps the message channel open until ready()/init() resolves.
+        chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
+            (async () => {
+                try {
+                    const result = await this.handleMessage(message, sender);
+                    sendResponse(result);
+                } catch (error) {
+                    this.logger.error?.('[InfiniTabs] Message handler error', error);
+                    sendResponse({ error: error?.message ?? String(error) });
+                }
+            })();
+            return true;
+        });
+        chromeApi.runtime.onInstalled?.addListener(details => report(this.handleInstalled(details), 'onInstalled'));
+        chromeApi.runtime.onStartup?.addListener(() => report(this.handleStartup(), 'onStartup'));
+        chromeApi.windows?.onCreated?.addListener(window => report(this.handleWindowCreated(window), 'windows.onCreated'));
+        chromeApi.windows?.onRemoved?.addListener(windowId => report(this.handleWindowRemoved(windowId), 'windows.onRemoved'));
+        chromeApi.windows?.onBoundsChanged?.addListener(window => this.handleBoundsChanged(window));
+        chromeApi.tabs?.onCreated?.addListener(tab => report(this.handleTabCreated(tab), 'tabs.onCreated'));
+        chromeApi.tabs?.onRemoved?.addListener((tabId, removeInfo) => this.handleTabRemoved(tabId, removeInfo));
+        chromeApi.tabs?.onActivated?.addListener(activeInfo => report(this.handleTabActivated(activeInfo), 'tabs.onActivated'));
+        return this;
+    }
+
+    // --- Event listener handlers called by background.js registration glue ---
+
+    async handleInstalled(details = {}) {
+        this.logger.log?.('InfiniTabs: Installation event', details?.reason);
+        await this.init({ isInstallation: true, isStartup: false });
+    }
+
+    async handleStartup() {
+        await this.init({ isStartup: true });
+    }
+
+    async handleWindowCreated(window) {
+        if (!window || window.id === undefined || window.id === null) return;
+        if (!this.#initialized) await this.init();
+        let internal = false;
+        try { internal = Boolean(await this.mru.isInternalWindow?.(window)); } catch { internal = false; }
+        if (internal) return;
+        // Replacement windows created by SessionService.restoreWorkspace are bound by the
+        // restore operation itself. Wait until restore settles, then bind only still-unbound
+        // windows so unrelated user windows opened during restoration are not lost.
+        if (this.sessionService?.restoringWorkspace) {
+            await this.#waitForRestoreSettled();
+            if (this.sessionService?.restoringWorkspace) return;
+        }
+        const windowId = Number(window.id);
+        if (!Number.isSafeInteger(windowId)) return;
+        if (this.sessionService.getWindowSession(windowId)) return;
+        const exists = this.chrome.windows?.get
+            ? await this.chrome.windows.get(windowId).catch(() => null)
+            : window;
+        if (!exists) return;
+        try {
+            await this.sessionService.createSession({ name: this.generateSessionName(), windowId });
+        } catch (error) {
+            this.logger.warn(`[InfiniTabs] Failed to bind session for new window ${windowId}`, error);
+        }
+    }
+
+    async #waitForRestoreSettled() {
+        const deadline = Date.now() + 5000;
+        while (this.sessionService?.restoringWorkspace && Date.now() < deadline) {
+            await new Promise(resolve => this.timers.setTimeout(resolve, 10));
+        }
+    }
+
+    async handleWindowRemoved(windowId) {
+        if (!this.#initialized) await this.init();
+        try {
+            if (this.mru.isInternalWindowId?.(Number(windowId))) return;
+            this.tabHistory.delete(Number(windowId));
+            const removedInternal = Boolean(this.mru.windowRemoved?.(windowId));
+            if (removedInternal) return;
+        } catch (error) {
+            this.logger.warn('[InfiniTabs] MRU window removal check failed', error);
+        }
+        await this.sessionService.handleNativeWindowClosed(windowId);
+        const remainingBindings = Object.values(this.sessionService.windowToSession ?? {});
+        if (remainingBindings.length === 0) {
+            if (!this.preferences.reloadOnRestart) {
+                // Clean shutdown clears crash recovery state unless automatic reload is enabled.
+                this.sessionService.lastKnownWorkspace = null;
+                try {
+                    await this.chrome.storage?.local?.set?.({ lastKnownWorkspace: null });
+                } catch { /* Clearing recovery state is best effort during teardown. */ }
+            }
+            return;
+        }
+        if (!this.preferences.reloadOnRestart) {
+            try {
+                await this.sessionService.trackCurrentWorkspace();
+            } catch (error) {
+                this.logger.warn('[InfiniTabs] Failed to track workspace after window close', error);
+            }
+        }
+    }
+
+    handleBoundsChanged(window) {
+        if (!window || this.mru.isInternalWindowId?.(Number(window.id))) return;
+        this.sessionService?.scheduleWorkspaceUpdate?.();
+    }
+
+    async handleTabActivated(activeInfo) {
+        if (!activeInfo || activeInfo.windowId === undefined) return;
+        if (!this.#initialized) await this.init();
+        if (this.mru.isInternalWindowId?.(Number(activeInfo.windowId))) return;
+        const windowId = Number(activeInfo.windowId);
+        const tabId = activeInfo.tabId;
+        if (!Number.isSafeInteger(windowId)) return;
+        let history = this.tabHistory.get(windowId);
+        if (!history) {
+            history = [];
+            this.tabHistory.set(windowId, history);
+        }
+        const existing = history.indexOf(tabId);
+        if (existing !== -1) history.splice(existing, 1);
+        history.push(tabId);
+        if (history.length > this.preferences.maxTabHistory) {
+            history.splice(0, history.length - this.preferences.maxTabHistory);
+        }
+    }
+
+    async handleTabCreated(tab) {
+        if (!tab || tab.id === undefined || tab.id === null) return;
+        if (this.mru.isInternalTab?.(tab)) return;
+        if (!this.#initialized) await this.init();
+        // A user-created ordinary tab in a bridge-only window replaces the temporary workspace
+        // bridge. This is background-specific lifecycle cleanup outside LiveTabSync ownership.
+        if (this.switchingWindows?.has?.(Number(tab.windowId))) return;
+        const windowId = Number(tab.windowId);
+        if (!Number.isSafeInteger(windowId)) return;
+        const tabs = await this.chrome.tabs?.query?.({ windowId }).catch(() => []);
+        if (!Array.isArray(tabs)) return;
+        if (!tabs.some(candidate => !this.mru.isInternalTab?.(candidate))) return;
+        const bridgeIds = tabs.filter(candidate => this.mru.isWorkspaceBridgeTab?.(candidate)).map(candidate => candidate.id);
+        if (bridgeIds.length === 0) return;
+        // Never close the last native tab if the newly created tab disappeared meanwhile.
+        if (tabs.some(candidate => candidate.id === tab.id)) {
+            await this.chrome.tabs.remove(bridgeIds).catch(error => this.logger.warn('[InfiniTabs] Failed to remove workspace bridge', error));
+        }
+    }
+
+    handleTabRemoved(tabId, removeInfo) {
+        if (!removeInfo) return;
+        const windowId = Number(removeInfo.windowId);
+        const history = this.tabHistory.get(windowId);
+        if (!history) return;
+        const index = history.indexOf(tabId);
+        if (index !== -1) history.splice(index, 1);
+    }
+
+    handleStorageChanged(changes, areaName) {
+        this.#storageChangeHandler?.(changes, areaName);
+    }
+
+    // --- Runtime message routing ---
+
+    async handleMessage(message, sender = {}) {
+        if (!message || typeof message !== 'object' || typeof message.type !== 'string') return undefined;
+        const type = message.type;
+        if (type.startsWith('MRU_')) {
+            try {
+                await this.init();
+                return await this.mru.handleMessage(message, sender);
+            } catch (error) {
+                this.logger.error?.('[InfiniTabs] MRU message failed', error);
+                return { error: error.message };
+            }
+        }
+        if (SHADOW_MESSAGE_TYPES.has(type)) {
+            try {
+                await this.init();
+                return await this.#handleShadowMessage(message);
+            } catch (error) {
+                return {
+                    ok: false,
+                    code: error?.code || 'ERROR',
+                    error: error?.message ?? String(error)
+                };
+            }
+        }
+        try {
+            await this.init();
+            return await this.#handleCoreMessage(message, sender);
+        } catch (error) {
+            this.logger.error?.('Message handler error', error);
+            return { error: error?.message ?? String(error) };
+        }
+    }
+
+    async #handleCoreMessage(message, sender) {
+        const type = message.type;
+        if (BRIDGE_QUERY_TYPES.has(type)) {
+            const result = await this.eventBridge.handleMessage(message);
+            return this.#decorateBridgeResult(type, result);
+        }
+        switch (type) {
+            case 'SEARCH_LOGICAL_NODES':
+                return this.logicalSearch.search(message);
+            case 'GET_CURRENT_SESSION_STATE':
+                return { session: await this.#legacySessionState(message.windowId) };
+            case 'GET_SESSION_LIST': {
+                const sessions = await this.repository.listSessions();
+                return { sessions };
+            }
+            case 'SWITCH_SESSION': {
+                const targetSessionId = await this.#resolveSessionId(message.sessionId);
+                await this.sessionService.switchSession(message.windowId, targetSessionId);
+                return { success: true, sessionId: targetSessionId };
+            }
+            case 'RENAME_SESSION': {
+                const sessionId = await this.#resolveSessionId(message.sessionId);
+                const nextName = message.name ?? message.newName;
+                const updated = await this.sessionService.renameSession(sessionId, nextName);
+                return { success: true, sessionId, name: updated?.name ?? nextName };
+            }
+            case 'CREATE_EMPTY_SESSION':
+                return this.#handleCreateEmptySession(message);
+            case 'ADD_NEW_TAB':
+                return this.#handleAddNewTab(message);
+            case 'UNMOUNT_LOGICAL_TAB':
+                return this.#handleUnmountLogicalTab(message);
+            case 'UNMOUNT_ALL_EXCEPT':
+                return this.#handleUnmountAllExcept(message);
+            case 'DELETE_LOGICAL_TAB':
+                return this.#handleDeleteLogicalTab(message);
+            case 'FOCUS_OR_MOUNT_TAB':
+                return this.#handleFocusOrMountTab(message);
+            case 'MOVE_LOGICAL_TABS':
+                return this.#handleMoveLogicalTabs(message);
+            case 'DELETE_LOGICAL_GROUP':
+                return this.#handleDeleteLogicalGroup(message);
+            case 'DELETE_MOUNTED_TABS_IN_GROUP':
+                return this.#handleDeleteMountedTabsInGroup(message);
+            case 'CREATE_LOGICAL_GROUP':
+            case 'CREATE_GROUP':
+                return this.#handleCreateLogicalGroup(message);
+            case 'UPDATE_LOGICAL_GROUP':
+            case 'UPDATE_GROUP_META':
+                return this.#handleUpdateLogicalGroup(message);
+            case 'GET_WORKSPACE_HISTORY':
+                return {
+                    history: clone(this.sessionService.workspaceHistory ?? []),
+                    favorites: clone(this.sessionService.favoriteWorkspaces ?? [])
+                };
+            case 'SAVE_FAVORITE_WORKSPACE': {
+                const favorite = await this.sessionService.saveFavoriteWorkspace(message.name);
+                return { success: true, favorite: clone(favorite) };
+            }
+            case 'RESTORE_WORKSPACE': {
+                const snapshot = await this.#resolveWorkspaceSnapshot(message);
+                if (!snapshot) return { error: 'Snapshot not found' };
+                const result = await this.sessionService.restoreWorkspace(snapshot);
+                return { success: true, result };
+            }
+            case 'CHECK_CRASH_STATUS':
+                return this.#handleCheckCrashStatus();
+            default:
+                return undefined;
+        }
+    }
+
+    #decorateBridgeResult(type, result) {
+        if (!result || typeof result !== 'object') return result;
+        if (type === 'GET_CONTAINER_PAGE' && Array.isArray(result.items)) {
+            return { ...result, items: result.items.map(item => this.#decorateNode(item)) };
+        }
+        if (type === 'GET_LOGICAL_ITEMS' && Array.isArray(result.items)) {
+            return { ...result, items: result.items.map(item => this.#decorateNode(item)) };
+        }
+        return result;
+    }
+
+    #decorateNode(item) {
+        if (!item || typeof item !== 'object') return item;
+        const liveSet = this.repository.liveByLogicalId?.get?.(item.logicalId);
+        const liveTabIds = liveSet ? [...liveSet].filter(id => Number.isInteger(id)).sort((a, b) => a - b) : [];
+        return { ...item, liveTabIds };
+    }
+
+    async #resolveSessionId(sessionId) {
+        if (typeof sessionId === 'string' && sessionId.length > 0) {
+            const existing = await this.repository.getSession(sessionId).catch(() => null);
+            if (existing) return sessionId;
+            // Migration compatibility: an old numeric bookmark-folder ID may arrive from a stale
+            // sidebar page. Resolve it only through shadowContainers, never bookmark folder reads.
+            try {
+                const containers = await this.repository.store.readAll('shadowContainers');
+                const match = containers.find(container => String(container.bookmarkContainerId) === String(sessionId));
+                if (match && await this.repository.getSession(match.containerId)) return match.containerId;
+            } catch { /* fall through */ }
+        }
+        const error = makeCodedError('SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
+        throw error;
+    }
+
+    async #legacySessionState(windowId) {
+        if (windowId === undefined || windowId === null) return null;
+        const sessionId = this.sessionService.getWindowSession(windowId);
+        if (!sessionId) return null;
+        const session = await this.repository.getSession(sessionId);
+        if (!session) return null;
+        // Deprecated compatibility read used only by explicit GET_CURRENT_SESSION_STATE requests
+        // from legacy sidebar revisions during migration. New sidebar code uses GET_SESSION_META,
+        // GET_CONTAINER_PAGE, GET_LOGICAL_ITEMS and LOGICAL_NODES_CHANGED deltas.
+        const logicalTabs = [];
+        const groups = {};
+        const visitedGroups = new Set();
+        const walkContainer = async containerId => {
+            let afterLabel = null;
+            for (;;) {
+                const page = await this.repository.getContainerPage(containerId, { afterLabel, limit: 200 });
+                const items = Array.isArray(page.items) ? page.items : [];
+                for (const item of items) {
+                    if (item.kind === 'group') {
+                        groups[item.logicalId] = {
+                            groupId: item.logicalId,
+                            sessionId,
+                            title: formatGroupTitle(item.name, item.color),
+                            name: item.name,
+                            color: item.color,
+                            indexInSession: logicalTabs.length
+                        };
+                        if (!visitedGroups.has(item.logicalId)) {
+                            visitedGroups.add(item.logicalId);
+                            await walkContainer(item.logicalId);
+                        }
+                    } else {
+                        const liveSet = this.repository.liveByLogicalId?.get?.(item.logicalId);
+                        const parentIsGroup = item.containerId !== sessionId;
+                        logicalTabs.push({
+                            ...clone(item),
+                            groupId: parentIsGroup ? item.containerId : null,
+                            indexInSession: logicalTabs.length,
+                            liveTabIds: liveSet ? [...liveSet].sort((a, b) => a - b) : [],
+                            lastUpdated: item.updatedAt ?? 0
+                        });
+                    }
+                }
+                const last = items[items.length - 1];
+                if (!last || page.hasMoreAfter !== true || !Number.isSafeInteger(last.label) || last.label === afterLabel) break;
+                afterLabel = last.label;
+            }
+        };
+        await walkContainer(sessionId);
+        return {
+            sessionId,
+            name: session.name,
+            windowId: Number(windowId),
+            logicalTabs,
+            groups,
+            lastActiveLogicalTabId: session.lastActiveLogicalId ?? null,
+            lastActiveLogicalId: session.lastActiveLogicalId ?? null
+        };
+    }
+
+    async #resolveWorkspaceSnapshot(message) {
+        if (message.snapshot && typeof message.snapshot === 'object') return message.snapshot;
+        const snapshotId = message.snapshotId;
+        if (snapshotId === undefined || snapshotId === null) return null;
+        const list = message.source === 'favorite'
+            ? this.sessionService.favoriteWorkspaces
+            : this.sessionService.workspaceHistory;
+        return (Array.isArray(list) ? list : []).find(entry => String(entry?.id) === String(snapshotId)) ?? null;
+    }
+
+    async #handleCheckCrashStatus() {
+        const last = this.sessionService.lastKnownWorkspace;
+        if (!last) return { crashed: false };
+        const lastWasTrivial = last.isTrivial !== undefined
+            ? Boolean(last.isTrivial)
+            : await this.sessionService.isWorkspaceTrivial(last);
+        const current = this.sessionService.getCurrentWorkspaceSnapshot();
+        const currentIsTrivial = await this.sessionService.isWorkspaceTrivial(current);
+        if (!lastWasTrivial && currentIsTrivial) return { crashed: true, lastWorkspace: clone(last) };
+        return { crashed: false };
+    }
+
+    async #handleCreateEmptySession(message) {
+        const windowId = message.windowId;
+        const sourceSessionId = await this.#resolveSessionId(message.sourceSessionId);
+        if (this.sessionService.getWindowSession(windowId) !== sourceSessionId) {
+            throw makeCodedError('SOURCE_SESSION_CHANGED', 'The current session has changed. Try again from the sidebar.');
+        }
+        const tabs = (await this.chrome.tabs.query({ windowId })).filter(tab => !this.mru.isInternalTab?.(tab));
+        const ids = tabs.map(tab => tab.id);
+        const confirmed = new Set(Array.isArray(message.confirmedTabIds) ? message.confirmedTabIds : []);
+        if ((message.confirmedTabIds !== undefined || ids.length > 1) && ids.some(id => !confirmed.has(id))) {
+            return { confirmationRequired: ids };
+        }
+        await this.sessionService.saveTabsBeforeUnloading(windowId, sourceSessionId, tabs);
+        if (this.sessionService.getWindowSession(windowId) !== sourceSessionId) {
+            throw makeCodedError('SOURCE_SESSION_CHANGED', 'The current session changed while saving tabs.');
+        }
+        const latestTabs = (await this.chrome.tabs.query({ windowId })).filter(tab => !this.mru.isInternalTab?.(tab));
+        const latestIds = latestTabs.map(tab => tab.id);
+        if (latestIds.length !== ids.length || latestIds.some((id, index) => id !== ids[index])) {
+            throw makeCodedError('TABS_CHANGED', 'The browser tabs changed while saving. Try again.');
+        }
+        const session = await this.sessionService.createSession({ name: this.generateSessionName() });
+        try {
+            await this.sessionService.switchSession(windowId, session.sessionId);
+        } catch (error) {
+            // The freshly created empty session was not bound anywhere; keep history clean by
+            // removing only this just-created unreferenced session.
+            await this.repository.deleteSession(session.sessionId).catch(() => {});
+            await this.eventBridge.notifySessionListChanged().catch(() => {});
+            throw error;
+        }
+        return { success: true, sessionId: session.sessionId, session: clone(session) };
+    }
+
+    async #handleAddNewTab(message) {
+        const windowId = message.windowId;
+        const ctrlKey = Boolean(message.ctrlKey);
+        const activeTabs = await this.chrome.tabs.query({ windowId, active: true });
+        const activeTab = activeTabs.length > 0 ? activeTabs[0] : null;
+        let insertIndex;
+        let groupId;
+        if (activeTab) {
+            if (!ctrlKey) {
+                insertIndex = activeTab.index + 1;
+                groupId = activeTab.groupId !== undefined && activeTab.groupId !== -1 ? activeTab.groupId : undefined;
+            } else if (activeTab.groupId !== undefined && activeTab.groupId !== -1) {
+                const allTabs = await this.chrome.tabs.query({ windowId });
+                let highestIndex = -1;
+                for (const tab of allTabs) {
+                    if (tab.groupId !== activeTab.groupId) continue;
+                    if (tab.index > highestIndex) highestIndex = tab.index;
+                }
+                insertIndex = highestIndex + 1;
+                groupId = activeTab.groupId;
+            }
+        }
+        const createProps = {
+            windowId,
+            url: typeof message.url === 'string' && message.url.length > 0 ? message.url : 'chrome://newtab/',
+            active: true
+        };
+        if (insertIndex !== undefined) createProps.index = insertIndex;
+        const newTab = await this.chrome.tabs.create(createProps);
+        if (groupId !== undefined && newTab?.id !== undefined) {
+            await this.chrome.tabs.group({ tabIds: newTab.id, groupId });
+        }
+        const logicalId = await this.#waitForNativeLogicalMapping(newTab?.id);
+        return { success: true, logicalId, tabId: newTab?.id };
+    }
+
+    async #waitForNativeLogicalMapping(nativeTabId) {
+        if (nativeTabId === undefined || nativeTabId === null) return null;
+        const deadline = Date.now() + 2000;
+        for (;;) {
+            const mapped = this.repository.liveByNativeTabId?.get?.(nativeTabId);
+            if (mapped) return mapped;
+            if (Date.now() > deadline) return null;
+            await new Promise(resolve => this.timers.setTimeout(resolve, 5));
+        }
+    }
+
+    async #handleUnmountLogicalTab(message) {
+        const logicalIds = [message.logicalId];
+        await this.#activatePreviousIfClosingActive(message.windowId, logicalIds);
+        const result = await this.liveSync.unmountLogicalIds(logicalIds);
+        return { success: true, ...result };
+    }
+
+    async #handleUnmountAllExcept(message) {
+        const windowId = message.windowId;
+        const sessionId = this.sessionService.getWindowSession(windowId);
+        if (!sessionId) return { success: true, unmountedIds: [], failedIds: [] };
+        const keep = new Set(Array.isArray(message.logicalIdsToKeep) ? message.logicalIdsToKeep : []);
+        const links = await this.repository.getLiveLinksForWindow(windowId);
+        const toUnmount = [...new Set(links
+            .filter(link => link.sessionId === sessionId && !keep.has(link.logicalId))
+            .map(link => link.logicalId))];
+        if (toUnmount.length === 0) return { success: true, unmountedIds: [], failedIds: [] };
+        const keepLiveExists = links.some(link => link.sessionId === sessionId && keep.has(link.logicalId));
+        if (!keepLiveExists) {
+            // Closing the last native tab destroys the window. Preserve a placeholder when no kept
+            // live tab survives, mirroring the existing sidebar semantics.
+            await this.chrome.tabs.create({ windowId, url: 'about:blank', active: true }).catch(() => null);
+        }
+        await this.#activatePreviousIfClosingActive(windowId, toUnmount);
+        const result = await this.liveSync.unmountLogicalIds(toUnmount);
+        return { success: true, ...result };
+    }
+
+    async #activatePreviousIfClosingActive(windowId, logicalIds) {
+        if (!this.preferences.selectLastActiveTab) return;
+        const ids = new Set(logicalIds);
+        if (ids.size === 0) return;
+        const activeTabs = await this.chrome.tabs.query({ windowId, active: true }).catch(() => []);
+        const activeTab = activeTabs[0];
+        if (!activeTab) return;
+        const activeLogical = this.repository.liveByNativeTabId?.get?.(activeTab.id);
+        if (!activeLogical || !ids.has(activeLogical)) return;
+        const history = this.tabHistory.get(Number(windowId)) ?? [];
+        const closingNativeIds = new Set();
+        for (const logicalId of ids) {
+            const nativeIds = this.repository.liveByLogicalId?.get?.(logicalId);
+            if (nativeIds) for (const nativeId of nativeIds) closingNativeIds.add(nativeId);
+        }
+        for (let index = history.length - 1; index >= 0; index -= 1) {
+            const tabId = history[index];
+            if (closingNativeIds.has(tabId)) continue;
+            const candidate = await this.chrome.tabs.get?.(tabId).catch(() => null);
+            if (candidate && candidate.windowId === windowId) {
+                await this.chrome.tabs.update?.(tabId, { active: true }).catch(() => null);
+                return;
+            }
+        }
+    }
+
+    async #handleFocusOrMountTab(message) {
+        const result = await this.liveSync.focusOrMountLogicalTab(message.windowId, message.logicalId);
+        await this.chrome.windows?.update?.(message.windowId, { focused: true }).catch(() => null);
+        return { success: true, result };
+    }
+
+    async #handleDeleteLogicalTab(message) {
+        const node = await this.repository.getNode(message.logicalId);
+        if (!node || node.kind !== 'tab') return { success: true, logicalId: message.logicalId, deleted: false };
+        const links = await this.repository.getLiveLinksForLogical(node.logicalId);
+        const nativeTabIds = links.map(link => link.nativeTabId);
+        await this.#activatePreviousIfClosingActive(message.windowId, [node.logicalId]);
+        await this.mru.captureLogicalDeletion?.([{
+            logicalId: node.logicalId,
+            title: node.title,
+            url: node.url,
+            sessionId: node.sessionId
+        }]);
+        const receipt = await this.repository.deleteNodes([node.logicalId], { childrenBehavior: 'preserve-in-parent' });
+        if (receipt?.durable) await receipt.durable;
+        if (nativeTabIds.length > 0) {
+            await this.chrome.tabs.remove(nativeTabIds).catch(error => this.logger.warn('[InfiniTabs] Failed to close native tabs for deleted logical tab', error));
+        }
+        return { success: true, logicalId: node.logicalId, deleted: true };
+    }
+
+    async #handleCreateLogicalGroup(message) {
+        const windowId = Number(message.windowId);
+        const sessionId = message.sessionId ?? this.sessionService.getWindowSession(windowId);
+        if (!sessionId) throw makeCodedError('SESSION_NOT_FOUND', `No session bound for window ${message.windowId}`);
+        const containerId = message.containerId ?? sessionId;
+        const receipt = await this.repository.createGroup({
+            sessionId,
+            containerId,
+            name: message.name ?? 'Group',
+            color: message.color ?? 'grey',
+            anchorLogicalId: message.anchorLogicalId ?? null,
+            relation: message.relation ?? 'after'
+        });
+        if (receipt?.materialized) await receipt.materialized;
+        return { success: true, groupId: receipt.value?.logicalId ?? null, group: clone(receipt.value) };
+    }
+
+    async #handleUpdateLogicalGroup(message) {
+        const groupId = message.groupId ?? message.logicalId;
+        const receipt = await this.repository.updateGroupMeta(groupId, {
+            name: message.name,
+            color: message.color
+        });
+        if (receipt?.materialized) await receipt.materialized;
+        return { success: true, groupId, group: clone(receipt.value) };
+    }
+
+    async #handleDeleteLogicalGroup(message) {
+        const windowId = Number(message.windowId);
+        const groupId = message.groupId ?? message.logicalId;
+        const node = await this.repository.getNode(groupId);
+        if (!node || node.kind !== 'group') return { success: true, groupId, deleted: false };
+        const receipt = await this.repository.deleteNodes([groupId], { childrenBehavior: 'preserve-in-parent' });
+        if (receipt?.durable) await receipt.durable;
+        // Ungroup live native members when the logical group disappears so native group feedback
+        // cannot immediately recreate a logical group container for the old native group.
+        try {
+            const nativeGroupLinks = await this.repository.getNativeGroupLinks(windowId);
+            for (const link of nativeGroupLinks.filter(entry => entry.logicalGroupId === groupId)) {
+                const tabs = await this.chrome.tabs.query({ windowId, groupId: link.nativeGroupId }).catch(() => []);
+                const memberIds = (Array.isArray(tabs) ? tabs : []).map(tab => tab.id).filter(id => Number.isInteger(id));
+                if (memberIds.length > 0) await this.chrome.tabs.ungroup?.(memberIds).catch(() => null);
+                await this.repository.deleteNativeGroupLink(windowId, link.nativeGroupId).catch(() => null);
+            }
+        } catch (error) {
+            this.logger.warn('[InfiniTabs] Failed to ungroup native members for deleted logical group', error);
+        }
+        return { success: true, groupId, deleted: true };
+    }
+
+    async #handleDeleteMountedTabsInGroup(message) {
+        const windowId = Number(message.windowId);
+        const groupId = message.groupId ?? message.logicalId;
+        const group = await this.repository.getNode(groupId);
+        if (!group || group.kind !== 'group') return { success: true, groupId, deletedLogicalIds: [] };
+        const sessionId = group.sessionId;
+        const liveLinks = await this.repository.getLiveLinksForWindow(windowId);
+        const liveByLogical = new Map(liveLinks.filter(link => link.sessionId === sessionId).map(link => [link.logicalId, link]));
+        // Walk the group subtree using bounded container pages; only live tab nodes are deleted.
+        const targets = [];
+        const stack = [groupId];
+        const visited = new Set();
+        while (stack.length > 0) {
+            const containerId = stack.pop();
+            if (visited.has(containerId)) continue;
+            visited.add(containerId);
+            let afterLabel = null;
+            for (;;) {
+                const page = await this.repository.getContainerPage(containerId, { afterLabel, limit: 200 });
+                const items = Array.isArray(page.items) ? page.items : [];
+                for (const item of items) {
+                    if (item.kind === 'group') stack.push(item.logicalId);
+                    else if (liveByLogical.has(item.logicalId)) targets.push(item);
+                }
+                const last = items[items.length - 1];
+                if (!last || page.hasMoreAfter !== true || last.label === afterLabel) break;
+                afterLabel = last.label;
+            }
+        }
+        if (targets.length === 0) return { success: true, groupId, deletedLogicalIds: [] };
+        await this.mru.captureLogicalDeletion?.(targets.map(node => ({
+            logicalId: node.logicalId,
+            title: node.title,
+            url: node.url,
+            sessionId: node.sessionId
+        })));
+        const nativeIds = targets.flatMap(node => [...(this.repository.liveByLogicalId?.get?.(node.logicalId) ?? [])]);
+        const receipt = await this.repository.deleteNodes(targets.map(node => node.logicalId), { childrenBehavior: 'preserve-in-parent' });
+        if (receipt?.durable) await receipt.durable;
+        if (nativeIds.length > 0) {
+            await this.chrome.tabs.remove(nativeIds).catch(error => this.logger.warn('[InfiniTabs] Failed to close native tabs in deleted group', error));
+        }
+        return { success: true, groupId, deletedLogicalIds: targets.map(node => node.logicalId) };
+    }
+
+    #enqueueMove(operation) {
+        const run = this.#moveQueue.then(operation, operation);
+        this.#moveQueue = run.catch(() => {});
+        return run;
+    }
+
+    async #resolveMoveTarget(message) {
+        const sessionId = this.sessionService.getWindowSession(message.windowId);
+        if (!sessionId) throw makeCodedError('SESSION_NOT_FOUND', `No session bound for window ${message.windowId}`);
+        const requestedPosition = message.position ?? null;
+        const relation = message.relation ?? (requestedPosition === 'before' ? 'before' : 'after');
+        const explicitContainer = message.targetContainerId ?? message.groupId ?? null;
+        if (explicitContainer) {
+            return {
+                targetContainerId: explicitContainer,
+                position: message.anchorLogicalId
+                    ? { anchorLogicalId: message.anchorLogicalId, relation }
+                    : { endOfContainer: true }
+            };
+        }
+        const targetLogicalId = message.targetLogicalId;
+        if (targetLogicalId === undefined || targetLogicalId === null) {
+            return {
+                targetContainerId: sessionId,
+                position: message.anchorLogicalId
+                    ? { anchorLogicalId: message.anchorLogicalId, relation }
+                    : { endOfContainer: true }
+            };
+        }
+        if (targetLogicalId === sessionId) {
+            return { targetContainerId: sessionId, position: { endOfContainer: true } };
+        }
+        const target = await this.repository.getNode(targetLogicalId);
+        if (!target) throw makeCodedError('NODE_NOT_FOUND', `Move target not found: ${targetLogicalId}`);
+        if (requestedPosition === 'inside' || relation === 'inside') {
+            if (target.kind !== 'group') throw new TypeError('position "inside" requires a group target');
+            return {
+                targetContainerId: target.logicalId,
+                position: message.anchorLogicalId
+                    ? { anchorLogicalId: message.anchorLogicalId, relation: 'after' }
+                    : { endOfContainer: true }
+            };
+        }
+        const normalizedRelation = requestedPosition === 'before' || requestedPosition === 'after'
+            ? requestedPosition
+            : (relation === 'before' ? 'before' : 'after');
+        return {
+            targetContainerId: target.containerId,
+            position: { anchorLogicalId: target.logicalId, relation: normalizedRelation }
+        };
+    }
+
+    async #handleMoveLogicalTabs(message) {
+        return this.#enqueueMove(() => this.#performMoveLogicalTabs(message));
+    }
+
+    async #performMoveLogicalTabs(message) {
+        const windowId = Number(message.windowId);
+        const logicalIds = Array.isArray(message.logicalIds) ? [...message.logicalIds] : [];
+        if (logicalIds.length === 0) return { success: true };
+        const { targetContainerId, position } = await this.#resolveMoveTarget(message);
+        const movingLinks = [];
+        for (const logicalId of logicalIds) {
+            const links = await this.repository.getLiveLinksForLogical(logicalId);
+            for (const link of links) movingLinks.push(link);
+        }
+        // Include live descendants when a group node itself is in the moving selection.
+        for (const logicalId of logicalIds) {
+            const node = await this.repository.getNode(logicalId);
+            if (node?.kind !== 'group') continue;
+            const links = await this.repository.getLiveLogicalIdsForSession(node.sessionId);
+            for (const childLogicalId of links) {
+                const child = await this.repository.getNode(childLogicalId);
+                if (!child) continue;
+                let container = child.containerId;
+                let within = false;
+                const visited = new Set();
+                while (container && !visited.has(container) && visited.size < MAX_GROUP_DEPTH) {
+                    visited.add(container);
+                    if (container === logicalId) { within = true; break; }
+                    const parent = await this.repository.getNode(container);
+                    if (!parent || parent.kind !== 'group') break;
+                    container = parent.containerId;
+                }
+                if (within) {
+                    const childLinks = await this.repository.getLiveLinksForLogical(childLogicalId);
+                    for (const link of childLinks) movingLinks.push(link);
+                }
+            }
+        }
+        const movingTabIds = [...new Set(movingLinks.map(link => link.nativeTabId).filter(id => Number.isInteger(id)))];
+        const ownership = this.liveSync.getOwnership?.();
+        for (const id of movingTabIds) ownership?.add?.(id);
+        try {
+            // The repository move applies logical placement immediately after planning; native
+            // tab order/grouping then follows the same destination without bookmark reloads.
+            await this.repository.moveNodes(logicalIds, targetContainerId, position);
+            await this.#syncNativeTabsAfterMove({
+                windowId,
+                movedLogicalIds: logicalIds,
+                targetContainerId,
+                movingTabIds,
+                movingLinks
+            });
+            return { success: true };
+        } finally {
+            for (const id of movingTabIds) ownership?.delete?.(id);
+        }
+    }
+
+    async #syncNativeTabsAfterMove({ windowId, movedLogicalIds, targetContainerId, movingTabIds, movingLinks }) {
+        if (movingTabIds.length === 0) return;
+        {
+            const linksInWindow = await this.repository.getLiveLinksForWindow(windowId);
+            const liveLogicalIds = [...new Set(linksInWindow.map(link => link.logicalId))];
+            const nodes = [];
+            for (let offset = 0; offset < liveLogicalIds.length; offset += 500) {
+                const chunk = await this.repository.getNodesByIds(liveLogicalIds.slice(offset, offset + 500));
+                nodes.push(...chunk);
+            }
+            const nodeById = new Map(nodes.map(node => [node.logicalId, node]));
+            const sessionId = this.sessionService.getWindowSession(windowId);
+            const pathCache = new Map();
+            const pathFor = async node => {
+                if (!node) return null;
+                if (pathCache.has(node.logicalId)) return pathCache.get(node.logicalId);
+                const chain = [];
+                let current = node;
+                const visited = new Set();
+                while (current && current.kind !== undefined && visited.size < MAX_GROUP_DEPTH) {
+                    visited.add(current.logicalId);
+                    chain.unshift(current.label ?? 0);
+                    if (!current.containerId || current.containerId === current.sessionId) break;
+                    let parent = nodeById.get(current.containerId) ?? pathCache.get(current.containerId) ?? null;
+                    if (!parent) {
+                        try { parent = await this.repository.getNode(current.containerId); } catch { parent = null; }
+                    }
+                    current = parent;
+                }
+                pathCache.set(node.logicalId, chain);
+                return chain;
+            };
+            const desiredLive = [];
+            for (const node of nodes) {
+                if (!node || node.kind !== 'tab') continue;
+                if (sessionId && node.sessionId !== sessionId && !movedLogicalIds.includes(node.logicalId)) continue;
+                const path = await pathFor(node);
+                if (!path) continue;
+                const links = linksInWindow.filter(link => link.logicalId === node.logicalId);
+                for (const link of links) desiredLive.push({ nativeTabId: link.nativeTabId, path });
+            }
+            desiredLive.sort((left, right) => comparePathLabels(left.path, right.path) || left.nativeTabId - right.nativeTabId);
+            const movedNativeSet = new Set(movingTabIds);
+            // Anchor: nearest preceding live native tab before the moved block in desired order.
+            const firstMovedIndex = desiredLive.findIndex(entry => movedNativeSet.has(entry.nativeTabId));
+            const anchorCandidates = firstMovedIndex > 0
+                ? desiredLive.slice(0, firstMovedIndex).filter(entry => !movedNativeSet.has(entry.nativeTabId)).map(entry => entry.nativeTabId).reverse()
+                : [];
+            // Order moved tabs in desired traversal order for each moved logical node.
+            const movedNativeOrder = [];
+            for (const entry of desiredLive) {
+                if (movedNativeSet.has(entry.nativeTabId) && !movedNativeOrder.includes(entry.nativeTabId)) movedNativeOrder.push(entry.nativeTabId);
+            }
+            // Move in reverse so earlier members do not shift later targets.
+            for (let index = movedNativeOrder.length - 1; index >= 0; index -= 1) {
+                const tabId = movedNativeOrder[index];
+                let tab = await this.chrome.tabs.get?.(tabId).catch(() => null);
+                if (!tab || tab.windowId !== windowId) continue;
+                let anchor = null;
+                for (const candidateId of anchorCandidates) {
+                    anchor = await this.chrome.tabs.get?.(candidateId).catch(() => null);
+                    if (anchor && anchor.windowId === windowId) break;
+                    anchor = null;
+                }
+                const targetIndex = anchor
+                    ? anchor.index + (tab.index < anchor.index ? 0 : 1)
+                    : 0;
+                try {
+                    await this.chrome.tabs.move(tabId, { index: targetIndex });
+                } catch (error) {
+                    this.logger.warn('[InfiniTabs] Failed to move native tab', tabId, error);
+                }
+            }
+            // Apply native group membership after positioning, one destination container at a time.
+            const nativeLinks = await this.repository.getNativeGroupLinks(windowId).catch(() => []);
+            const groupNativeByLogical = new Map(nativeLinks.map(link => [link.logicalGroupId, link.nativeGroupId]));
+            const byDestinationContainer = new Map();
+            const movingLinkByNative = new Map(movingLinks.map(entry => [entry.nativeTabId, entry]));
+            const movedNativeSetForGrouping = new Set(movedNativeOrder);
+            for (const tabId of movingTabIds) {
+                if (!movedNativeSetForGrouping.has(tabId)) continue;
+                const link = movingLinkByNative.get(tabId);
+                if (!link) continue;
+                const node = await this.repository.getNode(link.logicalId);
+                if (!node || node.kind !== 'tab') continue;
+                const container = node.containerId;
+                if (!byDestinationContainer.has(container)) byDestinationContainer.set(container, []);
+                byDestinationContainer.get(container).push(tabId);
+            }
+            const sessionIdForGroup = this.sessionService.getWindowSession(windowId);
+            for (const [containerId, tabIds] of byDestinationContainer) {
+                if (tabIds.length === 0) continue;
+                if (containerId === sessionIdForGroup) {
+                    await this.chrome.tabs.ungroup?.(tabIds).catch(error => this.logger.warn('[InfiniTabs] Failed to ungroup moved tabs', error));
+                    continue;
+                }
+                const containerNode = await this.repository.getNode(containerId);
+                if (!containerNode || containerNode.kind !== 'group') continue;
+                let nativeGroupId = groupNativeByLogical.get(containerId) ?? null;
+                if (nativeGroupId !== null) {
+                    const exists = await this.#nativeGroupExists(nativeGroupId);
+                    if (!exists) nativeGroupId = null;
+                }
+                if (nativeGroupId !== null) {
+                    await this.chrome.tabs.group?.({ tabIds, groupId: nativeGroupId }).catch(error => this.logger.warn('[InfiniTabs] Failed to group moved tabs', error));
+                } else {
+                    const result = await this.chrome.tabs.group?.({ tabIds }).catch(error => {
+                        this.logger.warn('[InfiniTabs] Failed to create native group for moved tabs', error);
+                        return null;
+                    });
+                    if (Number.isInteger(result)) {
+                        nativeGroupId = result;
+                        await this.chrome.tabGroups?.update?.(nativeGroupId, { title: containerNode.name, color: containerNode.color }).catch(() => {});
+                        groupNativeByLogical.set(containerId, nativeGroupId);
+                        const linkReceipt = await this.repository.upsertNativeGroupLink({
+                            windowId,
+                            nativeGroupId,
+                            sessionId: containerNode.sessionId,
+                            logicalGroupId: containerId,
+                            updatedAt: this.clock()
+                        });
+                        if (linkReceipt?.materialized) await linkReceipt.materialized;
+                    }
+                }
+            }
+        }
+    }
+
+    async #nativeGroupExists(nativeGroupId) {
+        if (!Number.isInteger(nativeGroupId) || nativeGroupId < 0) return false;
+        if (this.chrome.tabGroups?.get) {
+            const group = await this.chrome.tabGroups.get(nativeGroupId).catch(() => null);
+            return Boolean(group);
+        }
+        return true;
+    }
+
+    // --- Shadow runtime message handlers (exact Section 3.5 envelope) ---
+
+    async #handleShadowMessage(message) {
+        switch (message.type) {
+            case 'GET_BOOKMARK_SHADOW_STATUS':
+                return this.#handleShadowStatus();
+            case 'SET_BOOKMARK_SHADOW_ENABLED':
+                return this.#handleSetShadowEnabled(message);
+            case 'SET_BOOKMARK_SHADOW_SETTINGS':
+                return this.#handleSetShadowSettings(message);
+            case 'FLUSH_BOOKMARK_SHADOW':
+                return this.#handleFlushShadow();
+            case 'LIST_BOOKMARK_RESTORE_SOURCES':
+                return this.#handleListRestoreSources();
+            case 'RESTORE_SESSION_FROM_BOOKMARKS':
+                return this.#handleRestoreSessionFromBookmarks(message);
+            case 'LIST_BOOKMARK_CONFLICTS':
+                return this.#handleListConflicts();
+            case 'RESOLVE_BOOKMARK_CONFLICT':
+                return this.#handleResolveConflict(message);
+            default:
+                throw makeCodedError('UNSUPPORTED_MESSAGE', `Unsupported bookmark shadow message: ${message.type}`);
+        }
+    }
+
+    async #shadowSnapshot() {
+        return {
+            settings: this.shadowCoordinator.getSettings(),
+            status: await this.shadowCoordinator.refreshStatus()
+        };
+    }
+
+    async #handleShadowStatus() {
+        return { ok: true, ...(await this.#shadowSnapshot()) };
+    }
+
+    async #persistShadowSettings() {
+        const settings = this.shadowCoordinator.getSettings();
+        await this.chrome.storage.local.set({ bookmarkShadow: settings });
+        return settings;
+    }
+
+    async #applyShadowSettingsPartial(partial = {}) {
+        const current = this.shadowCoordinator.getSettings();
+        const enabledRequested = partial.enabled;
+        const otherPartial = { ...partial };
+        delete otherPartial.enabled;
+        if (Object.keys(otherPartial).length > 0) {
+            // Apply non-enabled fields first; setSettings mutates _enabled too, so neither branch
+            // may be touched before setEnabled ordering below.
+            this.shadowCoordinator.setSettings(otherPartial);
+        }
+        if (enabledRequested !== undefined) {
+            const nextEnabled = Boolean(enabledRequested);
+            if (nextEnabled !== Boolean(current.enabled)) {
+                await this.shadowCoordinator.setEnabled(nextEnabled);
+            }
+        }
+        return this.#persistShadowSettings();
+    }
+
+    async #handleSetShadowEnabled(message) {
+        if (typeof message.enabled !== 'boolean') throw makeCodedError('INVALID_ARGUMENT', 'enabled must be a boolean');
+        await this.#applyShadowSettingsPartial({ enabled: message.enabled });
+        return { ok: true, ...(await this.#shadowSnapshot()) };
+    }
+
+    #collectShadowSettingsPartial(message) {
+        const partial = {};
+        if (message.settings && typeof message.settings === 'object') Object.assign(partial, message.settings);
+        for (const key of [
+            'enabled', 'quietDelayMs', 'maxDelayMs', 'batchSize',
+            'externalContentImport', 'externalOrderImport', 'externalDeletePolicy',
+            'externalLiveChangePolicy', 'importManualBookmarksInManagedFolders'
+        ]) {
+            if (message[key] !== undefined) partial[key] = message[key];
+        }
+        if (partial.quietDelayMs !== undefined) {
+            const quiet = Number(partial.quietDelayMs);
+            if (!Number.isFinite(quiet)) throw makeCodedError('INVALID_SETTING', 'quietDelayMs must be finite');
+            partial.quietDelayMs = Math.min(MAX_SHADOW_DELAY_MS, Math.max(MIN_SHADOW_DELAY_MS, Math.round(quiet)));
+        }
+        if (partial.maxDelayMs !== undefined) {
+            const max = Number(partial.maxDelayMs);
+            if (!Number.isFinite(max)) throw makeCodedError('INVALID_SETTING', 'maxDelayMs must be finite');
+            partial.maxDelayMs = Math.min(MAX_SHADOW_DELAY_MS, Math.max(MIN_SHADOW_DELAY_MS, Math.round(max)));
+        }
+        if (partial.quietDelayMs !== undefined && partial.maxDelayMs === undefined) {
+            const currentMax = this.shadowCoordinator.getSettings().maxDelayMs;
+            partial.maxDelayMs = Math.max(partial.quietDelayMs, currentMax);
+        } else if (partial.maxDelayMs !== undefined) {
+            const quiet = partial.quietDelayMs ?? this.shadowCoordinator.getSettings().quietDelayMs;
+            if (partial.maxDelayMs < quiet) partial.maxDelayMs = quiet;
+        }
+        return partial;
+    }
+
+    async #handleSetShadowSettings(message) {
+        const partial = this.#collectShadowSettingsPartial(message);
+        await this.#applyShadowSettingsPartial(partial);
+        const status = await this.shadowCoordinator.refreshStatus();
+        if (status.pendingOutboxCount > 0) this.shadowCoordinator.scheduleFlush();
+        return { ok: true, settings: this.shadowCoordinator.getSettings(), status };
+    }
+
+    async #handleFlushShadow() {
+        const result = await this.shadowCoordinator.flushNow();
+        return {
+            ok: true,
+            result: clone(result),
+            settings: this.shadowCoordinator.getSettings(),
+            status: await this.shadowCoordinator.refreshStatus()
+        };
+    }
+
+    async #handleListRestoreSources() {
+        const discovered = await this.importer.discoverRoot();
+        const rootBookmarkId = discovered?.rootId ?? null;
+        if (!rootBookmarkId) return { ok: true, rootBookmarkId: null, sources: [] };
+        const children = await this.gateway.getChildren(rootBookmarkId);
+        const containers = await this.repository.store.readAll('shadowContainers');
+        const mappedByBookmark = new Map();
+        for (const container of containers) {
+            if (container?.bookmarkContainerId && !mappedByBookmark.has(container.bookmarkContainerId)) {
+                mappedByBookmark.set(container.bookmarkContainerId, container.containerId);
+            }
+        }
+        const sources = [];
+        for (const child of children) {
+            if (!child || child.url != null) continue;
+            const folderChildren = await this.gateway.getChildren(child.id);
+            let mappedSessionId = null;
+            const mappedContainerId = mappedByBookmark.get(child.id) ?? null;
+            if (mappedContainerId) {
+                // shadowContainers.containerId is the session UUID for a root session folder,
+                // or a group node's logicalId for a nested group folder. Resolve the owning
+                // session only through repository reads, never bookmark folder titles.
+                const directSession = await this.repository.getSession(mappedContainerId).catch(() => null);
+                if (directSession) mappedSessionId = directSession.sessionId;
+                else {
+                    const groupNode = await this.repository.getNode(mappedContainerId).catch(() => null);
+                    if (groupNode?.sessionId) mappedSessionId = groupNode.sessionId;
+                }
+            }
+            sources.push({
+                bookmarkFolderId: child.id,
+                title: child.title,
+                mappedSessionId,
+                childCount: folderChildren.length
+            });
+        }
+        return { ok: true, rootBookmarkId, sources };
+    }
+
+    async #handleRestoreSessionFromBookmarks(message) {
+        if (message.confirmed !== true) {
+            throw makeCodedError('CONFIRMATION_REQUIRED', 'Restoring a session from bookmarks requires confirmed: true');
+        }
+        const mode = message.mode;
+        const bookmarkFolderId = message.bookmarkFolderId;
+        if (typeof bookmarkFolderId !== 'string' || bookmarkFolderId.length === 0) {
+            throw makeCodedError('INVALID_ARGUMENT', 'bookmarkFolderId must be a non-empty string');
+        }
+        let result;
+        let sessionIds;
+        if (mode === 'new-session') {
+            const discovered = await this.importer.discoverRoot();
+            if (!discovered?.rootId) throw makeCodedError('ROOT_NOT_FOUND', 'InfiniTabs Sessions bookmark root was not found');
+            const imported = await this.importer.importInitialFromBookmarks({
+                rootBookmarkId: discovered.rootId,
+                sessionFolderIds: [bookmarkFolderId],
+                forceNewSession: true,
+                allowTakeover: false
+            });
+            const importedList = Array.isArray(imported) ? imported : [];
+            if (importedList.length === 0) {
+                throw makeCodedError('BOOKMARK_FOLDER_NOT_FOUND', `Bookmark session folder not found: ${bookmarkFolderId}`);
+            }
+            const first = importedList[0];
+            result = { sessionId: first?.sessionId ?? null, imported: importedList };
+            sessionIds = importedList.map(entry => entry?.sessionId).filter(Boolean);
+        } else if (mode === 'replace-session') {
+            const sessionId = await this.#resolveSessionId(message.sessionId);
+            result = await this.importer.restoreSession({
+                sessionId,
+                bookmarkFolderId,
+                confirmed: true,
+                allowTakeover: false
+            });
+            sessionIds = [result?.sessionId ?? sessionId].filter(Boolean);
+        } else {
+            throw makeCodedError('INVALID_MODE', `Unsupported restore mode: ${String(mode)}`);
+        }
+        // Restore never auto-navigates live tabs; refresh the sidebar session list only.
+        await this.eventBridge.notifySessionListChanged();
+        const snapshot = await this.#shadowSnapshot();
+        return {
+            ok: true,
+            result,
+            sessionIds,
+            ...snapshot
+        };
+    }
+
+    async #handleListConflicts() {
+        const rows = await this.repository.store.readAll('shadowConflicts');
+        const conflicts = (Array.isArray(rows) ? rows : [])
+            .filter(row => row && row.status === 'pending')
+            .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0));
+        return { ok: true, conflicts };
+    }
+
+    async #handleResolveConflict(message) {
+        if (typeof message.conflictId !== 'string' || message.conflictId.length === 0) {
+            throw makeCodedError('INVALID_ARGUMENT', 'conflictId must be a non-empty string');
+        }
+        if (typeof message.choice !== 'string' || message.choice.length === 0) {
+            throw makeCodedError('INVALID_ARGUMENT', 'choice must be a non-empty string');
+        }
+        if (message.choice === 'delete-logical' && message.confirmed === true) {
+            // Capture MRU deletion recovery before the coordinator removes the logical node. Session
+            // folder conflicts delete a session and capture skips non-tab conflicts below.
+            const conflict = await this.repository.store.read('shadowConflicts', message.conflictId);
+            if (conflict && conflict.type !== 'session-folder' && conflict.logicalId) {
+                const node = await this.repository.getNode(conflict.logicalId);
+                if (node && node.kind === 'tab') {
+                    await this.mru.captureLogicalDeletion?.([{
+                        logicalId: node.logicalId,
+                        title: node.title,
+                        url: node.url,
+                        sessionId: node.sessionId
+                    }]);
+                }
+            }
+        }
+        const result = await this.shadowCoordinator.resolveConflict(message.conflictId, message.choice, {
+            confirmed: message.confirmed === true
+        });
+        const snapshot = await this.#shadowSnapshot();
+        return { ok: true, result, ...snapshot };
+    }
+}
+
+export default BackgroundRuntime;
