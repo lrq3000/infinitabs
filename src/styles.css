@@ -388,10 +388,14 @@ body.dark-mode .top-level-tab.active {
 /* Bounded virtual list: fixed logical row height keeps offset math O(1) per visible window while preserving row visuals. */
 :root {
   --logical-row-height: 32px;
+  /* Row paint coordinates include this padding inside the virtual spacer so scroll math and painted rows agree. */
+  --tabs-list-padding-y: 10px;
 }
 
 .virtual-tabs-viewport {
   position: relative;
+  /* Padding is owned by the virtual spacer/windowTop coordinates; keep the scroll container's padding at zero. */
+  padding: 0;
 }
 
 .virtual-tabs-spacer {

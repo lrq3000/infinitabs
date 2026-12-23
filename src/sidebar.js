@@ -1,5 +1,4 @@
 // sidebar.js
-import { parseGroupTitle } from './utils.js';
 import { MruClient, MruView } from './mru/view.js';
 import { TabRow } from './ui/tab-row.js';
 import { TabDisplaySettings } from './ui/tab-display-settings.js';
@@ -52,7 +51,6 @@ let currentWindowId = null;
 let isDarkMode = false;
 let currentMatches = [];
 let currentMatchIndex = -1;
-let lastScrolledActiveId = null;
 let showLiveOnly = false;
 let recentActive = false;
 let mruAvailable = true;
@@ -231,6 +229,8 @@ async function init() {
 async function buildSessionView() {
     // Dynamic import keeps the pure view module out of legacy VM harnesses that evaluate sidebar.js without imports.
     const { SidebarSessionView } = await import('./sidebar-session-view.js');
+    const rootStyles = typeof getComputedStyle === 'function' ? getComputedStyle(document.documentElement) : null;
+    const listPaddingY = Number.parseFloat(rootStyles?.getPropertyValue('--tabs-list-padding-y') ?? '') || 10;
     tabsRenderer = new VirtualTabsRenderer({
         document,
         viewport: tabsContainer,
@@ -247,11 +247,15 @@ async function buildSessionView() {
         maxCachedItems: 2000,
         overscan: 20,
         rowHeight: 32,
+        listPaddingTop: listPaddingY,
+        listPaddingBottom: listPaddingY,
         onMetaUpdated: meta => onSessionMetaUpdated(meta),
         onSearchUpdated: () => onServerSearchUpdated(),
         onError: error => console.warn('[InfiniTabs] Sidebar view error:', error?.message ?? error)
     });
     tabsRenderer.view = view;
+    // Isolated Chromium tests inject a transport; expose read-only view diagnostics only under that seam.
+    if (globalThis.__INFINITABS_SIDEBAR_TRANSPORT__) globalThis.__sidebarTestView = view;
     view.setLiveOnly(showLiveOnly);
 
     // Scroll rendering is throttled to at most one rAF per frame; cursor page loads are initiated by the view.
@@ -327,19 +331,27 @@ function renderSessionsList(sessions) {
     }
 }
 
+function extractSessionSummaries(response) {
+    if (Array.isArray(response)) return response;
+    if (Array.isArray(response?.sessions)) return response.sessions;
+    return null;
+}
+
 async function loadSessionsList() {
     let response = await sendSidebarMessage({ type: 'GET_SESSIONS_LIST' }).catch((err) => {
         console.error('Failed to get session list', err);
         return null;
     });
-    if (!response || !Array.isArray(response.sessions)) {
+    let sessions = extractSessionSummaries(response);
+    if (!sessions) {
         // Transitional compatibility while a background worker only implements the legacy name.
         response = await sendSidebarMessage({ type: 'GET_SESSION_LIST' }).catch((err) => {
             console.error('Failed to get session list', err);
             return null;
         });
+        sessions = extractSessionSummaries(response) ?? [];
     }
-    renderSessionsList(normalizeSessionSummaries(response?.sessions));
+    renderSessionsList(normalizeSessionSummaries(sessions));
 }
 
 function updateSessionSelectorForCurrentSession() {
@@ -377,7 +389,6 @@ function onSessionMetaUpdated(meta) {
 
 async function refreshCurrentSession({ sessionId = null } = {}) {
     if (!view) return;
-    lastScrolledActiveId = null;
     const meta = await view.loadInitial(sessionId ? { sessionId } : {});
     syncCurrentSessionMeta(meta ?? view.getMeta());
     if (!meta) {
@@ -390,10 +401,7 @@ async function refreshCurrentSession({ sessionId = null } = {}) {
     }
     const activeId = view.getActiveLogicalId();
     if (activeId) {
-        lastScrolledActiveId = activeId;
-        requestAnimationFrame(() => {
-            void revealLogicalIdRow(activeId, { contextRows: 2, block: 'start', expandCollapsed: false });
-        });
+        void revealLogicalIdRow(activeId, { contextRows: 2, block: 'start', expandCollapsed: false });
     }
 }
 
@@ -632,13 +640,10 @@ function onMessage(message, sender, sendResponse) {
         if (!summary.handled) return;
         if (message.sessionMeta) syncCurrentSessionMeta(view.getMeta());
         if (summary.activeChanged && summary.activeLogicalId) {
-            lastScrolledActiveId = summary.activeLogicalId;
             if (ignoreNextAutoScroll) {
                 ignoreNextAutoScroll = false;
             } else {
-                requestAnimationFrame(() => {
-                    void revealLogicalIdRow(summary.activeLogicalId, { contextRows: 2, block: 'start', expandCollapsed: false });
-                });
+                void revealLogicalIdRow(summary.activeLogicalId, { contextRows: 2, block: 'start', expandCollapsed: false });
             }
         }
         // Passive search refresh follows repository updates without stealing scroll position.
@@ -673,6 +678,12 @@ function onMessage(message, sender, sendResponse) {
                 }
             });
             syncCurrentSessionMeta(view.getMeta());
+        } else if (message.sessionMeta === null) {
+            // Explicit unbound notification clears the sidebar instead of retaining the previous session's rows.
+            view.clearSession();
+            currentSession = null;
+            sessionSelector.value = '';
+            if (searchInput.value) performSearch({ navigate: false });
         }
         return;
     }
@@ -724,6 +735,20 @@ function clearSearch() {
     input.focus();
 }
 
+// Virtual rows are recycled while scrolling, so search matches keep logical IDs (and positions) instead of
+// long-lived DOM element references; elements are resolved from the currently rendered rows at navigation time.
+let activeSearchMatchLogicalId = null;
+
+function resolveSearchMatchElement(match) {
+    if (!match) return null;
+    if (match.logicalId && typeof tabsContainer.querySelector === 'function') {
+        const escaped = String(match.logicalId).replace(/["\\]/g, '\\$&');
+        const found = tabsContainer.querySelector(`.tab-item[data-id="${escaped}"]`);
+        if (found) return found;
+    }
+    return match.element ?? null;
+}
+
 function performSearch({ navigate = true } = {}) {
     const query = searchInput.value;
 
@@ -732,6 +757,7 @@ function performSearch({ navigate = true } = {}) {
 
     currentMatches = [];
     currentMatchIndex = -1;
+    activeSearchMatchLogicalId = null;
 
     const tabItems = tabsContainer.querySelectorAll('.tab-item');
     tabItems.forEach(el => {
@@ -743,7 +769,7 @@ function performSearch({ navigate = true } = {}) {
     const terms = parseSearchQuery(query);
     if (terms.length === 0) return;
 
-    tabItems.forEach(el => {
+    tabItems.forEach((el, index) => {
         const title = el.querySelector('.tab-title').textContent.toLowerCase();
         const url = el.title.toLowerCase(); // Render sets title attribute to URL
 
@@ -768,7 +794,11 @@ function performSearch({ navigate = true } = {}) {
 
         if (matches) {
             el.classList.add('search-match');
-            currentMatches.push(el);
+            const logicalId = el.dataset?.id ?? null;
+            const match = { logicalId, index };
+            // Only test doubles without a logical id need an element fallback; real virtual rows resolve by id.
+            if (!logicalId) match.element = el;
+            currentMatches.push(match);
         }
     });
 
@@ -782,9 +812,11 @@ function navigateSearch(direction) {
     if (recentActive) return recentView?.advanceSelection(direction);
     if (currentMatches.length === 0) return;
 
-    // Clear active style on current
+    // Clear active style on current (resolve the currently rendered element; the row may have been recycled)
     if (currentMatchIndex !== -1 && currentMatches[currentMatchIndex]) {
-        currentMatches[currentMatchIndex].classList.remove('active-match');
+        const previous = currentMatches[currentMatchIndex];
+        resolveSearchMatchElement(previous)?.classList.remove('active-match');
+        if (previous.logicalId && activeSearchMatchLogicalId === previous.logicalId) activeSearchMatchLogicalId = null;
     }
 
     currentMatchIndex += direction;
@@ -793,7 +825,16 @@ function navigateSearch(direction) {
     if (currentMatchIndex >= currentMatches.length) currentMatchIndex = 0;
     if (currentMatchIndex < 0) currentMatchIndex = currentMatches.length - 1;
 
-    const activeEl = currentMatches[currentMatchIndex];
+    const activeMatch = currentMatches[currentMatchIndex];
+    activeSearchMatchLogicalId = activeMatch.logicalId ?? null;
+    const activeEl = resolveSearchMatchElement(activeMatch);
+    if (!activeEl) {
+        // The matching row is outside the rendered virtual slice: reveal it via a bounded anchor page.
+        if (activeSearchMatchLogicalId && typeof requestSearchMatchReveal === 'function') {
+            requestSearchMatchReveal(activeSearchMatchLogicalId);
+        }
+        return;
+    }
     activeEl.classList.add('active-match');
     scrollElementIntoViewWithContext(activeEl);  // prefer this over: `activeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });`
 }
@@ -802,6 +843,26 @@ function scrollToActiveTab() {
     const activeId = view?.getActiveLogicalId() ?? view?.getMeta()?.lastActiveLogicalId ?? null;
     if (!activeId) return;
     void revealLogicalIdRow(activeId, { contextRows: 0, block: 'center', expandCollapsed: true });
+}
+
+/** Reveals a search match whose logical row was outside the rendered virtual slice (bounded anchor page). */
+async function requestSearchMatchReveal(logicalId) {
+    if (!view || !logicalId) return;
+    await revealLogicalIdRow(logicalId, { contextRows: 2, block: 'start', expandCollapsed: true });
+    const element = view.getRowElement(logicalId);
+    if (element) {
+        element.classList.add('active-match');
+        scrollElementIntoViewWithContext(element);
+    }
+}
+
+/** Clears local visible-row search highlight before server-backed result navigation owns the active marker. */
+function clearLocalSearchMatchHighlight() {
+    activeSearchMatchLogicalId = null;
+    currentMatchIndex = -1;
+    for (const element of tabsContainer.querySelectorAll?.('.tab-item.active-match') ?? []) {
+        element.classList.remove('active-match');
+    }
 }
 
 function onKeyDown(e) {
@@ -824,7 +885,6 @@ function onShowLiveOnlyToggle() {
 
     if (view) {
         view.setLiveOnly(showLiveOnly);
-        view.refreshRendering();
 
         // After either toggle direction, the visible tab set changes and the active live
         // tab can drift out of view. Reuse the existing locator behavior so users keep
@@ -841,10 +901,7 @@ async function syncMruFilter() {
         if (context.liveOnly !== showLiveOnly) {
             showLiveOnly = context.liveOnly;
             showLiveOnlyBtn.classList.toggle('active', showLiveOnly);
-            if (view) {
-                view.setLiveOnly(showLiveOnly);
-                view.refreshRendering();
-            }
+            if (view) view.setLiveOnly(showLiveOnly);
         }
     } catch (error) { console.warn('MRU filter unavailable:', error.message); }
 }
@@ -933,6 +990,7 @@ async function navigateSearchWithView(direction) {
         }
         const match = serverMatches[serverMatchIndex];
         if (match?.logicalId) {
+            clearLocalSearchMatchHighlight();
             view.setSearchActiveLogicalId(match.logicalId);
             await revealLogicalIdRow(match.logicalId, { contextRows: 2, block: 'start', expandCollapsed: true });
             return;
@@ -1098,12 +1156,15 @@ class VirtualTabsRenderer {
         // Existing query highlight semantics remain a visible-row overlay driven by the user's query.
         const localQuery = searchInput?.value ?? '';
         const localMatch = Boolean(localQuery) && nodeMatchesSearchQuery(descriptor.node, localQuery);
-        const wasServerActive = Boolean(entry.lastDescriptor?.searchActiveMatch);
         const searchMatch = Boolean(descriptor.searchMatch) || localMatch;
+        const activeMatch = Boolean(descriptor.searchActiveMatch)
+            || (Boolean(activeSearchMatchLogicalId) && descriptor.logicalId === activeSearchMatchLogicalId);
+        const wasActiveMatch = Boolean(entry.lastActiveMatch);
         element.classList.toggle('search-match', searchMatch);
-        if (descriptor.searchActiveMatch) element.classList.add('active-match');
-        else if (wasServerActive) element.classList.remove('active-match');
+        if (activeMatch) element.classList.add('active-match');
+        else if (wasActiveMatch) element.classList.remove('active-match');
         element.classList.toggle('keyboard-cursor', Boolean(descriptor.keyboardCursor));
+        entry.lastActiveMatch = activeMatch;
         entry.lastDescriptor = descriptor;
     }
 
