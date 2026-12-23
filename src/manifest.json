@@ -11,7 +11,8 @@
     "storage",
     "sidePanel",
     "favicon",
-    "tabGroups"
+    "tabGroups",
+    "unlimitedStorage"
   ],
   "background": {
     "service_worker": "background.js",
