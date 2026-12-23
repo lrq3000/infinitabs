@@ -1,0 +1,656 @@
+"""Real Chromium verification for LogicalRepository, live placement persistence, strict journal checkpoint, and replay.
+
+The script serves the working tree over loopback HTTP and opens isolated IndexedDB database names in a disposable
+persistent Chromium profile under %TEMP%\\opencode. It exercises concurrent label operations on real IndexedDB,
+terminates a module worker immediately after a strict journal commit and before materialization, replays the
+journal with a fresh repository instance, and verifies that hot operations over a large preloaded container use
+bounded page queries instead of container scans.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import tempfile
+import time
+import traceback
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import parse_qs, urlparse
+
+from playwright.sync_api import sync_playwright
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TEMP_OPENCODE = Path(tempfile.gettempdir()) / "opencode"
+
+
+WORKER_SCRIPT = r"""
+import { LogicalStore } from '/src/core/logical-store.js';
+import { MutationPipeline } from '/src/core/mutation-pipeline.js';
+import { LogicalRepository } from '/src/core/logical-repository.js';
+
+(async () => {
+    const databaseName = __DB_NAME_JSON__;
+    const store = new LogicalStore({ databaseName });
+    let blockMaterialization = false;
+    const originalRunTransaction = store.runTransaction.bind(store);
+    store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
+        const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+        // Journal transactions target opJournal/meta; the domain materialization transaction targets nodes/exportOutbox.
+        if (blockMaterialization && mode === 'readwrite' && names.includes('nodes') && names.includes('exportOutbox')) {
+            postMessage({ type: 'materialization-blocked' });
+            await new Promise(() => {});
+        }
+        return originalRunTransaction(storeNames, mode, scopeFn, options);
+    };
+    const pipeline = new MutationPipeline({ store, maxBatchSize: 64, strictByDefault: true });
+    let counter = 0;
+    const repo = new LogicalRepository({
+        store,
+        pipeline,
+        createUuid: () => `worker-${++counter}`,
+        clock: () => 1700000000000 + counter
+    });
+    await repo.init();
+    const sessionReceipt = await repo.createSession({ name: 'Worker Session' });
+    await sessionReceipt.materialized;
+    const tabReceipt = await repo.createTab({
+        sessionId: sessionReceipt.value.sessionId,
+        containerId: sessionReceipt.value.sessionId,
+        url: 'https://before.test/',
+        title: 'Before checkpoint'
+    });
+    await tabReceipt.materialized;
+    const attachReceipt = await repo.attachLive({
+        nativeTabId: 404,
+        windowId: 1,
+        groupId: -1,
+        url: 'https://before.test/',
+        title: 'Before checkpoint',
+        index: 0
+    }, tabReceipt.value.logicalId);
+    await attachReceipt.materialized;
+
+    blockMaterialization = true;
+    const checkpoint = await repo.updateTabMetadata(tabReceipt.value.logicalId, {
+        url: 'https://after-checkpoint.test/',
+        title: 'After checkpoint'
+    });
+    await checkpoint.durable;
+    postMessage({
+        type: 'journal-committed',
+        seq: checkpoint.seq,
+        sessionId: sessionReceipt.value.sessionId,
+        logicalId: tabReceipt.value.logicalId,
+        nativeTabId: 404,
+        strictDurabilitySupported: store.strictDurabilitySupported,
+        pipelineHealth: pipeline.getHealth()
+    });
+    // Stay alive without resolving materialization; the parent terminates this worker.
+    await new Promise(() => {});
+})().catch(error => {
+    postMessage({ type: 'error', message: String((error && error.stack) || error) });
+});
+"""
+
+
+class RepositoryHarnessHandler(SimpleHTTPRequestHandler):
+    """Static file handler plus harness page and parameterized module worker script."""
+
+    def log_message(self, fmt, *args):  # noqa: A003 - keep test output quiet
+        return
+
+    def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler API
+        parsed = urlparse(self.path)
+        if parsed.path == "/harness.html":
+            body = (
+                "<!doctype html><html><head><meta charset='utf-8'><title>InfiniTabs repository harness</title></head>"
+                "<body><script>window.__harnessReady = true;</script></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed.path == "/verify-logical-repository-worker.js":
+            database_name = parse_qs(parsed.query).get("db", [""])[0]
+            body = WORKER_SCRIPT.replace("__DB_NAME_JSON__", json.dumps(database_name)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        return super().do_GET()
+
+
+def find_chromium_executable(explicit=None):
+    """Resolve the installed Chromium executable, preferring the pinned ms-playwright chromium-1243 layout."""
+    if explicit:
+        path = Path(explicit)
+        if not path.exists():
+            raise FileNotFoundError(f"Chromium executable not found: {path}")
+        return str(path)
+    env_path = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
+    if env_path and Path(env_path).exists():
+        return env_path
+    local_app_data = Path(os.environ.get("LOCALAPPDATA", ""))
+    direct_candidates = [
+        local_app_data / "ms-playwright" / "chromium-1243" / "chrome-win64" / "chrome.exe",
+        local_app_data / "ms-playwright" / "chromium-1243" / "chrome-win" / "chrome.exe",
+        local_app_data / "ms-playwright" / "chromium-1243" / "chrome-linux" / "chrome",
+        local_app_data / "ms-playwright" / "chromium-1243" / "chrome-linux64" / "chrome",
+    ]
+    for candidate in direct_candidates:
+        if candidate.exists():
+            return str(candidate)
+    candidates = []
+    for root in (local_app_data / "ms-playwright", TEMP_OPENCODE / "pr40-playwright"):
+        if not root.exists():
+            continue
+        for pattern in ("chromium-*/chrome-win64/chrome.exe", "chromium-*/chrome-win/chrome.exe", "chromium-*/chrome-linux/chrome", "chromium-*/chrome-linux64/chrome"):
+            candidates.extend(root.glob(pattern))
+    if candidates:
+        candidates.sort(key=lambda path: str(path))
+        return str(candidates[-1])
+    return None
+
+
+def run_concurrent_flow(page, database_name):
+    return page.evaluate(
+        """async ({ databaseName }) => {
+            const { LogicalStore } = await import('/src/core/logical-store.js');
+            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
+            const { LogicalRepository } = await import('/src/core/logical-repository.js');
+            const store = new LogicalStore({ databaseName });
+            const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
+            let counter = 0;
+            const repo = new LogicalRepository({
+                store,
+                pipeline,
+                cacheSize: 32,
+                createUuid: () => `conc-${++counter}`,
+                clock: () => 1700000000000 + counter
+            });
+            await repo.init();
+            const sessionReceipt = await repo.createSession({ name: 'Concurrent Session' });
+            await sessionReceipt.materialized;
+            const sessionId = sessionReceipt.value.sessionId;
+            const anchorReceipt = await repo.createTab({
+                sessionId, containerId: sessionId, url: 'https://anchor.test/', title: 'Anchor'
+            });
+            await anchorReceipt.materialized;
+            const anchorLogicalId = anchorReceipt.value.logicalId;
+            const existing = [];
+            for (let index = 0; index < 8; index += 1) {
+                const receipt = await repo.createTab({
+                    sessionId,
+                    containerId: sessionId,
+                    url: `https://existing-${index}.test/`,
+                    title: `Existing ${index}`
+                });
+                await receipt.materialized;
+                existing.push(receipt.value);
+            }
+            const operations = [];
+            for (let index = 0; index < 30; index += 1) {
+                operations.push(repo.createTab({
+                    sessionId,
+                    containerId: sessionId,
+                    url: `https://mid-${index}.test/`,
+                    title: `Mid ${index}`,
+                    anchorLogicalId,
+                    relation: 'after'
+                }));
+            }
+            for (let index = 0; index < 20; index += 1) {
+                operations.push(repo.updateTabMetadata(existing[index % existing.length].logicalId, {
+                    url: `https://existing-updated-${index}.test/`,
+                    title: `Existing updated ${index}`
+                }));
+            }
+            const receipts = await Promise.all(operations);
+            await Promise.all(receipts.map(receipt => receipt.materialized));
+            const storedNodes = await store.readAll('nodes');
+            const rootNodes = storedNodes.filter(node => node.containerId === sessionId)
+                .sort((left, right) => left.label - right.label);
+            const labels = rootNodes.map(node => node.label);
+            const labelSet = new Set(labels);
+            const outbox = await store.readAll('exportOutbox');
+            const outboxSeqs = outbox.map(row => row.seq);
+            const metaLastOutboxSeq = await store.read('meta', 'lastOutboxSeq');
+            const session = await repo.getSession(sessionId);
+            const receiptSeqs = receipts.map(receipt => receipt.seq);
+            await pipeline.close();
+            store.close();
+            return {
+                receiptCount: receipts.length,
+                receiptSeqsStrictlyIncreasing: receiptSeqs.every((seq, index) => index === 0 || seq > receiptSeqs[index - 1]),
+                rootCount: rootNodes.length,
+                allLabelsPositiveSafeIntegers: labels.every(label => Number.isSafeInteger(label) && label > 0),
+                uniqueLabels: labelSet.size === labels.length,
+                uniqueOutboxSeqs: new Set(outboxSeqs).size === outboxSeqs.length,
+                metaLastOutboxSeq: metaLastOutboxSeq ? metaLastOutboxSeq.value : null,
+                maxOutboxSeq: outboxSeqs.length > 0 ? Math.max(...outboxSeqs) : 0,
+                outboxCount: outbox.length,
+                sessionRootItemCount: session.rootItemCount,
+                sessionLogicalTabCount: session.logicalTabCount,
+                anchorIsFirst: rootNodes[0] ? rootNodes[0].logicalId === anchorLogicalId : false
+            };
+        }""",
+        {"databaseName": database_name},
+    )
+
+
+def verify_concurrent_flow(result):
+    assert result["receiptCount"] == 50, result
+    assert result["receiptSeqsStrictlyIncreasing"], result
+    assert result["rootCount"] == 39, result
+    assert result["allLabelsPositiveSafeIntegers"], result
+    assert result["uniqueLabels"], result
+    assert result["uniqueOutboxSeqs"], result
+    assert result["metaLastOutboxSeq"] == result["maxOutboxSeq"], result
+    assert result["sessionRootItemCount"] == 39, result
+    assert result["sessionLogicalTabCount"] == 39, result
+    assert result["anchorIsFirst"], result
+
+
+def run_worker_termination_flow(page, database_name, base_url):
+    result = page.evaluate(
+        """async ({ databaseName, baseUrl }) => {
+            const worker = new Worker(`${baseUrl}/verify-logical-repository-worker.js?db=${encodeURIComponent(databaseName)}`, { type: 'module' });
+            const messages = [];
+            const waiters = [];
+            let errorMessage = null;
+            worker.onmessage = event => {
+                messages.push(event.data);
+                if (event.data && event.data.type === 'error') errorMessage = event.data.message;
+                for (const waiter of [...waiters]) {
+                    if (waiter.predicate(messages)) {
+                        waiters.splice(waiters.indexOf(waiter), 1);
+                        waiter.resolve(messages);
+                    }
+                }
+            };
+            worker.onerror = event => {
+                errorMessage = `worker error: ${event.message || 'unknown'}`;
+            };
+            const waitForMessages = predicate => new Promise((resolve, reject) => {
+                if (predicate(messages)) return resolve(messages);
+                const timer = setTimeout(() => reject(new Error(`Timed out waiting for worker messages: ${JSON.stringify(messages)} ${errorMessage || ''}`)), 15000);
+                waiters.push({
+                    predicate: snapshot => {
+                        if (errorMessage) {
+                            clearTimeout(timer);
+                            reject(new Error(errorMessage));
+                            return true;
+                        }
+                        const ready = predicate(snapshot);
+                        if (ready) clearTimeout(timer);
+                        return ready;
+                    },
+                    resolve: snapshot => {
+                        clearTimeout(timer);
+                        resolve(snapshot);
+                    }
+                });
+            });
+            await waitForMessages(snapshot => snapshot.some(message => message.type === 'journal-committed')
+                && snapshot.some(message => message.type === 'materialization-blocked'));
+            const committed = messages.find(message => message.type === 'journal-committed');
+            const blocked = messages.find(message => message.type === 'materialization-blocked');
+            worker.terminate();
+
+            const { LogicalStore } = await import('/src/core/logical-store.js');
+            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
+            const { LogicalRepository } = await import('/src/core/logical-repository.js');
+            const inspectionStore = new LogicalStore({ databaseName });
+            await inspectionStore.open();
+            const journalBeforeReplay = await inspectionStore.readAll('opJournal');
+            const nodeBeforeReplay = await inspectionStore.read('nodes', committed.logicalId);
+            const linkBeforeReplay = await inspectionStore.read('liveLinks', committed.nativeTabId);
+            const outboxBeforeReplay = await inspectionStore.read('exportOutbox', committed.logicalId);
+            inspectionStore.close();
+
+            const freshStore = new LogicalStore({ databaseName });
+            const freshPipeline = new MutationPipeline({ store: freshStore, maxBatchSize: 64 });
+            let counter = 0;
+            const freshRepo = new LogicalRepository({
+                store: freshStore,
+                pipeline: freshPipeline,
+                createUuid: () => `fresh-${++counter}`,
+                clock: () => 1700000010000 + counter
+            });
+            await freshRepo.init();
+            const replayedNode = await freshStore.read('nodes', committed.logicalId);
+            const replayedLink = await freshStore.read('liveLinks', committed.nativeTabId);
+            const replayedOutbox = await freshStore.read('exportOutbox', committed.logicalId);
+            const journalAfterReplay = await freshStore.readAll('opJournal');
+            const session = await freshRepo.getSession(committed.sessionId);
+            const cachedNode = await freshRepo.getNode(committed.logicalId);
+            await freshPipeline.close();
+            freshStore.close();
+            return {
+                committed,
+                blocked,
+                journalRowsBeforeReplay: journalBeforeReplay.length,
+                journalRowBeforeReplay: journalBeforeReplay[0] || null,
+                nodeBeforeReplay,
+                linkBeforeReplay,
+                outboxBeforeReplay,
+                replayedNode,
+                replayedLink,
+                replayedOutbox,
+                journalAfterReplay: journalAfterReplay.length,
+                session,
+                cachedNode
+            };
+        }""",
+        {"databaseName": database_name, "baseUrl": base_url},
+    )
+    return result
+
+
+def verify_worker_termination_flow(result):
+    assert result["journalRowsBeforeReplay"] == 1, result
+    assert result["journalRowBeforeReplay"]["kind"] == "write-set", result
+    assert result["blocked"]["type"] == "materialization-blocked", result
+    assert result["committed"]["type"] == "journal-committed", result
+    assert result["committed"]["strictDurabilitySupported"] is True, result
+    assert result["committed"]["pipelineHealth"]["strictDurabilityRequests"] >= 1, result
+    # The worker died after the journal commit, so the main tables still hold the pre-checkpoint metadata.
+    assert result["nodeBeforeReplay"]["title"] == "Before checkpoint", result
+    assert result["nodeBeforeReplay"]["url"] == "https://before.test/", result
+    assert result["linkBeforeReplay"]["lastPersistedTitle"] == "Before checkpoint", result
+    assert result["linkBeforeReplay"]["lastPersistedUrl"] == "https://before.test/", result
+    assert result["outboxBeforeReplay"]["revision"] == 1, result
+    # Fresh repository initialization replays the durable write set atomically.
+    assert result["replayedNode"]["title"] == "After checkpoint", result
+    assert result["replayedNode"]["url"] == "https://after-checkpoint.test/", result
+    assert result["replayedNode"]["revision"] == 2, result
+    assert result["replayedLink"]["lastPersistedTitle"] == "After checkpoint", result
+    assert result["replayedLink"]["lastPersistedUrl"] == "https://after-checkpoint.test/", result
+    assert result["replayedOutbox"]["dirtyContent"] is True, result
+    assert result["replayedOutbox"]["dirtyPosition"] is True, result
+    assert result["replayedOutbox"]["revision"] == 2, result
+    assert result["journalAfterReplay"] == 0, result
+    assert result["session"]["name"] == "Worker Session", result
+    assert result["cachedNode"]["title"] == "After checkpoint", result
+
+
+def run_large_container_flow(page, database_name):
+    return page.evaluate(
+        """async ({ databaseName }) => {
+            const { LogicalStore } = await import('/src/core/logical-store.js');
+            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
+            const { LogicalRepository } = await import('/src/core/logical-repository.js');
+            const store = new LogicalStore({ databaseName });
+            const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
+            let counter = 0;
+            const repo = new LogicalRepository({
+                store,
+                pipeline,
+                cacheSize: 32,
+                createUuid: () => `large-${++counter}`,
+                clock: () => 1700000020000 + counter
+            });
+            await repo.init();
+            const sessionReceipt = await repo.createSession({ name: 'Large Preloaded' });
+            await sessionReceipt.materialized;
+            const sessionId = sessionReceipt.value.sessionId;
+            const total = 4000;
+            const labelFor = index => (index + 1) * 1000;
+            for (let offset = 0; offset < total; offset += 500) {
+                await store.runTransaction(['nodes'], 'readwrite', tx => {
+                    for (let index = offset; index < Math.min(total, offset + 500); index += 1) {
+                        tx.put('nodes', {
+                            logicalId: `preload-${index}`,
+                            sessionId,
+                            kind: 'tab',
+                            containerId: sessionId,
+                            label: labelFor(index),
+                            revision: 1,
+                            url: `https://preloaded.test/${index}`,
+                            title: `Preloaded ${index}`,
+                            createdAt: 1,
+                            updatedAt: 1
+                        });
+                    }
+                });
+            }
+            await store.runTransaction(['sessions'], 'readwrite', tx => {
+                tx.put('sessions', {
+                    ...sessionReceipt.value,
+                    rootItemCount: total,
+                    logicalTabCount: total
+                });
+            });
+            await repo.reloadCacheFromStore();
+
+            const queryStats = [];
+            let readAllCalls = 0;
+            const originalQuery = store.queryContainerPage.bind(store);
+            store.queryContainerPage = async (containerId, options = {}) => {
+                const pageResult = await originalQuery(containerId, options);
+                queryStats.push({
+                    containerId,
+                    limit: options.limit ?? 100,
+                    itemCount: pageResult.items.length,
+                    hasMoreBefore: pageResult.hasMoreBefore,
+                    hasMoreAfter: pageResult.hasMoreAfter
+                });
+                return pageResult;
+            };
+            const originalReadAll = store.readAll.bind(store);
+            store.readAll = async name => {
+                readAllCalls += 1;
+                return originalReadAll(name);
+            };
+
+            const middle = 2000;
+            const anchorId = `preload-${middle}`;
+            const anchorLabelBefore = labelFor(middle);
+            const createdReceipt = await repo.createTab({
+                sessionId,
+                containerId: sessionId,
+                url: 'https://created-anchor.test/',
+                title: 'Created after anchor',
+                anchorLogicalId: anchorId,
+                relation: 'after'
+            });
+            await createdReceipt.materialized;
+            const appendedReceipt = await repo.createTab({
+                sessionId,
+                containerId: sessionId,
+                url: 'https://created-end.test/',
+                title: 'Created at end'
+            });
+            await appendedReceipt.materialized;
+            const movedReceipt = await repo.moveNodes(['preload-10'], sessionId, {
+                anchorLogicalId: anchorId,
+                relation: 'after'
+            });
+            await movedReceipt.materialized;
+            const updatedReceipt = await repo.updateTabMetadata(anchorId, {
+                url: 'https://preloaded-updated.test/',
+                title: 'Preloaded updated'
+            });
+            await updatedReceipt.materialized;
+            const pageResult = await repo.getContainerPage(sessionId, { afterLabel: anchorLabelBefore, limit: 25 });
+            const firstItem = await repo.getFirstContainerItem(sessionId);
+            const adjacent = await repo.getAdjacentInContainer(sessionId, anchorLabelBefore, 'next');
+            await repo.materializePending();
+            const readAllCallsDuringOperations = readAllCalls;
+            store.readAll = originalReadAll;
+
+            const nodesAfter = await store.readAll('nodes');
+            const rootNodes = nodesAfter.filter(node => node.containerId === sessionId).sort((left, right) => left.label - right.label);
+            const labels = rootNodes.map(node => node.label);
+            const anchorIndex = rootNodes.findIndex(node => node.logicalId === anchorId);
+            const lastNode = rootNodes[rootNodes.length - 1];
+            const page = {
+                containerId: pageResult.containerId,
+                itemCount: pageResult.items.length,
+                childCount: pageResult.childCount,
+                limits: queryStats.map(stat => stat.limit),
+                maxItemCount: queryStats.reduce((max, stat) => Math.max(max, stat.itemCount), 0),
+                anyPageExceededLimit: queryStats.some(stat => stat.itemCount > stat.limit),
+                anyPageExceeded101: queryStats.some(stat => stat.itemCount > 101),
+                queryCallCount: queryStats.length,
+                readAllCalls: readAllCallsDuringOperations,
+                rootItemCount: rootNodes.length,
+                expectedRootItemCount: total + 2,
+                firstItemMatchesFirst: firstItem ? firstItem.logicalId === rootNodes[0].logicalId : false,
+                adjacentMatchesNext: adjacent && anchorIndex >= 0
+                    ? adjacent.logicalId === rootNodes[anchorIndex + 1]?.logicalId
+                    : false,
+                labelsUnique: new Set(labels).size === labels.length,
+                labelsPositiveSafe: labels.every(label => Number.isSafeInteger(label) && label > 0),
+                sessionRootItemCount: (await repo.getSession(sessionId)).rootItemCount,
+                sessionLogicalTabCount: (await repo.getSession(sessionId)).logicalTabCount,
+                createdAfterAnchorOrder: rootNodes.findIndex(node => node.logicalId === createdReceipt.value.logicalId)
+                    < rootNodes.findIndex(node => node.logicalId === `preload-${middle + 1}`),
+                appendedIsLastBeforeMoves: lastNode ? lastNode.logicalId === appendedReceipt.value.logicalId : false
+            };
+            await pipeline.close();
+            store.close();
+            return page;
+        }""",
+        {"databaseName": database_name},
+    )
+
+
+def verify_large_container_flow(result):
+    assert result["readAllCalls"] == 0, result
+    assert result["anyPageExceededLimit"] is False, result
+    assert result["anyPageExceeded101"] is False, result
+    assert result["maxItemCount"] <= 25, result
+    assert result["queryCallCount"] <= 12, result
+    assert result["itemCount"] == 25, result
+    assert result["childCount"] == 4002, result
+    assert result["rootItemCount"] == 4002, result
+    assert result["sessionRootItemCount"] == 4002, result
+    assert result["sessionLogicalTabCount"] == 4002, result
+    assert result["labelsUnique"], result
+    assert result["labelsPositiveSafe"], result
+    assert result["firstItemMatchesFirst"], result
+    assert result["adjacentMatchesNext"], result
+    assert result["createdAfterAnchorOrder"], result
+    assert result["appendedIsLastBeforeMoves"], result
+
+
+def write_evidence(artifacts_dir, evidence):
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    path = artifacts_dir / "verify_logical_repository.json"
+    path.write_text(json.dumps(evidence, indent=2, sort_keys=True), encoding="utf-8")
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--artifacts-dir", default=None, help="Directory for evidence JSON (defaults under %%TEMP%%/opencode)")
+    parser.add_argument("--browser-executable", default=None, help="Explicit Chromium executable path")
+    parser.add_argument("--keep-profile", action="store_true", help="Retain the disposable persistent profile directory")
+    args = parser.parse_args()
+
+    TEMP_OPENCODE.mkdir(parents=True, exist_ok=True)
+    stamp = f"{int(time.time())}-{os.getpid()}"
+    artifacts_dir = Path(args.artifacts_dir) if args.artifacts_dir else TEMP_OPENCODE / f"verify-logical-repository-{stamp}"
+    profile_dir = Path(tempfile.mkdtemp(prefix=f"verify-logical-repo-{stamp}-", dir=str(TEMP_OPENCODE)))
+    database_suffix = f"{stamp}-{os.urandom(3).hex()}"
+    database_names = {
+        "concurrent": f"it-logical-concurrent-{database_suffix}",
+        "worker": f"it-logical-worker-{database_suffix}",
+        "large": f"it-logical-large-{database_suffix}",
+    }
+    executable = find_chromium_executable(args.browser_executable)
+    evidence = {
+        "script": str(Path(__file__).resolve()),
+        "startedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "profileDir": str(profile_dir),
+        "artifactsDir": str(artifacts_dir),
+        "databaseNames": database_names,
+        "browserExecutable": executable,
+        "flows": {},
+    }
+    handler = partial(RepositoryHarnessHandler, directory=str(REPO_ROOT))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    server_thread = Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+
+    started = time.monotonic()
+    profile_cleaned = False
+    page_logs = []
+    try:
+        with sync_playwright() as playwright:
+            launch_kwargs = {"headless": True, "viewport": {"width": 1280, "height": 900}}
+            if executable:
+                launch_kwargs["executable_path"] = executable
+            context = playwright.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
+            try:
+                page = context.new_page()
+                page.on("console", lambda message: page_logs.append({"type": message.type, "text": message.text}))
+                page.on("pageerror", lambda error: page_logs.append({"type": "pageerror", "text": str(error)}))
+                page.goto(f"{base_url}/harness.html", wait_until="load")
+                evidence["userAgent"] = page.evaluate("navigator.userAgent")
+
+                flow_started = time.monotonic()
+                concurrent_result = run_concurrent_flow(page, database_names["concurrent"])
+                verify_concurrent_flow(concurrent_result)
+                evidence["flows"]["concurrentLabelOperations"] = {
+                    "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
+                    "result": concurrent_result,
+                }
+
+                flow_started = time.monotonic()
+                worker_result = run_worker_termination_flow(page, database_names["worker"], base_url)
+                verify_worker_termination_flow(worker_result)
+                evidence["flows"]["workerTerminationReplay"] = {
+                    "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
+                    "result": worker_result,
+                }
+
+                flow_started = time.monotonic()
+                large_result = run_large_container_flow(page, database_names["large"])
+                verify_large_container_flow(large_result)
+                evidence["flows"]["largePreloadedContainer"] = {
+                    "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
+                    "result": large_result,
+                }
+            finally:
+                context.close()
+    except Exception:
+        evidence["error"] = traceback.format_exc()
+        evidence["pageLogs"] = page_logs
+        evidence["durationMs"] = round((time.monotonic() - started) * 1000, 2)
+        artifact_path = write_evidence(artifacts_dir, evidence)
+        print(f"FAILED; evidence written to {artifact_path}")
+        raise
+    finally:
+        server.shutdown()
+        server.server_close()
+        if not args.keep_profile:
+            try:
+                shutil.rmtree(profile_dir)
+                profile_cleaned = True
+            except OSError as error:
+                evidence["profileCleanupError"] = str(error)
+        evidence["profileCleaned"] = profile_cleaned
+
+    evidence["pageLogs"] = page_logs
+    evidence["durationMs"] = round((time.monotonic() - started) * 1000, 2)
+    evidence["status"] = "passed"
+    artifact_path = write_evidence(artifacts_dir, evidence)
+    print("PASS: real Chromium LogicalRepository concurrent labels, strict journal worker termination replay, large-container bounded queries")
+    print(f"Evidence: {artifact_path}")
+    print(f"Profile: {profile_dir} (cleaned={profile_cleaned}, kept={args.keep_profile})")
+
+
+if __name__ == "__main__":
+    main()
