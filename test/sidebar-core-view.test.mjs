@@ -732,6 +732,18 @@ test('search debounces 200 ms, cancels stale tokens, sends bounded cursor messag
     const searchUpdates = [];
     view.onSearchUpdated = payload => searchUpdates.push(payload);
     view.setLiveOnly(true);
+    // Live Only search still renders the matching row once it has a live attachment.
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED',
+        windowId: 11,
+        sessionId: 'session-1',
+        upserts: [],
+        moved: [],
+        deleted: [],
+        liveChanges: [{ logicalId: 'tab-1', liveTabIds: [501], revision: 2 }],
+        activeLogicalId: null,
+        sessionMeta: null
+    });
     assert.equal(view.setSearch('alpha') >= 1, true);
     await timers.advance(100);
     view.setSearch('alpha beta');

@@ -134,9 +134,14 @@ export class SidebarSessionView {
             : DEFAULT_ROW_HEIGHT;
         this.searchDebounceMs = Number.isFinite(Number(searchDebounceMs)) ? Math.max(0, Number(searchDebounceMs)) : DEFAULT_SEARCH_DEBOUNCE_MS;
         this.refreshDelayMs = Number.isFinite(Number(refreshDelayMs)) ? Math.max(0, Number(refreshDelayMs)) : DEFAULT_REFRESH_DELAY_MS;
-        const timerApi = timers ?? { setTimeout, clearTimeout };
-        this.setTimeoutFn = timerApi.setTimeout.bind(timerApi);
-        this.clearTimeoutFn = timerApi.clearTimeout.bind(timerApi);
+        if (timers) {
+            this.setTimeoutFn = timers.setTimeout.bind(timers);
+            this.clearTimeoutFn = timers.clearTimeout.bind(timers);
+        } else {
+            // Arrow wrappers preserve the Window receiver required by Chromium's setTimeout/clearTimeout.
+            this.setTimeoutFn = (callback, delay) => setTimeout(callback, delay);
+            this.clearTimeoutFn = handle => clearTimeout(handle);
+        }
         this.onSearchUpdated = onSearchUpdated;
         this.onMetaUpdated = onMetaUpdated;
         this.onError = onError;
@@ -211,6 +216,28 @@ export class SidebarSessionView {
 
     getRowElement(logicalId) {
         return typeof this.renderer?.getElement === 'function' ? this.renderer.getElement(logicalId) : null;
+    }
+
+    /** Returns the last loaded NodeRecord for a logical id without making the cache externally mutable. */
+    getLoadedNode(logicalId) {
+        return this.rowsByLogicalId.get(logicalId) ?? null;
+    }
+
+    getRootContainerId() { return this.rootContainerId; }
+
+    /** True when a loaded node is inside one or more collapsed group containers. */
+    isLogicalIdCollapsed(logicalId) {
+        if (!this.rootContainerId || !logicalId) return false;
+        let node = this.rowsByLogicalId.get(logicalId);
+        let guard = 0;
+        while (node && guard < 32) {
+            guard += 1;
+            const containerId = node.containerId;
+            if (!containerId || containerId === this.rootContainerId) return false;
+            if (this.collapsedGroups.has(containerId)) return true;
+            node = this.rowsByLogicalId.get(containerId);
+        }
+        return false;
     }
 
     setLiveOnly(liveOnly) {
@@ -916,9 +943,6 @@ export class SidebarSessionView {
     }
 
     #estimateTotalRows() {
-        if (this.searchState.active) {
-            return this.searchState.results.length + (this.searchState.nextCursor ? this.pageSize : 0);
-        }
         const root = this.containers.get(this.rootContainerId);
         if (!root) return 0;
         if (this.liveOnly) return this.#flattenRootRows().length;
@@ -970,42 +994,6 @@ export class SidebarSessionView {
         return root.childCount + extra;
     }
 
-    #buildSearchRows() {
-        const rows = [];
-        for (const node of this.searchState.results) {
-            if (!node) continue;
-            if (node.kind === 'group') {
-                const display = groupDisplay(node);
-                rows.push({
-                    logicalId: node.logicalId,
-                    kind: 'group',
-                    node,
-                    containerId: node.containerId,
-                    groupColor: display.color,
-                    displayName: display.name,
-                    collapsed: false,
-                    indented: false,
-                    depth: 0
-                });
-            } else {
-                const groupNode = node.containerId && node.containerId !== this.rootContainerId
-                    ? this.rowsByLogicalId.get(node.containerId)
-                    : null;
-                const color = groupNode?.kind === 'group' ? groupDisplay(groupNode).color : null;
-                rows.push({
-                    logicalId: node.logicalId,
-                    kind: 'tab',
-                    node,
-                    containerId: node.containerId,
-                    groupColor: color,
-                    indented: Boolean(color),
-                    depth: color ? 1 : 0
-                });
-            }
-        }
-        return rows;
-    }
-
     #makeRowDescriptor(row, overrides = {}) {
         const logicalId = row.logicalId;
         const isTab = row.kind === 'tab';
@@ -1044,9 +1032,10 @@ export class SidebarSessionView {
         const viewport = this.#getViewport();
         const scrollTop = Math.max(0, Number(viewport.scrollTop) || 0);
         const height = Math.max(0, Number(viewport.height) || 0);
+        // Search stays a highlight overlay on the bounded tree viewport so every loaded row remains selectable.
         const searchMode = this.searchState.active;
-        const allRows = searchMode ? this.#buildSearchRows() : this.#flattenRootRows();
-        const baseRow = searchMode ? 0 : this.rootWindowStartRow;
+        const allRows = this.#flattenRootRows();
+        const baseRow = this.rootWindowStartRow;
         const estimatedTotalRows = Math.max(allRows.length === 0 ? 0 : baseRow + allRows.length, this.#estimateTotalRows());
         const firstVisible = Math.floor(scrollTop / this.rowHeight);
         const lastVisible = Math.max(firstVisible, Math.ceil((scrollTop + height) / this.rowHeight) - 1);
@@ -1082,7 +1071,6 @@ export class SidebarSessionView {
     }
 
     #rowShouldBeRendered(rowBase) {
-        if (this.searchState.active) return false;
         if (this.lastRenderedRange.endRow < this.lastRenderedRange.startRow) return false;
         // Search flattened rows for a bounded lookup; loaded rows are bounded by cache cap.
         const allRows = this.#flattenRootRows();
@@ -1112,12 +1100,7 @@ export class SidebarSessionView {
         const rendered = this.lastRenderedRows.find(row => row.logicalId === logicalId);
         if (!rendered) return 0;
         // Recompute fresh descriptor from current model; search results may provide the node when tree cache lacks it.
-        let baseRow = null;
-        if (this.searchState.active) {
-            baseRow = this.#buildSearchRows().find(row => row.logicalId === logicalId);
-        } else {
-            baseRow = this.#flattenRootRows().find(row => row.logicalId === logicalId);
-        }
+        const baseRow = this.#flattenRootRows().find(row => row.logicalId === logicalId);
         if (!baseRow) return 0;
         const descriptor = this.#makeRowDescriptor(baseRow, overrides);
         const updated = { ...rendered, ...descriptor, logicalId };
@@ -1137,12 +1120,12 @@ export class SidebarSessionView {
             : { startRow: 0, endRow: -1 };
         let message = emptyMessage;
         if (message === null) {
-            if (this.searchState.active && this.searchState.query) message = 'No matches';
-            else if (!this.sessionId) message = 'No session active for this window. Select one above.';
+            if (!this.sessionId) message = 'No session active for this window. Select one above.';
             else message = 'Empty Session';
         }
         this.renderer.renderWindow({
             rows: plan.rows,
+            totalRows: plan.totalRows,
             totalHeight,
             windowTop: plan.windowTop,
             emptyMessage: plan.rows.length === 0 ? message : null,
@@ -1170,12 +1153,7 @@ export class SidebarSessionView {
             this._viewportOverride = null;
         }
         const plan = this.#computeRenderPlan();
-        const searchMode = this.searchState.active;
-        if (searchMode) {
-            if (plan.lastVisible + this.overscan >= plan.allRows.length && this.searchState.nextCursor && !this.searchState.loading) {
-                void this.loadMoreSearchResults();
-            }
-        } else {
+        {
             const root = this.containers.get(this.rootContainerId);
             if (root && root.loaded) {
                 const loadedStart = this.rootWindowStartRow;
@@ -1679,10 +1657,10 @@ export class SidebarSessionView {
     /** Ensures a loaded logical row is inside the rendered virtual window, scrolling the viewport if needed. */
     revealLoadedLogicalId(logicalId) {
         if (!this.lastRenderedRows.some(row => row.logicalId === logicalId)) {
-            const allRows = this.searchState.active ? this.#buildSearchRows() : this.#flattenRootRows();
+            const allRows = this.#flattenRootRows();
             const index = allRows.findIndex(row => row.logicalId === logicalId);
             if (index === -1) return false;
-            const absoluteRow = (this.searchState.active ? 0 : this.rootWindowStartRow) + index;
+            const absoluteRow = this.rootWindowStartRow + index;
             const targetScroll = Math.max(0, absoluteRow * this.rowHeight - this.rowHeight);
             if (typeof this.renderer?.setScrollTop === 'function') this.renderer.setScrollTop(targetScroll);
             this.#renderWindow({ force: true });
@@ -1696,7 +1674,7 @@ export class SidebarSessionView {
      */
     async revealLogicalId(logicalId, { expandGroups = true } = {}) {
         if (!this.sessionId || !logicalId) return false;
-        if (this.isLogicalIdLoaded(logicalId) && !this.searchState.active) {
+        if (this.isLogicalIdLoaded(logicalId)) {
             if (this.revealLoadedLogicalId(logicalId)) {
                 const row = this.#flattenRootRows().find(candidate => candidate.logicalId === logicalId);
                 if (row && this.collapsedGroups.has(row.containerId)) {
@@ -1706,14 +1684,10 @@ export class SidebarSessionView {
                 return true;
             }
         }
-        if (this.searchState.active) {
-            // Leaving search restores the tree page before revealing the target match.
-            this.searchState = { query: '', active: false, results: [], resultIds: new Set(), nextCursor: null, loading: false, activeLogicalId: null };
-            this.searchToken += 1;
-        }
         const chain = [];
-        let currentId = logicalId;
-        let currentNode = this.rowsByLogicalId.get(logicalId) ?? null;
+        let currentNode = this.rowsByLogicalId.get(logicalId)
+            ?? this.searchState.results.find(node => node.logicalId === logicalId)
+            ?? null;
         if (!currentNode) {
             try {
                 const response = await this.sendMessage({ type: 'GET_LOGICAL_ITEMS', logicalIds: [logicalId] });

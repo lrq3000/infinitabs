@@ -385,6 +385,58 @@ body.dark-mode .top-level-tab.active {
   padding: 10px 0;
 }
 
+/* Bounded virtual list: fixed logical row height keeps offset math O(1) per visible window while preserving row visuals. */
+:root {
+  --logical-row-height: 32px;
+}
+
+.virtual-tabs-viewport {
+  position: relative;
+}
+
+.virtual-tabs-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.virtual-tabs-window {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  will-change: transform;
+}
+
+.virtual-tabs-window .tab-item,
+.virtual-tabs-window .group-header {
+  height: var(--logical-row-height);
+  min-height: var(--logical-row-height);
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.virtual-tabs-window .group-header {
+  margin-top: 0;
+}
+
+.virtual-tabs-window .tab-detailed {
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+.virtual-tabs-window .tab-detailed .tab-text {
+  gap: 1px;
+}
+
+.tabs-empty-state {
+  padding: 10px;
+  color: #888;
+}
+
+.tabs-empty-state[hidden] {
+  display: none;
+}
+
 .tab-item {
   display: flex;
   align-items: center;
