@@ -1,0 +1,1575 @@
+// Native live-tab synchronization for the InfiniTabs logical core.
+// This module owns Chrome tabs/tabGroups listeners, small runtime live maps, reference-counted programmatic
+// ownership, per-tab import serialization, per-window move serialization, pending mount tokens, and strict
+// unmount checkpoints. It never reads or writes bookmarks; persistent state changes go only through
+// LogicalRepository methods (and therefore through MutationPipeline write sets).
+
+import { resolveNativePlacement } from './live-placement.js';
+
+const extensionInternalUrlPattern = /^chrome-extension:\/\/[^/]+\/(?:mru|bridge)[^/]*\.html(?:[?#]|$)/i;
+
+const getTabUrl = tab => {
+    if (tab && typeof tab.pendingUrl === 'string' && tab.pendingUrl.length > 0) return tab.pendingUrl;
+    if (tab && typeof tab.url === 'string') return tab.url;
+    return '';
+};
+
+const getExtensionUrl = (chrome, relativePath) => {
+    try {
+        const value = chrome?.runtime?.getURL?.(relativePath);
+        return typeof value === 'string' && value.length > 0 ? value : null;
+    } catch {
+        return null;
+    }
+};
+
+const isWorkspaceBridgeUrl = (url, chrome) => {
+    if (typeof url !== 'string' || url.length === 0) return false;
+    const bridgeUrl = getExtensionUrl(chrome, 'mru/popup.html?bridge=workspace');
+    const withoutHash = url.split('#', 1)[0];
+    if (bridgeUrl && withoutHash === bridgeUrl) return true;
+    return /^chrome-extension:\/\/[^/]+\/mru\/popup\.html\?(?:[^#]*&)?bridge=workspace(?:&|$)/i.test(withoutHash);
+};
+
+/**
+ * Default internal-tab classifier. Extension-owned MRU/popup pages and workspace bridge tab URLs must never
+ * become logical records or live placement neighbors. Tests and callers may pass a stricter predicate.
+ */
+export function defaultIsInternalTab(tab, chrome = null) {
+    if (!tab || typeof tab !== 'object') return true;
+    if (tab.internal === true || tab.isInternal === true || tab.internalTab === true || tab.ignored === true) return true;
+    const candidates = [tab.url, tab.pendingUrl].filter(candidate => typeof candidate === 'string' && candidate.length > 0);
+    if (candidates.length === 0) return false;
+    const mruPrefix = getExtensionUrl(chrome, 'mru/');
+    for (const url of candidates) {
+        if (mruPrefix && url.startsWith(mruPrefix)) return true;
+        if (isWorkspaceBridgeUrl(url, chrome)) return true;
+        if (extensionInternalUrlPattern.test(url)) return true;
+    }
+    return false;
+}
+
+/**
+ * Reference-counted in-flight ownership for native tab IDs. Set-like reads (has, iteration) hide the internal
+ * reference counts while add/delete behave like an owned set: concurrent programmatic operations sharing a tab ID
+ * each hold one reference and release only their own share in finally blocks.
+ */
+export class LiveTabOwnership {
+    #counts = new Map();
+
+    add(id) {
+        this.#counts.set(id, (this.#counts.get(id) || 0) + 1);
+        return this;
+    }
+
+    delete(id) {
+        const count = this.#counts.get(id);
+        if (count === undefined) return false;
+        if (count > 1) {
+            this.#counts.set(id, count - 1);
+            return true;
+        }
+        return this.#counts.delete(id);
+    }
+
+    has(id) {
+        return this.#counts.has(id);
+    }
+
+    get size() {
+        return this.#counts.size;
+    }
+
+    [Symbol.iterator]() {
+        return this.#counts.keys();
+    }
+}
+
+export class LiveTabSync {
+    constructor({
+        chrome,
+        repository,
+        getWindowSession = () => null,
+        isInternalTab = defaultIsInternalTab,
+        liveGroupLinks = new Map(),
+        clock = () => Date.now(),
+        sessionService = null,
+        ownership = new LiveTabOwnership(),
+        ungroupSettleMs = 30
+    } = {}) {
+        if (!chrome || !chrome.tabs) throw new TypeError('LiveTabSync requires a Chrome-like object with tabs APIs');
+        if (!repository) throw new TypeError('LiveTabSync requires a LogicalRepository instance');
+        if (typeof getWindowSession !== 'function') throw new TypeError('getWindowSession must be a function');
+        this.chrome = chrome;
+        this.repository = repository;
+        this.getWindowSession = getWindowSession;
+        this.customInternalTabPredicate = typeof isInternalTab === 'function' && isInternalTab !== defaultIsInternalTab ? isInternalTab : null;
+        this.isInternalTab = this.customInternalTabPredicate ?? (tab => defaultIsInternalTab(tab, chrome));
+        this.liveGroupLinks = liveGroupLinks instanceof Map ? liveGroupLinks : new Map(Object.entries(liveGroupLinks ?? {}));
+        this.clock = typeof clock === 'function' ? clock : () => Date.now();
+        this.sessionService = sessionService;
+        this.ownership = ownership;
+        this.ungroupSettleMs = Number.isFinite(ungroupSettleMs) && ungroupSettleMs >= 0 ? ungroupSettleMs : 30;
+
+        this.started = false;
+        this.listenerGeneration = 0;
+        this.listeners = [];
+
+        // Pending mount tokens are bounded by in-flight mounts. Each token is shared by the mount method and the
+        // tabs.onCreated listener so whichever observes the created tab first performs the single attachment.
+        this.pendingMountTokens = [];
+        this.inFlightMounts = new Map();
+
+        // Operation queues: per native tab (imports/group changes), per window (moves), per tab (metadata writes).
+        this.tabQueues = new Map();
+        this.windowMoveQueues = new Map();
+        this.metadataQueues = new Map();
+
+        // Native group link runtime cache and single-flight logical group creation.
+        this.loadedGroupWindows = new Set();
+        this.groupLinksLoading = new Map();
+        this.groupCreationInFlight = new Map();
+
+        // Closing tabs are strongly suppressed while unmount closes native tabs; ownership additionally covers
+        // programmatic grouping/moving so temporary -1 groupId feedback is never applied to the logical tree.
+        this.closingTabIds = new Set();
+        this.ungroupTimers = new Map();
+
+        // SessionService registers temporary native bridge tab IDs here so session switches can keep a window alive
+        // without ever importing, moving, or closing the bridge as a logical tab.
+        this.protectedTabIds = new Set();
+    }
+
+    setSessionService(sessionService) {
+        this.sessionService = sessionService ?? null;
+    }
+
+    getOwnership() {
+        return this.ownership;
+    }
+
+    /** Registers a native tab ID as a protected internal bridge/helper tab that LiveTabSync must never import or close. */
+    addProtectedTabId(nativeTabId) {
+        if (nativeTabId !== undefined && nativeTabId !== null) this.protectedTabIds.add(nativeTabId);
+        return this;
+    }
+
+    /** Removes protection from a native tab ID so explicit later handling can treat it as an ordinary native tab. */
+    removeProtectedTabId(nativeTabId) {
+        return this.protectedTabIds.delete(nativeTabId);
+    }
+
+    isProtectedTabId(nativeTabId) {
+        return this.protectedTabIds.has(nativeTabId);
+    }
+
+    /**
+     * Registers every native listener exactly once. The wrapper captures a generation so a stopped instance ignores
+     * callbacks retained by minimal test mocks that do not implement removeListener.
+     */
+    start() {
+        if (this.started) return;
+        this.started = true;
+        const generation = ++this.listenerGeneration;
+        const bind = (target, eventName, handler) => {
+            const event = target?.[eventName];
+            if (!event || typeof event.addListener !== 'function') return;
+            const wrapped = (...args) => {
+                if (!this.started || this.listenerGeneration !== generation) return;
+                try {
+                    const result = handler(...args);
+                    if (result && typeof result.catch === 'function') {
+                        result.catch(error => console.warn(`[LiveTabSync] ${eventName} listener failed`, error));
+                    }
+                } catch (error) {
+                    console.warn(`[LiveTabSync] ${eventName} listener failed`, error);
+                }
+            };
+            try {
+                event.addListener(wrapped);
+                this.listeners.push({ event, eventName, handler: wrapped });
+            } catch (error) {
+                console.warn(`[LiveTabSync] could not register ${eventName} listener`, error);
+            }
+        };
+
+        bind(this.chrome.tabs, 'onCreated', tab => this.#handleTabCreated(tab));
+        bind(this.chrome.tabs, 'onUpdated', (tabId, changeInfo, tab) => this.#handleTabUpdated(tabId, changeInfo ?? {}, tab));
+        bind(this.chrome.tabs, 'onRemoved', (tabId, removeInfo) => this.#handleTabRemoved(tabId, removeInfo ?? {}));
+        bind(this.chrome.tabs, 'onMoved', (tabId, moveInfo) => this.#handleTabMoved(tabId, moveInfo ?? {}));
+        bind(this.chrome.tabs, 'onActivated', activeInfo => this.#handleTabActivated(activeInfo ?? {}));
+        bind(this.chrome.tabGroups, 'onCreated', group => this.#handleTabGroupCreated(group));
+        bind(this.chrome.tabGroups, 'onUpdated', group => this.#handleTabGroupUpdated(group));
+        bind(this.chrome.tabGroups, 'onRemoved', group => this.#handleTabGroupRemoved(group));
+    }
+
+    /**
+     * Unsubscribes all listeners when the Chrome event supports removeListener and cancels every pending timer.
+     * The generation increment is the fallback for test mocks that only record callbacks and cannot remove them.
+     */
+    stop() {
+        this.started = false;
+        this.listenerGeneration += 1;
+        for (const entry of this.listeners) {
+            try {
+                if (entry.event && typeof entry.event.removeListener === 'function') {
+                    entry.event.removeListener(entry.handler);
+                }
+            } catch (error) {
+                console.warn(`[LiveTabSync] could not remove ${entry.eventName} listener`, error);
+            }
+        }
+        this.listeners = [];
+        this.#cancelAllTimers();
+    }
+
+    #cancelAllTimers() {
+        for (const timerId of this.ungroupTimers.values()) {
+            try { clearTimeout(timerId); } catch { /* Clearing an already-fired timer is harmless. */ }
+        }
+        this.ungroupTimers.clear();
+    }
+
+    #cancelUngroupTimer(tabId) {
+        const timerId = this.ungroupTimers.get(tabId);
+        if (timerId === undefined) return;
+        try { clearTimeout(timerId); } catch { /* ignore */ }
+        this.ungroupTimers.delete(tabId);
+    }
+
+    #scheduleUngroupTimer(tabId, schedule) {
+        this.#cancelUngroupTimer(tabId);
+        const timerId = setTimeout(() => {
+            this.ungroupTimers.delete(tabId);
+            if (!this.started) return;
+            schedule();
+        }, this.ungroupSettleMs);
+        if (timerId && typeof timerId.unref === 'function') timerId.unref();
+        this.ungroupTimers.set(tabId, timerId);
+    }
+
+    #isInternalTab(tab, { includeBridge = false } = {}) {
+        if (!tab) return true;
+        // Protected bridge IDs behave like internal helper tabs regardless of URL or includeBridge.
+        if (tab.id !== undefined && tab.id !== null && this.protectedTabIds.has(tab.id)) return true;
+        if (includeBridge && !this.customInternalTabPredicate) {
+            const urls = [tab.url, tab.pendingUrl].filter(url => typeof url === 'string');
+            if (urls.some(url => isWorkspaceBridgeUrl(url, this.chrome))) return false;
+        }
+        if (this.customInternalTabPredicate) return Boolean(this.customInternalTabPredicate(tab));
+        return defaultIsInternalTab(tab, this.chrome);
+    }
+
+    async #getWindowSession(windowId) {
+        try {
+            const value = await this.getWindowSession(windowId);
+            return typeof value === 'string' && value.length > 0 ? value : null;
+        } catch (error) {
+            console.warn('[LiveTabSync] getWindowSession failed', windowId, error);
+            return null;
+        }
+    }
+
+    #nativeSnapshot(tab) {
+        return {
+            nativeTabId: tab.id,
+            windowId: tab.windowId,
+            nativeGroupId: Number.isInteger(tab.groupId) ? tab.groupId : -1,
+            lastKnownIndex: Number.isInteger(tab.index) ? tab.index : 0,
+            lastKnownUrl: getTabUrl(tab),
+            lastKnownTitle: typeof tab.title === 'string' ? tab.title : ''
+        };
+    }
+
+    #placementCreateArgs(placement) {
+        if (!placement || placement.endOfContainer || !placement.anchorLogicalId) {
+            return { anchorLogicalId: null, relation: 'after' };
+        }
+        return {
+            anchorLogicalId: placement.anchorLogicalId,
+            relation: placement.relation === 'before' ? 'before' : 'after'
+        };
+    }
+
+    #placementMovePosition(placement) {
+        if (!placement || placement.endOfContainer || !placement.anchorLogicalId) {
+            return { endOfContainer: true };
+        }
+        return {
+            anchorLogicalId: placement.anchorLogicalId,
+            relation: placement.relation === 'before' ? 'before' : 'after'
+        };
+    }
+
+    #extractGroupId(value) {
+        if (value == null) return null;
+        if (typeof value === 'string') return value;
+        if (typeof value === 'object') return value.logicalGroupId ?? value.logicalId ?? null;
+        return null;
+    }
+
+    /**
+     * O(G_live) lookup over the small runtime native-group mapping. Supports canonical `${windowId}:${groupId}`
+     * keys used by this module as well as Map/object shapes accepted by live-placement callers.
+     */
+    #lookupGroupLinkSync(windowId, nativeGroupId) {
+        const map = this.liveGroupLinks;
+        if (!(map instanceof Map)) return null;
+        const canonicalKey = `${windowId}:${nativeGroupId}`;
+        const canonical = this.#extractGroupId(map.get(canonicalKey));
+        if (canonical) return canonical;
+        const arrayKey = this.#extractGroupId(map.get(JSON.stringify([windowId, nativeGroupId])));
+        if (arrayKey) return arrayKey;
+        for (const [key, value] of map) {
+            const extracted = this.#extractGroupId(value);
+            if (!extracted) continue;
+            if (Array.isArray(key) && Number(key[0]) === Number(windowId) && Number(key[1]) === Number(nativeGroupId)) return extracted;
+            if (key === canonicalKey) return extracted;
+            if (value && typeof value === 'object'
+                && Number(value.windowId) === Number(windowId)
+                && Number(value.nativeGroupId) === Number(nativeGroupId)) return extracted;
+        }
+        const inner = map.get(windowId);
+        if (inner instanceof Map) {
+            const extracted = this.#extractGroupId(inner.get(nativeGroupId));
+            if (extracted) return extracted;
+        } else if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+            const extracted = this.#extractGroupId(inner[nativeGroupId]);
+            if (extracted) return extracted;
+        }
+        return null;
+    }
+
+    #setGroupLink(windowId, nativeGroupId, logicalGroupId) {
+        this.liveGroupLinks.set(`${windowId}:${nativeGroupId}`, logicalGroupId);
+    }
+
+    #removeGroupLink(windowId, nativeGroupId) {
+        this.liveGroupLinks.delete(`${windowId}:${nativeGroupId}`);
+        this.liveGroupLinks.delete(JSON.stringify([windowId, nativeGroupId]));
+    }
+
+    #findNativeGroupIdForLogical(windowId, logicalGroupId) {
+        const map = this.liveGroupLinks;
+        if (!(map instanceof Map)) return null;
+        for (const [key, value] of map) {
+            if (this.#extractGroupId(value) !== logicalGroupId) continue;
+            if (typeof key === 'string') {
+                if (value && typeof value === 'object' && Number(value.windowId) === Number(windowId) && Number.isInteger(value.nativeGroupId)) {
+                    return value.nativeGroupId;
+                }
+                const match = /^(-?\d+):(-?\d+)$/.exec(key);
+                if (match && Number(match[1]) === Number(windowId)) return Number(match[2]);
+            }
+            if (Array.isArray(key) && Number(key[0]) === Number(windowId) && Number.isInteger(Number(key[1]))) return Number(key[1]);
+        }
+        const inner = map.get(windowId);
+        if (inner instanceof Map) {
+            for (const [nativeGroupId, value] of inner) {
+                if (this.#extractGroupId(value) === logicalGroupId) return Number(nativeGroupId);
+            }
+        } else if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+            for (const [nativeGroupId, value] of Object.entries(inner)) {
+                if (this.#extractGroupId(value) === logicalGroupId) return Number(nativeGroupId);
+            }
+        }
+        return null;
+    }
+
+    async #loadGroupLinksForWindow(windowId) {
+        if (this.loadedGroupWindows.has(windowId)) return;
+        if (this.groupLinksLoading.has(windowId)) {
+            await this.groupLinksLoading.get(windowId);
+            return;
+        }
+        const loading = (async () => {
+            let rows = [];
+            try {
+                if (typeof this.repository.getNativeGroupLinks === 'function') {
+                    rows = await this.repository.getNativeGroupLinks(windowId) ?? [];
+                }
+            } catch (error) {
+                console.warn('[LiveTabSync] failed to load native group links', windowId, error);
+            }
+            for (const link of Array.isArray(rows) ? rows : []) {
+                if (!link || link.windowId !== windowId) continue;
+                const key = `${windowId}:${link.nativeGroupId}`;
+                // Runtime updates made before the lazy load wins over older persisted rows.
+                if (!this.liveGroupLinks.has(key) && !this.#lookupGroupLinkSync(windowId, link.nativeGroupId)) {
+                    this.liveGroupLinks.set(key, link.logicalGroupId);
+                }
+            }
+            this.loadedGroupWindows.add(windowId);
+        })();
+        this.groupLinksLoading.set(windowId, loading);
+        try {
+            await loading;
+        } finally {
+            if (this.groupLinksLoading.get(windowId) === loading) this.groupLinksLoading.delete(windowId);
+        }
+    }
+
+    async #getNativeGroupInfo(nativeGroupId, windowId) {
+        const tabGroups = this.chrome.tabGroups;
+        if (!tabGroups || typeof tabGroups.get !== 'function') return null;
+        try {
+            const group = await tabGroups.get(nativeGroupId);
+            if (!group) return null;
+            if (group.windowId !== undefined && group.windowId !== windowId) return null;
+            return group;
+        } catch {
+            return null;
+        }
+    }
+
+    async #nativeGroupExists(nativeGroupId) {
+        const tabGroups = this.chrome.tabGroups;
+        if (!tabGroups || typeof tabGroups.get !== 'function') return true;
+        try {
+            const group = await tabGroups.get(nativeGroupId);
+            return Boolean(group);
+        } catch {
+            return false;
+        }
+    }
+
+    async #updateNativeGroupAppearance(nativeGroupId, logicalGroup) {
+        const tabGroups = this.chrome.tabGroups;
+        if (!tabGroups || typeof tabGroups.update !== 'function') return;
+        try {
+            await tabGroups.update(nativeGroupId, {
+                title: typeof logicalGroup.name === 'string' ? logicalGroup.name : '',
+                color: typeof logicalGroup.color === 'string' && logicalGroup.color.length > 0 ? logicalGroup.color : 'grey'
+            });
+        } catch (error) {
+            console.warn('[LiveTabSync] failed to update native group appearance', nativeGroupId, error);
+        }
+    }
+
+    /**
+     * Reuses or creates a native Chrome tab group for a logical group container and records the nativeGroupLinks
+     * mapping through the repository. Programmatic grouping feedback is suppressed by the caller's ownership hold.
+     */
+    async #ensureNativeTabGroupForLogicalGroup(windowId, sessionId, logicalGroup, tabId) {
+        await this.#loadGroupLinksForWindow(windowId);
+        const existingNativeGroupId = this.#findNativeGroupIdForLogical(windowId, logicalGroup.logicalId);
+        if (existingNativeGroupId !== null) {
+            if (await this.#nativeGroupExists(existingNativeGroupId)) {
+                let resolvedGroupId = existingNativeGroupId;
+                try {
+                    const result = await this.chrome.tabs.group({ groupId: existingNativeGroupId, tabIds: [tabId] });
+                    if (Number.isInteger(result)) resolvedGroupId = result;
+                } catch (error) {
+                    console.warn('[LiveTabSync] failed to add mounted tab to existing native group', existingNativeGroupId, error);
+                    throw error;
+                }
+                await this.#updateNativeGroupAppearance(resolvedGroupId, logicalGroup);
+                return resolvedGroupId;
+            }
+            // The old native group vanished; drop the stale link before creating a fresh native group.
+            this.#removeGroupLink(windowId, existingNativeGroupId);
+            try {
+                const deleteReceipt = await this.repository.deleteNativeGroupLink(windowId, existingNativeGroupId);
+                if (deleteReceipt?.materialized) await deleteReceipt.materialized;
+            } catch (error) {
+                console.warn('[LiveTabSync] failed to remove stale native group link', existingNativeGroupId, error);
+            }
+        }
+        const result = await this.chrome.tabs.group({ tabIds: [tabId] });
+        let nativeGroupId = Number.isInteger(result) ? result : null;
+        if (nativeGroupId === null) {
+            const latest = await this.chrome.tabs.get(tabId).catch(() => null);
+            if (latest && Number.isInteger(latest.groupId) && latest.groupId !== -1) nativeGroupId = latest.groupId;
+        }
+        if (nativeGroupId === null || nativeGroupId === -1) throw new Error('chrome.tabs.group did not return a native group id');
+        await this.#updateNativeGroupAppearance(nativeGroupId, logicalGroup);
+        const linkReceipt = await this.repository.upsertNativeGroupLink({
+            windowId,
+            nativeGroupId,
+            sessionId,
+            logicalGroupId: logicalGroup.logicalId,
+            updatedAt: this.clock()
+        });
+        this.#setGroupLink(windowId, nativeGroupId, logicalGroup.logicalId);
+        if (linkReceipt?.materialized) await linkReceipt.materialized;
+        return nativeGroupId;
+    }
+
+    async #refreshLogicalGroupMetadata(windowId, nativeGroupId, logicalGroupId, groupOverride = null) {
+        const info = groupOverride ?? await this.#getNativeGroupInfo(nativeGroupId, windowId);
+        if (!info) return;
+        const node = await this.repository.getNode(logicalGroupId);
+        if (!node || node.kind !== 'group') return;
+        const name = typeof info.title === 'string' ? info.title : node.name;
+        const color = typeof info.color === 'string' && info.color.length > 0 ? info.color : node.color;
+        if (name === node.name && color === node.color) return;
+        try {
+            const receipt = await this.repository.updateGroupMeta(logicalGroupId, { name, color });
+            if (receipt?.materialized) await receipt.materialized;
+        } catch (error) {
+            console.warn('[LiveTabSync] failed to update logical group metadata', logicalGroupId, error);
+        }
+    }
+
+    /**
+     * Resolves an unknown native group ID to a logical group node, creating it at the native strip position when
+     * needed. Single-flight creation prevents concurrent tab events from creating duplicate logical group nodes.
+     */
+    async #ensureLogicalGroupForNative(windowId, nativeGroupId, sessionId, {
+        refreshMeta = true,
+        representativeTab = null
+    } = {}) {
+        if (!Number.isInteger(nativeGroupId) || nativeGroupId === -1) return null;
+        if (typeof sessionId !== 'string' || sessionId.length === 0) return null;
+        const key = `${windowId}:${nativeGroupId}`;
+        await this.#loadGroupLinksForWindow(windowId);
+        const existing = this.#lookupGroupLinkSync(windowId, nativeGroupId);
+        if (existing) {
+            if (refreshMeta) await this.#refreshLogicalGroupMetadata(windowId, nativeGroupId, existing);
+            return existing;
+        }
+        const pending = this.groupCreationInFlight.get(key);
+        if (pending) return pending;
+
+        const creation = (async () => {
+            const rechecked = this.#lookupGroupLinkSync(windowId, nativeGroupId);
+            if (rechecked) {
+                if (refreshMeta) await this.#refreshLogicalGroupMetadata(windowId, nativeGroupId, rechecked);
+                return rechecked;
+            }
+            const info = await this.#getNativeGroupInfo(nativeGroupId, windowId);
+            const name = typeof info?.title === 'string' ? info.title : '';
+            const color = typeof info?.color === 'string' && info.color.length > 0 ? info.color : 'grey';
+            let placement = null;
+            if (representativeTab) {
+                const windowTabs = await this.#collectWindowTabsForPlacement(windowId, representativeTab);
+                // A synthetic ungrouped target computes the group folder boundary position in the session root.
+                const syntheticTarget = { ...representativeTab, groupId: -1 };
+                placement = await this.#resolvePlacement({ nativeTab: syntheticTarget, windowTabs, sessionId });
+            }
+            const createArgs = this.#placementCreateArgs(placement);
+            const containerId = placement?.containerId ?? sessionId;
+            const receipt = await this.repository.createGroup({
+                sessionId,
+                containerId,
+                name,
+                color,
+                anchorLogicalId: createArgs.anchorLogicalId,
+                relation: createArgs.relation
+            });
+            if (receipt?.materialized) await receipt.materialized;
+            const logicalGroupId = receipt.value.logicalId;
+            this.#setGroupLink(windowId, nativeGroupId, logicalGroupId);
+            const linkReceipt = await this.repository.upsertNativeGroupLink({
+                windowId,
+                nativeGroupId,
+                sessionId,
+                logicalGroupId,
+                updatedAt: this.clock()
+            });
+            if (linkReceipt?.materialized) await linkReceipt.materialized;
+            return logicalGroupId;
+        })();
+        this.groupCreationInFlight.set(key, creation);
+        try {
+            return await creation;
+        } finally {
+            if (this.groupCreationInFlight.get(key) === creation) this.groupCreationInFlight.delete(key);
+        }
+    }
+
+    async #collectWindowTabsForPlacement(windowId, targetTab) {
+        let rawTabs = [];
+        try {
+            const result = await this.chrome.tabs.query({ windowId });
+            if (Array.isArray(result)) rawTabs = result;
+        } catch (error) {
+            console.warn('[LiveTabSync] failed to query window tabs for placement', windowId, error);
+        }
+        const byId = new Map();
+        for (const tab of rawTabs) {
+            if (!tab || tab.id === undefined || tab.id === null) continue;
+            if (targetTab && tab.id === targetTab.id) continue;
+            if (this.#isInternalTab(tab)) continue;
+            byId.set(tab.id, tab);
+        }
+        if (targetTab && targetTab.id !== undefined && targetTab.id !== null) byId.set(targetTab.id, targetTab);
+        return [...byId.values()].sort((left, right) => {
+            const leftIndex = Number.isFinite(left.index) ? left.index : Number.MAX_SAFE_INTEGER;
+            const rightIndex = Number.isFinite(right.index) ? right.index : Number.MAX_SAFE_INTEGER;
+            if (leftIndex !== rightIndex) return leftIndex - rightIndex;
+            return Number(left.id) - Number(right.id);
+        });
+    }
+
+    #resolvePlacement({ nativeTab, windowTabs, sessionId }) {
+        return resolveNativePlacement({
+            nativeTab,
+            windowTabs,
+            sessionId,
+            getNode: logicalId => this.repository.getNode(logicalId),
+            getGroupNode: logicalId => this.repository.getNode(logicalId),
+            liveByNativeTabId: this.repository.liveByNativeTabId,
+            liveGroupLinks: this.liveGroupLinks,
+            sessionRootContainerId: sessionId
+        });
+    }
+
+    /**
+     * Per-tab promise queue: chains after predecessor settlement with error isolation so one failed import cannot
+     * block future events for the tab. The map entry is removed only when it is still the current chain, and callers
+     * inside the queue never re-enter this same tab's queue.
+     */
+    #enqueueTabQueue(tabId, operation) {
+        const previous = this.tabQueues.get(tabId);
+        const run = (previous ? previous.catch(() => {}) : Promise.resolve()).then(operation);
+        const tracked = run.finally(() => {
+            if (this.tabQueues.get(tabId) === tracked) this.tabQueues.delete(tabId);
+        });
+        tracked.catch(error => console.warn('[LiveTabSync] per-tab queued operation failed', tabId, error));
+        this.tabQueues.set(tabId, tracked);
+        return tracked;
+    }
+
+    #enqueueWindowMoveQueue(windowId, operation) {
+        const previous = this.windowMoveQueues.get(windowId);
+        const run = (previous ? previous.catch(() => {}) : Promise.resolve()).then(operation);
+        const tracked = run.finally(() => {
+            if (this.windowMoveQueues.get(windowId) === tracked) this.windowMoveQueues.delete(windowId);
+        });
+        tracked.catch(error => console.warn('[LiveTabSync] per-window move operation failed', windowId, error));
+        this.windowMoveQueues.set(windowId, tracked);
+        return tracked;
+    }
+
+    #enqueueMetadataQueue(tabId, operation) {
+        const previous = this.metadataQueues.get(tabId);
+        const run = (previous ? previous.catch(() => {}) : Promise.resolve()).then(operation);
+        const tracked = run.finally(() => {
+            if (this.metadataQueues.get(tabId) === tracked) this.metadataQueues.delete(tabId);
+        });
+        tracked.catch(error => console.warn('[LiveTabSync] tab metadata update failed', tabId, error));
+        this.metadataQueues.set(tabId, tracked);
+        return tracked;
+    }
+
+    /**
+     * Waits until every metadata write queued for a native tab has settled. Unmount calls this before its durable
+     * final metadata checkpoint so no older navigation/title write can execute after the checkpoint.
+     */
+    async flushTabMetadata(tabId) {
+        while (true) {
+            const current = this.metadataQueues.get(tabId);
+            if (!current) return;
+            try { await current; } catch { /* The queue wrapper already logged the failed write. */ }
+            if (this.metadataQueues.get(tabId) === current) return;
+        }
+    }
+
+    #findPendingMountToken(tab) {
+        if (!tab) return null;
+        const tabUrl = getTabUrl(tab);
+        let singleCandidate = null;
+        for (const token of this.pendingMountTokens) {
+            if (token.released) continue;
+            if (token.tabId !== null && token.tabId === tab.id) return token;
+            if (token.tabId !== null) continue;
+            if (token.windowId !== tab.windowId) continue;
+            if (token.url && tabUrl && token.url === tabUrl) return token;
+            if (!singleCandidate) singleCandidate = token;
+        }
+        return singleCandidate;
+    }
+
+    #releasePendingMountToken(token) {
+        if (!token || token.released) return;
+        token.released = true;
+        const index = this.pendingMountTokens.indexOf(token);
+        if (index !== -1) this.pendingMountTokens.splice(index, 1);
+    }
+
+    /**
+     * Single-flight attachment shared by focusOrMountLogicalTab and tabs.onCreated. The first caller creates and
+     * stores token.attachPromise synchronously; the other awaits the same promise, guaranteeing one logical live
+     * attachment and one native group assignment for a mounted logical tab.
+     */
+    #attachMountedTab(token, nativeTab) {
+        if (token.attachPromise) return token.attachPromise;
+        if (!nativeTab || nativeTab.id === undefined || nativeTab.id === null) {
+            return Promise.reject(new Error('Cannot attach a mount token without a native tab id'));
+        }
+        token.tabId = nativeTab.id;
+        const attachment = (async () => {
+            const tabId = nativeTab.id;
+            this.ownership.add(tabId);
+            try {
+                const alreadyMapped = this.repository.liveByNativeTabId.get(tabId);
+                if (alreadyMapped === token.logicalId) return { action: 'attached', tabId, logicalId: token.logicalId };
+                if (alreadyMapped && alreadyMapped !== token.logicalId) return { action: 'mapped-other', tabId, logicalId: alreadyMapped };
+                const node = await this.repository.getNode(token.logicalId);
+                if (!node || node.kind !== 'tab') throw new Error(`Logical tab not found for mount: ${token.logicalId}`);
+                let current = nativeTab;
+                try {
+                    const latest = await this.chrome.tabs.get(tabId);
+                    if (!latest) throw new Error('missing tab');
+                    current = { ...nativeTab, ...latest };
+                } catch {
+                    throw new Error(`Native tab ${tabId} disappeared before attachment`);
+                }
+                let nativeGroupId = Number.isInteger(current.groupId) ? current.groupId : -1;
+                if (node.containerId && node.containerId !== node.sessionId) {
+                    const container = await this.repository.getNode(node.containerId);
+                    if (container && container.kind === 'group') {
+                        const groupedNativeId = await this.#ensureNativeTabGroupForLogicalGroup(token.windowId, node.sessionId, container, tabId);
+                        const refreshed = await this.chrome.tabs.get(tabId).catch(() => null);
+                        if (refreshed) current = { ...current, ...refreshed };
+                        nativeGroupId = Number.isInteger(current.groupId) && current.groupId !== -1 ? current.groupId : groupedNativeId;
+                    }
+                }
+                const snapshot = this.#nativeSnapshot({
+                    ...current,
+                    windowId: current.windowId ?? token.windowId,
+                    groupId: nativeGroupId
+                });
+                const receipt = await this.repository.attachLive(snapshot, token.logicalId);
+                if (receipt?.materialized) await receipt.materialized;
+                return { action: 'attached', tabId, logicalId: token.logicalId };
+            } finally {
+                this.ownership.delete(tabId);
+            }
+        })();
+        token.attachPromise = attachment;
+        return attachment;
+    }
+
+    /**
+     * Focuses an existing live native tab when possible; otherwise mounts the saved logical tab in a new native tab.
+     * Concurrent calls for the same (windowId, logicalId) share one in-flight promise so double clicks create at most
+     * one native tab.
+     */
+    async focusOrMountLogicalTab(windowId, logicalId, options = {}) {
+        if (typeof logicalId !== 'string' || logicalId.length === 0) throw new TypeError('logicalId must be a non-empty string');
+        const key = `${windowId}:${logicalId}`;
+        const existing = this.inFlightMounts.get(key);
+        if (existing) return existing;
+        const operation = this.#focusOrMountLogicalTabInternal(windowId, logicalId, options);
+        this.inFlightMounts.set(key, operation);
+        try {
+            return await operation;
+        } finally {
+            if (this.inFlightMounts.get(key) === operation) this.inFlightMounts.delete(key);
+        }
+    }
+
+    async #focusOrMountLogicalTabInternal(windowId, logicalId, options = {}) {
+        const links = await this.repository.getLiveLinksForLogical(logicalId);
+        const orderedLinks = [...(links || [])].sort((left, right) => {
+            const leftSameWindow = left.windowId === windowId ? 0 : 1;
+            const rightSameWindow = right.windowId === windowId ? 0 : 1;
+            return leftSameWindow - rightSameWindow || left.nativeTabId - right.nativeTabId;
+        });
+        for (const link of orderedLinks) {
+            let nativeTab = null;
+            try {
+                nativeTab = await this.chrome.tabs.get(link.nativeTabId);
+            } catch {
+                nativeTab = null;
+            }
+            if (nativeTab && typeof nativeTab === 'object') {
+                try {
+                    await this.chrome.tabs.update(link.nativeTabId, { active: true });
+                    const targetWindowId = nativeTab.windowId ?? link.windowId ?? windowId;
+                    if (this.chrome.windows && typeof this.chrome.windows.update === 'function') {
+                        try { await this.chrome.windows.update(targetWindowId, { focused: true }); } catch { /* Focusing the window is best effort. */ }
+                    }
+                    return { action: 'focused', tabId: link.nativeTabId, logicalId };
+                } catch (error) {
+                    console.warn('[LiveTabSync] failed to focus existing live tab', link.nativeTabId, error);
+                }
+            }
+            // Stale live association: clean it up so a later mount is not blocked by a dead native tab.
+            try {
+                const detachReceipt = await this.repository.detachLive(link.nativeTabId, { expectedLogicalId: logicalId });
+                if (detachReceipt?.materialized) await detachReceipt.materialized;
+            } catch (error) {
+                console.warn('[LiveTabSync] failed to clean stale live link before mount', link.nativeTabId, error);
+            }
+        }
+
+        const node = await this.repository.getNode(logicalId);
+        if (!node) return { action: 'skipped', reason: 'not-found', logicalId };
+        if (node.kind !== 'tab') return { action: 'skipped', reason: 'not-a-tab', logicalId };
+        const sessionId = await this.#getWindowSession(windowId);
+        if (!sessionId) return { action: 'skipped', reason: 'no-session', logicalId, windowId };
+        if (node.sessionId !== sessionId) {
+            // Session binding/switching is an explicit session-service decision; never mount across sessions implicitly.
+            if (options.allowSessionSwitch && this.sessionService && typeof this.sessionService.bindWindowToSession === 'function') {
+                await this.sessionService.bindWindowToSession(windowId, node.sessionId);
+            } else {
+                return { action: 'skipped', reason: 'session-mismatch', logicalId, windowId, sessionId, nodeSessionId: node.sessionId };
+            }
+        }
+
+        const token = {
+            token: `${this.clock()}:${Math.random().toString(36).slice(2)}`,
+            windowId,
+            logicalId,
+            url: node.url ?? '',
+            tabId: null,
+            attachPromise: null,
+            released: false
+        };
+        this.pendingMountTokens.push(token);
+        try {
+            let createdTab;
+            try {
+                createdTab = await this.chrome.tabs.create({ windowId, url: node.url, active: true });
+            } catch (error) {
+                // Native creation failure leaves the logical node unchanged; the token is released in finally.
+                console.warn('[LiveTabSync] failed to create native tab for mount', logicalId, error);
+                throw error;
+            }
+            if (!createdTab || createdTab.id === undefined || createdTab.id === null) {
+                throw new Error('chrome.tabs.create did not return a native tab with an id');
+            }
+            token.tabId = createdTab.id;
+            await this.#attachMountedTab(token, createdTab);
+            return { action: 'mounted', tabId: createdTab.id, logicalId, windowId: createdTab.windowId ?? windowId };
+        } finally {
+            this.#releasePendingMountToken(token);
+        }
+    }
+
+    /**
+     * Imports one unmapped native tab as a new logical tab (or attaches it to a pending mount token), preserving the
+     * repository's two-step create/attach contract: node creation materializes first, then the live link materializes.
+     * This uses two small journal entries and zero bookmark API calls.
+     */
+    async #createLogicalTabForNative(tab, sessionId) {
+        const windowId = tab.windowId;
+        if (Number.isInteger(tab.groupId) && tab.groupId !== -1) {
+            await this.#ensureLogicalGroupForNative(windowId, tab.groupId, sessionId, {
+                refreshMeta: true,
+                representativeTab: tab
+            });
+        }
+        const windowTabs = await this.#collectWindowTabsForPlacement(windowId, tab);
+        const placement = await this.#resolvePlacement({ nativeTab: tab, windowTabs, sessionId });
+        const createArgs = this.#placementCreateArgs(placement);
+        const url = getTabUrl(tab) || '';
+        const title = typeof tab.title === 'string' && tab.title.length > 0 ? tab.title : (url || 'New Tab');
+        const createReceipt = await this.repository.createTab({
+            sessionId,
+            containerId: placement.containerId,
+            url,
+            title,
+            anchorLogicalId: createArgs.anchorLogicalId,
+            relation: createArgs.relation
+        });
+        if (createReceipt?.materialized) await createReceipt.materialized;
+        const logicalId = createReceipt.value.logicalId;
+        let latest = null;
+        try { latest = await this.chrome.tabs.get(tab.id); } catch { latest = null; }
+        if (!latest) {
+            // The native tab disappeared mid-import; keep the just-created saved logical node unmounted instead of writing a stale live link.
+            return logicalId;
+        }
+        // Second small journal write set attaches the native live link; still zero bookmark calls.
+        const attachReceipt = await this.repository.attachLive(this.#nativeSnapshot(latest), logicalId);
+        if (attachReceipt?.materialized) await attachReceipt.materialized;
+        return logicalId;
+    }
+
+    async #importCreatedTab(initialTab) {
+        const tabId = initialTab.id;
+        let current = null;
+        try { current = await this.chrome.tabs.get(tabId); } catch { return; }
+        if (!current) return;
+        if (this.#isInternalTab(current)) return;
+        if (this.repository.liveByNativeTabId.get(tabId)) return;
+
+        const token = this.#findPendingMountToken(current);
+        if (token) {
+            try {
+                await this.#attachMountedTab(token, current);
+            } catch (error) {
+                console.warn('[LiveTabSync] pending mount attachment failed in onCreated', tabId, error);
+            }
+            return;
+        }
+
+        const sessionId = await this.#getWindowSession(current.windowId);
+        if (!sessionId) return;
+        // Re-read native facts after the session lookup because the tab may have closed or moved while awaiting.
+        let latest = null;
+        try { latest = await this.chrome.tabs.get(tabId); } catch { return; }
+        if (!latest) return;
+        if (this.#isInternalTab(latest)) return;
+        if (this.repository.liveByNativeTabId.get(tabId)) return;
+        const lateToken = this.#findPendingMountToken(latest);
+        if (lateToken) {
+            try { await this.#attachMountedTab(lateToken, latest); } catch (error) {
+                console.warn('[LiveTabSync] late pending mount attachment failed in onCreated', tabId, error);
+            }
+            return;
+        }
+        await this.#createLogicalTabForNative(latest, sessionId);
+    }
+
+    #handleTabCreated(tab) {
+        if (!tab || tab.id === undefined || tab.id === null) return;
+        if (tab.windowId === undefined || tab.windowId === null) return;
+        if (this.#isInternalTab(tab)) return;
+        // Synchronously enter the per-tab queue before any await so a concurrent syncWindowToSession cannot create a second logical node for this native id.
+        this.#enqueueTabQueue(tab.id, () => this.#importCreatedTab(tab));
+    }
+
+    #handleTabUpdated(tabId, changeInfo, tab) {
+        if (tabId === undefined || tabId === null) return;
+        if (this.protectedTabIds.has(tabId)) return;
+        if (tab && this.#isInternalTab(tab)) return;
+        // Ownership must be sampled synchronously at event receipt, before any await or queued callback runs.
+        const closingAtReceipt = this.closingTabIds.has(tabId);
+        const ownedForGroupAtReceipt = changeInfo.groupId !== undefined ? this.ownership.has(tabId) : false;
+
+        if (changeInfo.groupId !== undefined && changeInfo.groupId !== -1) {
+            this.#cancelUngroupTimer(tabId);
+        }
+
+        const logicalId = this.repository.liveByNativeTabId.get(tabId);
+        if (logicalId && !closingAtReceipt
+            && (changeInfo.url !== undefined || changeInfo.title !== undefined || changeInfo.favIconUrl !== undefined)) {
+            const metadata = {};
+            if (changeInfo.url !== undefined) metadata.url = changeInfo.url;
+            if (changeInfo.title !== undefined) metadata.title = changeInfo.title;
+            if (changeInfo.favIconUrl !== undefined) metadata.favIconUrl = changeInfo.favIconUrl;
+            const urlChanged = metadata.url !== undefined;
+            this.#enqueueMetadataQueue(tabId, async () => {
+                if (this.closingTabIds.has(tabId)) return;
+                const logicalIdNow = this.repository.liveByNativeTabId.get(tabId);
+                if (!logicalIdNow) return;
+                const receipt = await this.repository.updateTabMetadata(logicalIdNow, metadata);
+                // URL updates are awaited by the queue before unmount checkpoints; title/favicon noise stays non-blocking.
+                if (urlChanged && receipt?.materialized) await receipt.materialized;
+            });
+        }
+
+        if (changeInfo.groupId === undefined) return;
+        if (ownedForGroupAtReceipt || closingAtReceipt) return;
+        const expectedGroupId = changeInfo.groupId;
+        const schedule = () => {
+            this.#enqueueTabQueue(tabId, () => this.#processGroupChange(tabId, expectedGroupId));
+        };
+        if (expectedGroupId === -1 && this.ungroupSettleMs > 0) {
+            // Ungroup events can precede tabs.onRemoved when a tab is closing; defer briefly, then re-read native facts.
+            this.#scheduleUngroupTimer(tabId, schedule);
+        } else {
+            schedule();
+        }
+    }
+
+    async #processGroupChange(tabId, expectedGroupId) {
+        if (this.closingTabIds.has(tabId) || this.ownership.has(tabId)) return;
+        let current = null;
+        try { current = await this.chrome.tabs.get(tabId); } catch { return; }
+        if (!current) return;
+        if (this.closingTabIds.has(tabId) || this.ownership.has(tabId)) return;
+        if (this.#isInternalTab(current)) return;
+        // Ignore stale event snapshots: the tab's current native group must still match the event payload.
+        const currentGroupId = Number.isInteger(current.groupId) ? current.groupId : -1;
+        if (currentGroupId !== expectedGroupId) return;
+        const logicalId = this.repository.liveByNativeTabId.get(tabId);
+        if (!logicalId) return;
+        const node = await this.repository.getNode(logicalId);
+        if (!node || node.kind !== 'tab') return;
+        const sessionId = await this.#getWindowSession(current.windowId);
+        if (!sessionId || node.sessionId !== sessionId) return;
+        if (this.closingTabIds.has(tabId) || this.ownership.has(tabId)) return;
+
+        let targetContainerId = sessionId;
+        if (expectedGroupId !== -1) {
+            targetContainerId = await this.#ensureLogicalGroupForNative(current.windowId, expectedGroupId, sessionId, {
+                refreshMeta: true,
+                representativeTab: current
+            });
+            if (!targetContainerId) return;
+        }
+        // Re-read after group resolution awaits so a close or newer native move cannot be overwritten by stale state.
+        let latest = null;
+        try { latest = await this.chrome.tabs.get(tabId); } catch { return; }
+        if (!latest) return;
+        if (this.closingTabIds.has(tabId) || this.ownership.has(tabId)) return;
+        if (this.#isInternalTab(latest)) return;
+        const latestGroupId = Number.isInteger(latest.groupId) ? latest.groupId : -1;
+        if (latestGroupId !== expectedGroupId) return;
+
+        const windowTabs = await this.#collectWindowTabsForPlacement(latest.windowId, latest);
+        const placement = await this.#resolvePlacement({ nativeTab: latest, windowTabs, sessionId });
+        const containerId = placement.containerId ?? targetContainerId;
+        const position = this.#placementMovePosition(placement);
+        await this.repository.moveNodes([logicalId], containerId, position);
+        // Refresh the small live link row so nativeGroupId/index snapshot follows the native group change.
+        await this.repository.attachLive(this.#nativeSnapshot(latest), logicalId);
+    }
+
+    #handleTabMoved(tabId, moveInfo) {
+        if (tabId === undefined || tabId === null) return;
+        // Early ownership filtering at receipt: a programmatic move and its feedback events must not queue external moves.
+        if (this.protectedTabIds.has(tabId) || this.ownership.has(tabId) || this.closingTabIds.has(tabId)) return;
+        const windowId = Number.isInteger(moveInfo.windowId) ? moveInfo.windowId : null;
+        if (windowId === null) {
+            // Defensive fallback for callers that omit moveInfo.windowId; re-check ownership inside the queued operation.
+            void (async () => {
+                let tab = null;
+                try { tab = await this.chrome.tabs.get(tabId); } catch { tab = null; }
+                if (!tab || !Number.isInteger(tab.windowId)) return;
+                if (this.ownership.has(tabId) || this.closingTabIds.has(tabId)) return;
+                this.#enqueueWindowMoveQueue(tab.windowId, () => this.#processMovedTab(tabId, tab.windowId));
+            })().catch(error => console.warn('[LiveTabSync] failed to resolve moved tab window', tabId, error));
+            return;
+        }
+        this.#enqueueWindowMoveQueue(windowId, () => this.#processMovedTab(tabId, windowId));
+    }
+
+    async #processMovedTab(tabId, windowId) {
+        if (this.protectedTabIds.has(tabId) || this.ownership.has(tabId) || this.closingTabIds.has(tabId)) return;
+        const logicalId = this.repository.liveByNativeTabId.get(tabId);
+        if (!logicalId) return;
+        let current = null;
+        try { current = await this.chrome.tabs.get(tabId); } catch { return; }
+        if (!current) return;
+        if (this.ownership.has(tabId) || this.closingTabIds.has(tabId)) return;
+        if (this.#isInternalTab(current)) return;
+        const sessionId = await this.#getWindowSession(current.windowId ?? windowId);
+        if (!sessionId) return;
+        const node = await this.repository.getNode(logicalId);
+        if (!node || node.kind !== 'tab' || node.sessionId !== sessionId) return;
+        const currentGroupId = Number.isInteger(current.groupId) ? current.groupId : -1;
+        if (currentGroupId !== -1) {
+            // Ensure a mapping exists for an unknown group before placement so grouped moves never collapse to the root container.
+            await this.#ensureLogicalGroupForNative(current.windowId ?? windowId, currentGroupId, sessionId, {
+                refreshMeta: false,
+                representativeTab: current
+            });
+        }
+        const windowTabs = await this.#collectWindowTabsForPlacement(current.windowId ?? windowId, current);
+        const placement = await this.#resolvePlacement({ nativeTab: current, windowTabs, sessionId });
+        if (this.ownership.has(tabId) || this.closingTabIds.has(tabId)) return;
+        const position = this.#placementMovePosition(placement);
+        await this.repository.moveNodes([logicalId], placement.containerId, position);
+        // Keep the small live association's lastKnownIndex and native group snapshot fresh for restart matching.
+        await this.repository.attachLive(this.#nativeSnapshot(current), logicalId);
+    }
+
+    #handleTabRemoved(tabId, removeInfo) {
+        if (tabId === undefined || tabId === null) return;
+        this.#cancelUngroupTimer(tabId);
+        const mappedLogicalId = this.repository.liveByNativeTabId.get(tabId);
+        if (!mappedLogicalId) return;
+        void (async () => {
+            try {
+                if (!(await this.#confirmTabGone(tabId, removeInfo.windowId))) return;
+                const receipt = await this.repository.detachLive(tabId, { expectedLogicalId: mappedLogicalId });
+                if (receipt?.materialized) await receipt.materialized;
+            } catch (error) {
+                console.warn('[LiveTabSync] failed to detach closed native tab', tabId, error);
+            }
+        })().catch(error => console.warn('[LiveTabSync] onRemoved handler failed', error));
+    }
+
+    async #confirmTabGone(tabId, windowId = undefined) {
+        try {
+            const tab = await this.chrome.tabs.get(tabId);
+            if (!tab) return true;
+        } catch {
+            return true;
+        }
+        if (Number.isInteger(windowId)) {
+            try {
+                const tabs = await this.chrome.tabs.query({ windowId });
+                if (Array.isArray(tabs) && !tabs.some(tab => tab.id === tabId)) return true;
+            } catch {
+                // Confirmation by query is best effort; the still-existing direct get keeps the link attached.
+            }
+        }
+        return false;
+    }
+
+    #handleTabActivated(activeInfo) {
+        const { tabId, windowId } = activeInfo;
+        if (tabId === undefined || tabId === null) return;
+        const logicalId = this.repository.liveByNativeTabId.get(tabId);
+        if (!logicalId) return;
+        void (async () => {
+            try {
+                const sessionId = await this.#getWindowSession(windowId);
+                if (!sessionId) return;
+                await this.repository.setLastActiveLogical(sessionId, logicalId);
+            } catch (error) {
+                console.warn('[LiveTabSync] failed to update last active logical tab', error);
+            }
+        })().catch(error => console.warn('[LiveTabSync] onActivated handler failed', error));
+    }
+
+    /**
+     * tabGroups.onCreated maps an externally created group when at least one member is not owned/importing and no
+     * mapping exists yet. Programmatic mount groups (all members owned) are mapped by the mount path itself.
+     */
+    #handleTabGroupCreated(group) {
+        if (!group || !Number.isInteger(group.id)) return;
+        void (async () => {
+            try {
+                const windowId = group.windowId;
+                if (!Number.isInteger(windowId)) return;
+                const sessionId = await this.#getWindowSession(windowId);
+                if (!sessionId) return;
+                let nativeTabs = [];
+                try {
+                    const result = await this.chrome.tabs.query({ windowId });
+                    nativeTabs = Array.isArray(result) ? result : [];
+                } catch { nativeTabs = []; }
+                const members = nativeTabs
+                    .filter(tab => tab && tab.groupId === group.id && !this.#isInternalTab(tab))
+                    .sort((left, right) => (left.index ?? 0) - (right.index ?? 0));
+                if (members.length === 0) return;
+                const unownedMembers = members.filter(tab => !this.ownership.has(tab.id) && !this.closingTabIds.has(tab.id));
+                if (unownedMembers.length === 0) return;
+                await this.#loadGroupLinksForWindow(windowId);
+                const existing = this.#lookupGroupLinkSync(windowId, group.id);
+                if (existing) {
+                    await this.#refreshLogicalGroupMetadata(windowId, group.id, existing, group);
+                    return;
+                }
+                await this.#ensureLogicalGroupForNative(windowId, group.id, sessionId, {
+                    refreshMeta: true,
+                    representativeTab: members[0]
+                });
+            } catch (error) {
+                console.warn('[LiveTabSync] tab group creation refresh failed', error);
+            }
+        })().catch(error => console.warn('[LiveTabSync] onCreated group handler failed', error));
+    }
+
+    #handleTabGroupUpdated(group) {
+        if (!group || !Number.isInteger(group.id)) return;
+        void (async () => {
+            try {
+                const windowId = group.windowId;
+                if (!Number.isInteger(windowId)) return;
+                await this.#loadGroupLinksForWindow(windowId);
+                const logicalGroupId = this.#lookupGroupLinkSync(windowId, group.id);
+                if (!logicalGroupId) return;
+                await this.#refreshLogicalGroupMetadata(windowId, group.id, logicalGroupId, group);
+            } catch (error) {
+                console.warn('[LiveTabSync] tab group metadata refresh failed', error);
+            }
+        })().catch(error => console.warn('[LiveTabSync] onUpdated group handler failed', error));
+    }
+
+    #handleTabGroupRemoved(group) {
+        if (!group || !Number.isInteger(group.id)) return;
+        void (async () => {
+            try {
+                const windowId = group.windowId;
+                if (!Number.isInteger(windowId)) return;
+                this.#removeGroupLink(windowId, group.id);
+                const receipt = await this.repository.deleteNativeGroupLink(windowId, group.id);
+                if (receipt?.materialized) await receipt.materialized;
+            } catch (error) {
+                console.warn('[LiveTabSync] native group link removal failed', error);
+            }
+        })().catch(error => console.warn('[LiveTabSync] onRemoved group handler failed', error));
+    }
+
+    async #unmountSingleLogical(logicalId) {
+        const links = await this.repository.getLiveLinksForLogical(logicalId);
+        if (!Array.isArray(links) || links.length === 0) return 'failed';
+        const node = await this.repository.getNode(logicalId);
+        const sortedLinks = [...links].sort((left, right) => left.nativeTabId - right.nativeTabId);
+        // Protected/internal bridge attachments are skipped completely: never close them and never report them as failed.
+        const orderedLinks = sortedLinks.filter(link => !this.protectedTabIds.has(link.nativeTabId));
+        if (orderedLinks.length === 0) return 'skipped';
+        const ownedTabIds = [];
+        for (const link of orderedLinks) {
+            const tabId = link.nativeTabId;
+            // Add ownership and close-in-flight suppression before any native read/write so temporary groupId:-1
+            // feedback or queued metadata events cannot alter logical state while the close is pending.
+            this.closingTabIds.add(tabId);
+            this.ownership.add(tabId);
+            ownedTabIds.push(tabId);
+        }
+        try {
+            for (const link of orderedLinks) {
+                await this.flushTabMetadata(link.nativeTabId);
+            }
+            const liveTabs = [];
+            const skippedInternalIds = new Set();
+            for (const link of orderedLinks) {
+                let tab = null;
+                try { tab = await this.chrome.tabs.get(link.nativeTabId); } catch { tab = null; }
+                if (!tab) continue;
+                // Treat an internal-URL attachment like a protected bridge: skip it rather than closing or detaching it.
+                if (this.#isInternalTab(tab)) {
+                    skippedInternalIds.add(link.nativeTabId);
+                    continue;
+                }
+                liveTabs.push({ link, tab });
+            }
+            if (liveTabs.length === 0 && [...orderedLinks].every(link => skippedInternalIds.has(link.nativeTabId))) {
+                return 'skipped';
+            }
+            if (liveTabs.length > 0) {
+                // Re-read native facts to capture the latest URL/title before closing any native tab.
+                const primary = liveTabs[0];
+                const url = getTabUrl(primary.tab) || node?.url || primary.link.lastKnownUrl || '';
+                const title = typeof primary.tab.title === 'string' && primary.tab.title.length > 0
+                    ? primary.tab.title
+                    : (node?.title ?? primary.link.lastKnownTitle ?? '');
+                // Durable pre-unmount barrier: awaiting full materialization (stronger than journal-only durable)
+                // guarantees the logical node's final URL/title are committed before tabs.remove runs; no bookmark API is called.
+                const metadataReceipt = await this.repository.updateTabMetadata(logicalId, { url, title });
+                if (metadataReceipt?.materialized) await metadataReceipt.materialized;
+            }
+            const removedTabIds = [];
+            let removeFailed = false;
+            for (const { tab } of liveTabs) {
+                const tabId = tab.id;
+                try {
+                    await this.chrome.tabs.remove(tabId);
+                    const gone = await this.#confirmTabGone(tabId, tab.windowId);
+                    if (!gone) {
+                        removeFailed = true;
+                        continue;
+                    }
+                    removedTabIds.push(tabId);
+                } catch (error) {
+                    const gone = await this.#confirmTabGone(tabId, tab.windowId);
+                    if (gone) {
+                        removedTabIds.push(tabId);
+                    } else {
+                        console.warn('[LiveTabSync] failed to close native tab for unmount', tabId, error);
+                        removeFailed = true;
+                    }
+                }
+            }
+            let detachFailed = false;
+            for (const link of orderedLinks) {
+                const tabId = link.nativeTabId;
+                if (skippedInternalIds.has(tabId)) {
+                    // Internal/protected attachment was skipped: leave its live association untouched.
+                    continue;
+                }
+                const wasLive = liveTabs.some(entry => entry.link.nativeTabId === tabId);
+                if (wasLive && !removedTabIds.includes(tabId)) {
+                    // Native removal failed: keep the live association reconciled rather than claiming unmount.
+                    continue;
+                }
+                const gone = removedTabIds.includes(tabId) ? true : await this.#confirmTabGone(tabId);
+                if (!gone) {
+                    detachFailed = true;
+                    continue;
+                }
+                try {
+                    const detachReceipt = await this.repository.detachLive(tabId, { expectedLogicalId: logicalId });
+                    if (detachReceipt?.materialized) await detachReceipt.materialized;
+                } catch (error) {
+                    console.warn('[LiveTabSync] failed to detach live link after unmount', tabId, error);
+                    detachFailed = true;
+                }
+            }
+            if (removeFailed || detachFailed) return 'failed';
+            return 'unmounted';
+        } finally {
+            for (const tabId of ownedTabIds) {
+                this.closingTabIds.delete(tabId);
+                this.ownership.delete(tabId);
+            }
+        }
+    }
+
+    /**
+     * Unmounts logical tabs after a durable metadata checkpoint. Logical nodes and bookmark shadow mappings remain;
+     * only confirmed-closed native tabs have their live links detached. Failures are collected per logical id.
+     */
+    async unmountLogicalIds(logicalIds) {
+        if (!Array.isArray(logicalIds)) throw new TypeError('logicalIds must be an array');
+        const uniqueIds = [...new Set(logicalIds)];
+        const unmountedIds = [];
+        const failedIds = [];
+        for (const logicalId of uniqueIds) {
+            if (typeof logicalId !== 'string' || logicalId.length === 0) {
+                failedIds.push(logicalId);
+                continue;
+            }
+            try {
+                const status = await this.#unmountSingleLogical(logicalId);
+                if (status === 'unmounted') unmountedIds.push(logicalId);
+                else if (status === 'failed') failedIds.push(logicalId);
+                // 'skipped' protected/internal attachments are returned neither closed nor failed.
+            } catch (error) {
+                console.warn('[LiveTabSync] unmount failed', logicalId, error);
+                failedIds.push(logicalId);
+            }
+        }
+        return { unmountedIds, failedIds };
+    }
+
+    async #ensureSyncGroupMappingForMatchedTab(tab, sessionId, node) {
+        const nativeGroupId = Number.isInteger(tab.groupId) ? tab.groupId : -1;
+        if (nativeGroupId === -1) return;
+        const windowId = tab.windowId;
+        await this.#loadGroupLinksForWindow(windowId);
+        const existing = this.#lookupGroupLinkSync(windowId, nativeGroupId);
+        if (existing) {
+            await this.#refreshLogicalGroupMetadata(windowId, nativeGroupId, existing);
+            return;
+        }
+        // A restored native group carrying an already-live logical tab should bind to the logical node's existing
+        // group container when possible instead of creating a second empty logical group node.
+        if (node.containerId && node.containerId !== node.sessionId) {
+            const container = await this.repository.getNode(node.containerId);
+            if (container && container.kind === 'group') {
+                this.#setGroupLink(windowId, nativeGroupId, container.logicalId);
+                const linkReceipt = await this.repository.upsertNativeGroupLink({
+                    windowId,
+                    nativeGroupId,
+                    sessionId,
+                    logicalGroupId: container.logicalId,
+                    updatedAt: this.clock()
+                });
+                if (linkReceipt?.materialized) await linkReceipt.materialized;
+                return;
+            }
+        }
+        await this.#ensureLogicalGroupForNative(windowId, nativeGroupId, sessionId, {
+            refreshMeta: false,
+            representativeTab: tab
+        });
+    }
+
+    #selectRestartCandidate(tab, sessionId, windowId, candidatesByUrl, consumedCandidateIds) {
+        const url = getTabUrl(tab);
+        const list = candidatesByUrl.get(url) ?? [];
+        let best = null;
+        let bestScore = -Infinity;
+        for (const link of list) {
+            if (!link || consumedCandidateIds.has(link.nativeTabId)) continue;
+            if (link.sessionId !== sessionId) continue;
+            if (typeof link.logicalId !== 'string' || link.logicalId.length === 0) continue;
+            let score = 0;
+            if (link.windowId === windowId) score += 4;
+            const linkGrouped = Number.isInteger(link.nativeGroupId) && link.nativeGroupId !== -1;
+            const tabGrouped = Number.isInteger(tab.groupId) && tab.groupId !== -1;
+            if (linkGrouped === tabGrouped) score += 2;
+            if (linkGrouped && tabGrouped && link.nativeGroupId === tab.groupId) score += 2;
+            const linkIndex = Number.isFinite(link.lastKnownIndex) ? link.lastKnownIndex : -1;
+            const tabIndex = Number.isFinite(tab.index) ? tab.index : -1;
+            if (linkIndex === tabIndex) score += 3;
+            else if (linkIndex >= 0 && tabIndex >= 0) score += Math.max(-2, 1 - Math.abs(linkIndex - tabIndex));
+            if (typeof link.lastKnownTitle === 'string' && tab.title && link.lastKnownTitle === tab.title) score += 1;
+            if (score > bestScore || (score === bestScore && best && link.nativeTabId < best.nativeTabId)) {
+                best = link;
+                bestScore = score;
+            }
+        }
+        return best;
+    }
+
+    async #importNativeTabDuringSync({ tabId, windowId, sessionId, consumedCandidateIds, candidatesByUrl, includeBridge, excludedNativeTabIds = null }) {
+        let current = null;
+        try { current = await this.chrome.tabs.get(tabId); } catch { return 'skipped'; }
+        if (!current) return 'skipped';
+        if (excludedNativeTabIds && excludedNativeTabIds.has(current.id)) return 'skipped';
+        if (current.windowId !== windowId) return 'skipped';
+        if (this.#isInternalTab(current, { includeBridge })) return 'skipped';
+        // Existing native-id attachment wins (including one established by a concurrent tabs.onCreated owner ahead in the per-tab queue).
+        if (this.repository.liveByNativeTabId.get(tabId)) return 'attached';
+
+        const matched = this.#selectRestartCandidate(current, sessionId, windowId, candidatesByUrl, consumedCandidateIds);
+        if (matched) {
+            // Claim the persisted candidate synchronously so duplicate-URL matching stays one-to-one even across awaits.
+            consumedCandidateIds.add(matched.nativeTabId);
+            const logicalId = matched.logicalId;
+            const node = await this.repository.getNode(logicalId);
+            if (node && node.kind === 'tab') {
+                if (matched.nativeTabId !== tabId) {
+                    try {
+                        const detachReceipt = await this.repository.detachLive(matched.nativeTabId, { expectedLogicalId: logicalId });
+                        if (detachReceipt?.materialized) await detachReceipt.materialized;
+                    } catch (error) {
+                        console.warn('[LiveTabSync] failed to detach persisted restart link', matched.nativeTabId, error);
+                    }
+                }
+                const latestUrl = getTabUrl(current) || node.url || '';
+                const latestTitle = typeof current.title === 'string' && current.title.length > 0 ? current.title : (node.title ?? '');
+                if (latestUrl !== node.url || latestTitle !== node.title) {
+                    try {
+                        const metadataReceipt = await this.repository.updateTabMetadata(logicalId, { url: latestUrl, title: latestTitle });
+                        if (metadataReceipt?.materialized) await metadataReceipt.materialized;
+                    } catch (error) {
+                        console.warn('[LiveTabSync] failed to refresh metadata for reconciled restart tab', logicalId, error);
+                    }
+                }
+                await this.#ensureSyncGroupMappingForMatchedTab(current, sessionId, node);
+                let latest = null;
+                try { latest = await this.chrome.tabs.get(tabId); } catch { latest = null; }
+                if (!latest) return 'skipped';
+                const attachReceipt = await this.repository.attachLive(this.#nativeSnapshot(latest), logicalId);
+                if (attachReceipt?.materialized) await attachReceipt.materialized;
+                return 'attached';
+            }
+            // Persisted link points at a missing logical node; clean it up and fall through to creating a fresh node.
+            try {
+                const detachReceipt = await this.repository.detachLive(matched.nativeTabId, { expectedLogicalId: logicalId });
+                if (detachReceipt?.materialized) await detachReceipt.materialized;
+            } catch { /* best effort cleanup */ }
+        }
+
+        if (this.repository.liveByNativeTabId.get(tabId)) return 'attached';
+        await this.#createLogicalTabForNative(current, sessionId);
+        return 'created';
+    }
+
+    /**
+     * Imports a window's current native tabs into a session on startup or after binding. Internal helper/bridge
+     * tabs are excluded unless options.includeBridge is set. Tabs are processed sequentially in native index order so
+     * each newly created logical node becomes a live placement anchor for later tabs. Persisted live links whose
+     * native ids changed across restart are reconciled one-to-one by URL with native order/group context scoring
+     * using only the small session-scoped liveLinks index, never a scan over saved logical nodes.
+     */
+    async syncWindowToSession(windowId, sessionId, options = {}) {
+        if (!Number.isSafeInteger(windowId)) throw new TypeError('windowId must be a safe integer');
+        if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string');
+        const includeBridge = options?.includeBridge === true;
+        // options.excludeNativeTabIds excludes native tab IDs completely (before internal/bridge rules); it accepts Array or Set.
+        const rawExcluded = options?.excludeNativeTabIds;
+        const excludedNativeTabIds = new Set();
+        if (rawExcluded instanceof Set || Array.isArray(rawExcluded)) {
+            for (const id of rawExcluded) excludedNativeTabIds.add(id);
+        } else if (rawExcluded && typeof rawExcluded[Symbol.iterator] === 'function') {
+            for (const id of rawExcluded) excludedNativeTabIds.add(id);
+        }
+        let rawTabs = [];
+        try {
+            const result = await this.chrome.tabs.query({ windowId });
+            rawTabs = Array.isArray(result) ? result : [];
+        } catch (error) {
+            console.warn('[LiveTabSync] failed to query native tabs for window sync', windowId, error);
+            return { attached: 0, created: 0, skipped: 0 };
+        }
+        const orderedTabs = rawTabs
+            .filter(tab => tab && tab.id !== undefined && tab.id !== null)
+            .sort((left, right) => {
+                const leftIndex = Number.isFinite(left.index) ? left.index : Number.MAX_SAFE_INTEGER;
+                const rightIndex = Number.isFinite(right.index) ? right.index : Number.MAX_SAFE_INTEGER;
+                return leftIndex - rightIndex || Number(left.id) - Number(right.id);
+            });
+
+        const windowLinks = await this.repository.getLiveLinksForWindow(windowId).catch(error => {
+            console.warn('[LiveTabSync] failed to read live links for window sync', windowId, error);
+            return [];
+        });
+        // Bounded session-scoped read of the small liveLinks table through its bySessionId index.
+        let persistedSessionLinks = [];
+        const store = this.repository.store;
+        if (store && typeof store.getAllByIndex === 'function') {
+            try {
+                const rows = await store.getAllByIndex('liveLinks', 'bySessionId', sessionId);
+                persistedSessionLinks = Array.isArray(rows) ? rows : [];
+            } catch (error) {
+                console.warn('[LiveTabSync] failed to read session live links by index', sessionId, error);
+            }
+        } else if (store && typeof store.readAll === 'function') {
+            try {
+                const rows = await store.readAll('liveLinks');
+                persistedSessionLinks = (Array.isArray(rows) ? rows : []).filter(link => link?.sessionId === sessionId);
+            } catch (error) {
+                console.warn('[LiveTabSync] failed to read live links for session', sessionId, error);
+            }
+        }
+        const sessionLinkMap = new Map();
+        for (const link of persistedSessionLinks) {
+            if (link && Number.isInteger(link.nativeTabId)) sessionLinkMap.set(link.nativeTabId, link);
+        }
+        // Optimistic window links (possibly not materialized yet) take precedence for this window.
+        for (const link of Array.isArray(windowLinks) ? windowLinks : []) {
+            if (link && Number.isInteger(link.nativeTabId)) sessionLinkMap.set(link.nativeTabId, link);
+        }
+        const currentNativeIds = new Set(orderedTabs.map(tab => tab.id));
+        const candidateLinks = [];
+        for (const link of sessionLinkMap.values()) {
+            if (link.sessionId !== sessionId) continue;
+            if (currentNativeIds.has(link.nativeTabId)) continue;
+            candidateLinks.push(link);
+        }
+        // Operation-local candidate map keyed by lastKnownUrl over at most M live links; no per-tab search over N logical nodes.
+        const candidatesByUrl = new Map();
+        for (const link of candidateLinks) {
+            const url = typeof link.lastKnownUrl === 'string' ? link.lastKnownUrl : '';
+            let list = candidatesByUrl.get(url);
+            if (!list) {
+                list = [];
+                candidatesByUrl.set(url, list);
+            }
+            list.push(link);
+        }
+
+        const consumedCandidateIds = new Set();
+        let attached = 0;
+        let created = 0;
+        let skipped = 0;
+        for (const tab of orderedTabs) {
+            if (excludedNativeTabIds.has(tab.id)) {
+                skipped += 1;
+                continue;
+            }
+            if (this.#isInternalTab(tab, { includeBridge })) {
+                skipped += 1;
+                continue;
+            }
+            let outcome = 'skipped';
+            try {
+                outcome = await this.#enqueueTabQueue(tab.id, () => this.#importNativeTabDuringSync({
+                    tabId: tab.id,
+                    windowId,
+                    sessionId,
+                    consumedCandidateIds,
+                    candidatesByUrl,
+                    includeBridge,
+                    excludedNativeTabIds
+                }));
+            } catch (error) {
+                console.warn('[LiveTabSync] window sync skipped native tab after error', tab.id, error);
+                outcome = 'skipped';
+            }
+            if (outcome === 'attached') attached += 1;
+            else if (outcome === 'created') created += 1;
+            else skipped += 1;
+        }
+
+        // Unmatched persisted live links whose old native tab no longer exists anywhere become unmounted logical
+        // records (their live association is removed); links for tabs still open in other windows are preserved.
+        for (const link of candidateLinks) {
+            if (consumedCandidateIds.has(link.nativeTabId)) continue;
+            if (currentNativeIds.has(link.nativeTabId)) continue;
+            let stillExists = true;
+            try {
+                const tab = await this.chrome.tabs.get(link.nativeTabId);
+                stillExists = Boolean(tab);
+            } catch {
+                stillExists = false;
+            }
+            if (stillExists) continue;
+            try {
+                const receipt = await this.repository.detachLive(link.nativeTabId, { expectedLogicalId: link.logicalId });
+                if (receipt?.materialized) await receipt.materialized;
+            } catch (error) {
+                console.warn('[LiveTabSync] stale live link cleanup failed after window sync', link.nativeTabId, error);
+            }
+        }
+
+        return { attached, created, skipped };
+    }
+}
+
+export default LiveTabSync;

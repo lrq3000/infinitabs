@@ -1,0 +1,1045 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { LogicalRepository } from '../../src/core/logical-repository.js';
+import { MutationPipeline } from '../../src/core/mutation-pipeline.js';
+import { LiveTabOwnership, LiveTabSync, defaultIsInternalTab } from '../../src/core/live-tab-sync.js';
+import { MemoryLogicalDriver } from '../helpers/memory-logical-driver.js';
+
+// ---------------------------------------------------------------------------
+// Stateful Chrome-like test double with real tab events, groups and windows.
+// chrome.bookmarks is a Proxy that throws on ANY property access so every
+// LiveTabSync operation here is proven to avoid bookmark APIs completely.
+// ---------------------------------------------------------------------------
+
+class MockEvent {
+    constructor({ removable = true } = {}) {
+        this.listeners = new Set();
+        this.ordered = [];
+        if (!removable) {
+            // Simulate minimal mocks that only record one callback and expose no removeListener.
+            this.addListener = handler => {
+                this.listeners.add(handler);
+                this.ordered.push(handler);
+            };
+            return;
+        }
+        this.addListener = handler => {
+            this.listeners.add(handler);
+            this.ordered.push(handler);
+        };
+        this.removeListener = handler => {
+            this.listeners.delete(handler);
+        };
+    }
+
+    emit(...args) {
+        for (const handler of [...this.listeners]) {
+            handler(...args);
+        }
+    }
+
+    get listenerCount() {
+        return this.listeners.size;
+    }
+}
+
+class MockChrome {
+    constructor({ extensionId = 'test-extension' } = {}) {
+        this.nextTabId = 1;
+        this.nextGroupId = 100;
+        this.tabsById = new Map();
+        this.groupsById = new Map();
+        this.windowsById = new Map();
+        this.tabUpdates = [];
+        this.windowUpdates = [];
+        this.operationLog = [];
+        this.createHook = null;
+        this.queryGate = null;
+
+        const throwBookmarks = new Proxy({}, {
+            get(_target, property) {
+                throw new Error(`chrome.bookmarks.${String(property)} must never be accessed by LiveTabSync`);
+            }
+        });
+        this.bookmarks = throwBookmarks;
+
+        this.runtime = {
+            getURL: relativePath => `chrome-extension://${extensionId}/${String(relativePath ?? '').replace(/^\/+/, '')}`
+        };
+
+        this.windows = {
+            update: async (windowId, properties) => {
+                this.windowUpdates.push({ windowId, properties: { ...properties } });
+                const window = this.windowsById.get(windowId);
+                if (window) Object.assign(window, properties);
+                return window ? { ...window } : { id: windowId, ...properties };
+            }
+        };
+
+        this.tabs = {
+            onCreated: new MockEvent(),
+            onUpdated: new MockEvent(),
+            onRemoved: new MockEvent(),
+            onMoved: new MockEvent(),
+            onActivated: new MockEvent(),
+            query: async queryInfo => {
+                if (this.queryGate) {
+                    const gate = this.queryGate;
+                    gate.entered?.();
+                    await gate.promise;
+                }
+                return this.#sortedTabs()
+                    .filter(tab => {
+                        if (queryInfo?.windowId !== undefined && tab.windowId !== queryInfo.windowId) return false;
+                        if (queryInfo?.active !== undefined && tab.active !== queryInfo.active) return false;
+                        if (queryInfo?.index !== undefined && tab.index !== queryInfo.index) return false;
+                        return true;
+                    })
+                    .map(tab => this.#snapshot(tab));
+            },
+            get: async tabId => {
+                const tab = this.tabsById.get(tabId);
+                if (!tab) throw new Error(`No tab with id: ${tabId}`);
+                return this.#snapshot(tab);
+            },
+            create: async createProperties => {
+                const tab = this.#insertTab({
+                    windowId: createProperties.windowId ?? 1,
+                    index: createProperties.index,
+                    url: createProperties.url ?? '',
+                    title: createProperties.title ?? this.#defaultTitleForUrl(createProperties.url ?? ''),
+                    active: createProperties.active !== false
+                });
+                if (tab.active) {
+                    this.#deactivateOthers(tab.windowId, tab.id);
+                }
+                const snapshot = this.#snapshot(tab);
+                this.tabs.onCreated.emit(snapshot);
+                if (tab.active) this.tabs.onActivated.emit({ tabId: tab.id, windowId: tab.windowId });
+                if (typeof this.createHook === 'function') await this.createHook(snapshot);
+                return this.#snapshot(tab);
+            },
+            update: async (tabId, properties) => {
+                const tab = this.tabsById.get(tabId);
+                if (!tab) throw new Error(`No tab with id: ${tabId}`);
+                this.tabUpdates.push({ tabId, properties: { ...properties } });
+                const changed = {};
+                for (const key of ['url', 'title', 'groupId', 'active', 'pendingUrl']) {
+                    if (Object.prototype.hasOwnProperty.call(properties, key) && tab[key] !== properties[key]) {
+                        tab[key] = properties[key];
+                        changed[key] = properties[key];
+                    }
+                }
+                if (properties.active === true) {
+                    this.#deactivateOthers(tab.windowId, tab.id);
+                    tab.active = true;
+                    this.tabs.onActivated.emit({ tabId: tab.id, windowId: tab.windowId });
+                }
+                if (Object.prototype.hasOwnProperty.call(changed, 'url') || Object.prototype.hasOwnProperty.call(changed, 'title')) {
+                    const changeInfo = {};
+                    if (changed.url !== undefined) changeInfo.url = changed.url;
+                    if (changed.title !== undefined) changeInfo.title = changed.title;
+                    if (changed.pendingUrl !== undefined) changeInfo.url = changed.pendingUrl;
+                    this.tabs.onUpdated.emit(tab.id, changeInfo, this.#snapshot(tab));
+                }
+                return this.#snapshot(tab);
+            },
+            remove: async ids => {
+                const idList = Array.isArray(ids) ? ids : [ids];
+                for (const tabId of idList) {
+                    this.operationLog.push({ op: 'tabs.remove', tabId });
+                    const tab = this.tabsById.get(tabId);
+                    if (!tab) throw new Error(`No tab with id: ${tabId}`);
+                    const windowId = tab.windowId;
+                    this.tabsById.delete(tabId);
+                    this.tabs.onRemoved.emit(tabId, { windowId, isWindowClosing: false });
+                }
+            },
+            move: async (ids, moveInfo) => {
+                const idList = Array.isArray(ids) ? ids : [ids];
+                const moved = [];
+                for (const tabId of idList) {
+                    const tab = this.tabsById.get(tabId);
+                    if (!tab) throw new Error(`No tab with id: ${tabId}`);
+                    const sourceWindowId = tab.windowId;
+                    const windowTabs = this.#windowTabsSorted(sourceWindowId);
+                    const fromIndex = tab.index;
+                    windowTabs.splice(windowTabs.findIndex(candidate => candidate.id === tabId), 1);
+                    const targetWindowId = moveInfo.windowId ?? sourceWindowId;
+                    const targetTabs = targetWindowId === sourceWindowId ? windowTabs : this.#windowTabsSorted(targetWindowId);
+                    let targetIndex = moveInfo.index;
+                    if (!Number.isInteger(targetIndex) || targetIndex < 0) targetIndex = targetTabs.length;
+                    targetIndex = Math.max(0, Math.min(targetIndex, targetTabs.length));
+                    tab.windowId = targetWindowId;
+                    targetTabs.splice(targetIndex, 0, tab);
+                    // Assign indices in the new array order; sorting by the old indices would undo the requested move.
+                    targetTabs.forEach((candidate, position) => { candidate.index = position; });
+                    this.operationLog.push({ op: 'tabs.move', tabId, index: targetIndex });
+                    this.tabs.onMoved.emit(tabId, { windowId: targetWindowId, fromIndex, toIndex: targetIndex });
+                    moved.push(this.#snapshot(tab));
+                }
+                return Array.isArray(ids) ? moved : moved[0];
+            },
+            group: async options => {
+                const tabIds = Array.isArray(options.tabIds) ? options.tabIds : [options.tabIds];
+                const tabs = tabIds.map(tabId => {
+                    const tab = this.tabsById.get(tabId);
+                    if (!tab) throw new Error(`No tab with id: ${tabId}`);
+                    return tab;
+                });
+                let groupId = options.groupId;
+                const windowId = tabs[0].windowId;
+                if (groupId === undefined || groupId === null || groupId === -1) {
+                    groupId = this.nextGroupId++;
+                    const group = { id: groupId, windowId, title: '', color: 'grey', collapsed: false };
+                    this.groupsById.set(groupId, group);
+                    this.tabGroups.onCreated.emit({ ...group });
+                } else if (!this.groupsById.has(groupId)) {
+                    throw new Error(`No group with id: ${groupId}`);
+                }
+                for (const tab of tabs) {
+                    tab.groupId = groupId;
+                    this.tabs.onUpdated.emit(tab.id, { groupId }, this.#snapshot(tab));
+                }
+                return groupId;
+            },
+            ungroup: async ids => {
+                const tabIds = Array.isArray(ids) ? ids : [ids];
+                const affectedGroups = new Set();
+                for (const tabId of tabIds) {
+                    const tab = this.tabsById.get(tabId);
+                    if (!tab) throw new Error(`No tab with id: ${tabId}`);
+                    if (tab.groupId !== -1) {
+                        affectedGroups.add(tab.groupId);
+                        tab.groupId = -1;
+                        this.tabs.onUpdated.emit(tab.id, { groupId: -1 }, this.#snapshot(tab));
+                    }
+                }
+                for (const groupId of affectedGroups) {
+                    if (![...this.tabsById.values()].some(tab => tab.groupId === groupId)) {
+                        const group = this.groupsById.get(groupId);
+                        this.groupsById.delete(groupId);
+                        if (group) this.tabGroups.onRemoved.emit({ ...group });
+                    }
+                }
+            }
+        };
+
+        this.tabGroups = {
+            onCreated: new MockEvent(),
+            onUpdated: new MockEvent(),
+            onRemoved: new MockEvent(),
+            get: async groupId => {
+                const group = this.groupsById.get(groupId);
+                if (!group) throw new Error(`No group with id: ${groupId}`);
+                return { ...group };
+            },
+            update: async (groupId, properties) => {
+                const group = this.groupsById.get(groupId);
+                if (!group) throw new Error(`No group with id: ${groupId}`);
+                Object.assign(group, properties);
+                this.tabGroups.onUpdated.emit({ ...group });
+                return { ...group };
+            }
+        };
+    }
+
+    #snapshot(tab) {
+        return { ...tab };
+    }
+
+    #defaultTitleForUrl(url) {
+        if (typeof url !== 'string' || url.length === 0) return '';
+        if (url.startsWith('about:blank')) return 'New Tab';
+        try {
+            const path = new URL(url).pathname.replace(/^\//, '');
+            return path.length > 0 ? `Page ${path}` : `Page ${url}`;
+        } catch {
+            return url;
+        }
+    }
+
+    addWindow(windowId, properties = {}) {
+        const window = { id: windowId, focused: false, ...properties };
+        this.windowsById.set(windowId, window);
+        return window;
+    }
+
+    #windowTabsSorted(windowId) {
+        return [...this.tabsById.values()]
+            .filter(tab => tab.windowId === windowId)
+            .sort((left, right) => left.index - right.index || left.id - right.id);
+    }
+
+    #sortedTabs() {
+        return [...this.tabsById.values()].sort((left, right) => left.windowId - right.windowId || left.index - right.index || left.id - right.id);
+    }
+
+    #reindexWindow(windowId) {
+        const tabs = this.#windowTabsSorted(windowId);
+        tabs.forEach((tab, index) => { tab.index = index; });
+    }
+
+    #deactivateOthers(windowId, exceptTabId) {
+        for (const tab of this.tabsById.values()) {
+            if (tab.windowId === windowId && tab.id !== exceptTabId) tab.active = false;
+        }
+    }
+
+    #insertTab({ windowId, index, url, title, active = false, groupId = -1 }) {
+        if (!this.windowsById.has(windowId)) this.windowsById.set(windowId, { id: windowId, focused: false });
+        const windowTabs = this.#windowTabsSorted(windowId);
+        let insertIndex = Number.isInteger(index) ? Math.max(0, Math.min(index, windowTabs.length)) : windowTabs.length;
+        const tab = {
+            id: this.nextTabId++,
+            windowId,
+            index: insertIndex,
+            url,
+            title,
+            active: Boolean(active),
+            groupId
+        };
+        if (active) this.#deactivateOthers(windowId, tab.id);
+        windowTabs.splice(insertIndex, 0, tab);
+        windowTabs.forEach((candidate, position) => { candidate.index = position; });
+        this.tabsById.set(tab.id, tab);
+        return tab;
+    }
+
+    seedTab({ windowId = 1, id = null, index = null, url = 'about:blank', title = null, active = false, groupId = -1, ...extra } = {}) {
+        if (!this.windowsById.has(windowId)) this.windowsById.set(windowId, { id: windowId, focused: false });
+        if (id !== null) {
+            const existing = this.tabsById.get(id);
+            if (existing) return existing;
+            if (id >= this.nextTabId) this.nextTabId = id + 1;
+        }
+        const windowTabs = this.#windowTabsSorted(windowId);
+        const insertIndex = Number.isInteger(index) ? Math.max(0, Math.min(index, windowTabs.length)) : windowTabs.length;
+        const assignedId = id !== null ? id : this.nextTabId++;
+        const tab = {
+            id: assignedId,
+            windowId,
+            index: insertIndex,
+            url,
+            title: title ?? this.#defaultTitleForUrl(url),
+            active: Boolean(active),
+            groupId,
+            ...extra
+        };
+        if (active) this.#deactivateOthers(windowId, tab.id);
+        windowTabs.splice(insertIndex, 0, tab);
+        windowTabs.forEach((candidate, position) => { candidate.index = position; });
+        this.tabsById.set(tab.id, tab);
+        return { ...tab };
+    }
+
+    seedGroup({ id, windowId = 1, title = 'Group', color = 'blue' }) {
+        const group = { id, windowId, title, color, collapsed: false };
+        this.groupsById.set(id, group);
+        if (id >= this.nextGroupId) this.nextGroupId = id + 1;
+        return { ...group };
+    }
+
+    emitCreated(tabId) {
+        const tab = this.tabsById.get(tabId);
+        if (!tab) throw new Error(`No tab with id: ${tabId}`);
+        this.tabs.onCreated.emit(this.#snapshot(tab));
+    }
+
+    emitTabUpdated(tabId, changeInfo, overrideSnapshot = null) {
+        const tab = overrideSnapshot ?? this.#snapshot(this.tabsById.get(tabId));
+        this.tabs.onUpdated.emit(tabId, changeInfo, tab);
+    }
+
+    setTabSilently(tabId, changes) {
+        const tab = this.tabsById.get(tabId);
+        if (!tab) throw new Error(`No tab with id: ${tabId}`);
+        Object.assign(tab, changes);
+    }
+
+    simulateNavigate(tabId, { url, title = null } = {}) {
+        const tab = this.tabsById.get(tabId);
+        if (!tab) throw new Error(`No tab with id: ${tabId}`);
+        tab.url = url;
+        tab.pendingUrl = undefined;
+        if (title !== null) tab.title = title;
+        this.tabs.onUpdated.emit(tabId, { status: 'loading', url }, this.#snapshot(tab));
+        if (title !== null) {
+            this.tabs.onUpdated.emit(tabId, { status: 'complete', title }, this.#snapshot(tab));
+        }
+    }
+
+    closeTabExternally(tabId) {
+        const tab = this.tabsById.get(tabId);
+        if (!tab) throw new Error(`No tab with id: ${tabId}`);
+        const windowId = tab.windowId;
+        this.tabsById.delete(tabId);
+        this.tabs.onRemoved.emit(tabId, { windowId, isWindowClosing: false });
+    }
+
+    blockNextQuery() {
+        let release;
+        let enteredResolve;
+        const entered = new Promise(resolve => { enteredResolve = resolve; });
+        const promise = new Promise(resolve => { release = resolve; });
+        this.queryGate = { promise, entered: enteredResolve };
+        return {
+            entered,
+            release: () => {
+                this.queryGate = null;
+                release();
+            }
+        };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Harness and polling helpers
+// ---------------------------------------------------------------------------
+
+const waitFor = async (condition, label = 'condition', timeoutMs = 2500) => {
+    const deadline = Date.now() + timeoutMs;
+    let lastError = null;
+    while (Date.now() < deadline) {
+        try {
+            const result = await condition();
+            if (result) return result;
+        } catch (error) {
+            lastError = error;
+        }
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    throw new Error(`Timed out waiting for ${label}${lastError ? `: ${lastError.message}` : ''}`);
+};
+
+const createSyncHarness = async ({
+    windowId = 1,
+    ungroupSettleMs = 0,
+    isInternalTab = undefined,
+    mock = new MockChrome()
+} = {}) => {
+    let uuidCounter = 0;
+    let clockCounter = 0;
+    const driver = new MemoryLogicalDriver();
+    const pipeline = new MutationPipeline({ store: driver, maxBatchSize: 64 });
+    const repository = new LogicalRepository({
+        store: driver,
+        pipeline,
+        cacheSize: 64,
+        createUuid: () => `logical-${++uuidCounter}`,
+        clock: () => 1000 + (++clockCounter)
+    });
+    await repository.init();
+    const sessionReceipt = await repository.createSession({ name: 'Test Session' });
+    await sessionReceipt.materialized;
+    const sessionId = sessionReceipt.value.sessionId;
+    mock.addWindow(windowId);
+    const windowSessions = new Map([[windowId, sessionId]]);
+    const liveTabSync = new LiveTabSync({
+        chrome: mock,
+        repository,
+        getWindowSession: id => windowSessions.get(id) ?? null,
+        isInternalTab,
+        clock: () => 5000 + (++clockCounter),
+        ungroupSettleMs
+    });
+    return {
+        mock,
+        driver,
+        pipeline,
+        repository,
+        liveTabSync,
+        sessionId,
+        windowId,
+        windowSessions,
+        async readNodes() {
+            await repository.materializePending();
+            return repository.store.readAll('nodes');
+        },
+        async readLiveLinks() {
+            await repository.materializePending();
+            return repository.store.readAll('liveLinks');
+        },
+        async pageItems(containerId) {
+            return (await repository.getContainerPage(containerId, { limit: 1000 })).items;
+        },
+        async createLogicalTab({ sessionId: targetSession = sessionId, containerId = sessionId, url, title, anchorLogicalId = null, relation = 'after' } = {}) {
+            const receipt = await repository.createTab({
+                sessionId: targetSession,
+                containerId,
+                url,
+                title,
+                anchorLogicalId,
+                relation
+            });
+            await receipt.materialized;
+            return receipt.value;
+        },
+        async attachNative(tab, logicalId) {
+            const receipt = await repository.attachLive({
+                nativeTabId: tab.id,
+                windowId: tab.windowId,
+                groupId: tab.groupId ?? -1,
+                index: tab.index ?? 0,
+                url: tab.url,
+                title: tab.title,
+                lastKnownUrl: tab.url,
+                lastKnownTitle: tab.title
+            }, logicalId);
+            await receipt.materialized;
+        }
+    };
+};
+
+// ---------------------------------------------------------------------------
+// Ownership and internal filtering
+// ---------------------------------------------------------------------------
+
+test('LiveTabOwnership reference counts, Set-like iteration and idempotent delete', () => {
+    const ownership = new LiveTabOwnership();
+    assert.equal(ownership.has(7), false);
+    assert.equal(ownership.delete(7), false);
+    assert.equal(ownership.add(7), ownership);
+    ownership.add(7).add(9);
+    assert.equal(ownership.has(7), true);
+    assert.equal(ownership.has(9), true);
+    assert.deepEqual([...ownership].sort((a, b) => a - b), [7, 9]);
+    assert.equal(ownership.delete(7), true);
+    assert.equal(ownership.has(7), true, 'second reference must keep ownership active');
+    assert.equal(ownership.delete(7), true);
+    assert.equal(ownership.has(7), false);
+    assert.equal(ownership.delete(7), false);
+    assert.deepEqual([...ownership], [9]);
+});
+
+test('default internal detection excludes MRU popup and workspace bridge pages', () => {
+    const chrome = { runtime: { getURL: relative => `chrome-extension://abc/${relative}` } };
+    assert.equal(defaultIsInternalTab({ url: 'chrome-extension://abc/mru/popup.html' }, chrome), true);
+    assert.equal(defaultIsInternalTab({ url: 'chrome-extension://abc/mru/popup.html?bridge=workspace' }, chrome), true);
+    assert.equal(defaultIsInternalTab({ url: 'chrome://extensions' }, chrome), false);
+    assert.equal(defaultIsInternalTab({ url: 'https://example.test/', internalTab: true }, chrome), true);
+});
+
+test('start is idempotent and stop removes listeners or safely falls back when removeListener is absent', async () => {
+    const harness = await createSyncHarness({ ungroupSettleMs: 500 });
+    const { liveTabSync, mock } = harness;
+    liveTabSync.start();
+    liveTabSync.start();
+    assert.equal(mock.tabs.onCreated.listenerCount, 1);
+    assert.equal(mock.tabs.onUpdated.listenerCount, 1);
+    assert.equal(mock.tabs.onMoved.listenerCount, 1);
+    assert.equal(mock.tabGroups.onUpdated.listenerCount, 1);
+
+    // A mapped live tab with a pending ungroup timer must have the timer cancelled by stop.
+    const tab = mock.seedTab({ windowId: 1, url: 'https://timer.test/', title: 'Timer' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'initial live link');
+    const logicalId = harness.repository.liveByNativeTabId.get(tab.id);
+    mock.emitTabUpdated(tab.id, { groupId: -1 });
+    assert.equal(liveTabSync.ungroupTimers.size, 1);
+    liveTabSync.stop();
+    assert.equal(liveTabSync.ungroupTimers.size, 0);
+    assert.equal(mock.tabs.onCreated.listenerCount, 0);
+    assert.equal(mock.tabs.onUpdated.listenerCount, 0);
+    assert.equal(mock.tabs.onMoved.listenerCount, 0);
+    assert.equal(mock.tabGroups.onUpdated.listenerCount, 0);
+    // Stopped instance ignores retained callbacks even if a mock cannot remove them.
+    const retained = [...mock.tabs.onUpdated.ordered];
+    mock.tabs.onUpdated.listeners = new Set(retained);
+    for (const handler of retained) handler(tab.id, { title: 'Ignored after stop' }, { ...tab });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal((await harness.repository.getNode(logicalId)).containerId, harness.sessionId);
+    assert.equal((await harness.repository.getNode(logicalId)).title, 'Timer');
+
+    // Missing removeListener must not throw.
+    const fallbackMock = new MockChrome();
+    fallbackMock.tabs.onMoved = new MockEvent({ removable: false });
+    fallbackMock.tabs.onRemoved = new MockEvent({ removable: false });
+    const fallback = new LiveTabSync({
+        chrome: fallbackMock,
+        repository: harness.repository,
+        getWindowSession: () => harness.sessionId
+    });
+    fallback.start();
+    assert.equal(fallbackMock.tabs.onMoved.listenerCount, 1);
+    assert.doesNotThrow(() => fallback.stop());
+    // Retained callback is ignored because stop incremented the listener generation.
+    const retainedMoved = [...fallbackMock.tabs.onMoved.ordered][0];
+    fallbackMock.tabGroups.onUpdated.emit({ id: 100, windowId: 1, title: 'Nope', color: 'red' });
+    retainedMoved(tab.id, { windowId: 1 });
+    await new Promise(resolve => setTimeout(resolve, 10));
+});
+
+// ---------------------------------------------------------------------------
+// Event imports, sync overlap, mounts and unmounts
+// ---------------------------------------------------------------------------
+
+test('onCreated imports a native tab once while overlapping syncWindowToSession is serialized per tab', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, index: 0, url: 'https://overlap.test/', title: 'Overlap' });
+    const gate = mock.blockNextQuery();
+    const syncPromise = liveTabSync.syncWindowToSession(1, sessionId);
+    await gate.entered;
+    // Event arrives while initial sync is waiting on its native query; both operations target the same native tab id.
+    mock.emitCreated(tab.id);
+    gate.release();
+    const result = await syncPromise;
+    await waitFor(async () => {
+        const nodes = await harness.readNodes();
+        const links = await harness.readLiveLinks();
+        return nodes.length === 1 && links.length === 1;
+    }, 'single logical node and live link');
+    const nodes = await harness.readNodes();
+    const links = await harness.readLiveLinks();
+    assert.equal(nodes.length, 1);
+    assert.equal(nodes[0].url, 'https://overlap.test/');
+    assert.equal(links.length, 1);
+    assert.equal(links[0].nativeTabId, tab.id);
+    assert.equal(links[0].logicalId, nodes[0].logicalId);
+    assert.equal(result.attached + result.created, 1);
+    assert.equal(result.skipped, 0);
+    assert.equal(repository.liveByNativeTabId.get(tab.id), nodes[0].logicalId);
+});
+
+test('double concurrent focusOrMountLogicalTab mounts one native tab, focuses existing, and does not create a second logical record', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    liveTabSync.start();
+    const saved = await harness.createLogicalTab({ url: 'https://saved.test/page', title: 'Saved tab' });
+    // Let the listener observe onCreated and attach through the shared pending token before tabs.create resolves.
+    mock.createHook = async () => { await new Promise(resolve => setTimeout(resolve, 10)); };
+    const [first, second] = await Promise.all([
+        liveTabSync.focusOrMountLogicalTab(1, saved.logicalId),
+        liveTabSync.focusOrMountLogicalTab(1, saved.logicalId)
+    ]);
+    assert.equal(first.action, 'mounted');
+    assert.equal(second.action, 'mounted');
+    assert.equal(first.tabId, second.tabId);
+    assert.equal(first.logicalId, saved.logicalId);
+    mock.createHook = null;
+    const nodes = await harness.readNodes();
+    const links = await harness.readLiveLinks();
+    assert.equal(nodes.length, 1, 'mount must reuse the existing logical node');
+    assert.equal(nodes[0].logicalId, saved.logicalId);
+    assert.equal(links.length, 1);
+    assert.equal(links[0].nativeTabId, first.tabId);
+    assert.equal(links[0].logicalId, saved.logicalId);
+    const nativeTabs = await mock.tabs.query({ windowId: 1 });
+    assert.equal(nativeTabs.length, 1);
+    assert.equal(nativeTabs[0].id, first.tabId);
+
+    const focused = await liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    assert.equal(focused.action, 'focused');
+    assert.equal(focused.tabId, first.tabId);
+    assert.equal((await mock.tabs.query({ windowId: 1 })).length, 1);
+    assert.equal((await harness.readNodes()).length, 1);
+    assert.equal((await harness.readLiveLinks()).length, 1);
+    assert.ok(mock.tabUpdates.some(entry => entry.tabId === first.tabId && entry.properties.active === true));
+    assert.ok(mock.windowUpdates.some(entry => entry.windowId === 1 && entry.properties.focused === true));
+    assert.equal((await repository.getNode(saved.logicalId)).url, 'https://saved.test/page');
+});
+
+test('unmountLogicalIds materializes latest URL/title before tabs.remove, keeps the logical node, and detaches live link after close', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, url: 'https://initial.test/', title: 'Initial' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'imported live tab');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    assert.ok(logicalId);
+
+    // Mutate native facts without an onUpdated event so only the unmount pre-close re-read captures the final metadata.
+    mock.setTabSilently(tab.id, { url: 'https://final.test/page', title: 'Final title' });
+
+    const order = [];
+    const originalUpdate = repository.updateTabMetadata.bind(repository);
+    repository.updateTabMetadata = async (targetLogicalId, patch) => {
+        const receipt = await originalUpdate(targetLogicalId, patch);
+        const materialized = receipt.materialized.then(() => { order.push('metadata-materialized'); });
+        return { ...receipt, materialized };
+    };
+    const originalRemove = mock.tabs.remove;
+    mock.tabs.remove = async ids => {
+        order.push('tabs.remove');
+        return originalRemove.call(mock.tabs, ids);
+    };
+
+    const result = await liveTabSync.unmountLogicalIds([logicalId]);
+    assert.deepEqual(result, { unmountedIds: [logicalId], failedIds: [] });
+    assert.ok(order.includes('metadata-materialized'));
+    assert.ok(order.includes('tabs.remove'));
+    assert.ok(order.indexOf('metadata-materialized') < order.indexOf('tabs.remove'), `expected materialization before remove, got ${order.join(' -> ')}`);
+    const nodes = await harness.readNodes();
+    const links = await harness.readLiveLinks();
+    assert.equal(nodes.length, 1, 'logical node must remain after unmount');
+    assert.equal(nodes[0].logicalId, logicalId);
+    assert.equal(nodes[0].url, 'https://final.test/page');
+    assert.equal(nodes[0].title, 'Final title');
+    assert.equal((await repository.getNode(logicalId)).url, 'https://final.test/page');
+    assert.equal(links.length, 0, 'live link must be detached after confirmed native close');
+    assert.equal((await mock.tabs.query({ windowId: 1 })).length, 0);
+});
+
+test('user native close detaches live link but keeps the logical node', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, url: 'https://closing.test/', title: 'Closing' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'imported tab before close');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    mock.closeTabExternally(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 0, 'live link detached on removed');
+    const nodes = await harness.readNodes();
+    const links = await harness.readLiveLinks();
+    assert.equal(nodes.length, 1);
+    assert.equal(nodes[0].logicalId, logicalId);
+    assert.equal(nodes[0].url, 'https://closing.test/');
+    assert.equal(links.length, 0);
+    assert.equal(repository.liveByNativeTabId.has(tab.id), false);
+    assert.equal((await repository.getNode(logicalId)).containerId, harness.sessionId);
+});
+
+// ---------------------------------------------------------------------------
+// Ownership feedback suppression, external group changes, stale snapshots
+// ---------------------------------------------------------------------------
+
+test('ownership suppresses programmatic group/move feedback while external group changes apply once and stale snapshots are ignored', async () => {
+    const harness = await createSyncHarness({ ungroupSettleMs: 0 });
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    liveTabSync.start();
+
+    const tabA = mock.seedTab({ windowId: 1, index: 0, url: 'https://a.test/', title: 'A' });
+    const tabB = mock.seedTab({ windowId: 1, index: 1, url: 'https://b.test/', title: 'B' });
+    mock.emitCreated(tabA.id);
+    mock.emitCreated(tabB.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 2, 'two imported tabs');
+    await waitFor(async () => (await harness.pageItems(sessionId)).length === 2, 'two logical root items');
+    const logicalA = repository.liveByNativeTabId.get(tabA.id);
+    const logicalB = repository.liveByNativeTabId.get(tabB.id);
+
+    const moveCalls = [];
+    const originalMoveNodes = repository.moveNodes.bind(repository);
+    repository.moveNodes = async (ids, targetContainerId, position) => {
+        moveCalls.push({ ids: [...ids], targetContainerId, position });
+        return originalMoveNodes(ids, targetContainerId, position);
+    };
+
+    // External genuine group change: one logical group node is created and A moves into its container exactly once.
+    const nativeGroupId = await mock.tabs.group({ tabIds: [tabA.id] });
+    await waitFor(async () => {
+        const nodeA = await repository.getNode(logicalA);
+        return nodeA && nodeA.containerId !== sessionId;
+    }, 'external group membership applied');
+    const nodeAAfterGroup = await repository.getNode(logicalA);
+    const logicalGroupId = nodeAAfterGroup.containerId;
+    const groupNode = await repository.getNode(logicalGroupId);
+    assert.equal(groupNode.kind, 'group');
+    assert.equal(moveCalls.filter(call => call.ids.includes(logicalA)).length, 1);
+    let groupLinks = await repository.getNativeGroupLinks(1);
+    assert.ok(groupLinks.some(link => link.nativeGroupId === nativeGroupId && link.logicalGroupId === logicalGroupId && link.sessionId === sessionId));
+
+    // tabGroups.onUpdated refreshes logical group metadata without bookmarks.
+    await mock.tabGroups.update(nativeGroupId, { title: 'Work', color: 'blue' });
+    await waitFor(async () => {
+        const node = await repository.getNode(logicalGroupId);
+        return node && node.name === 'Work' && node.color === 'blue';
+    }, 'group metadata refreshed from tabGroups.onUpdated');
+
+    // Programmatic operation holds ownership and produces temporary -1 ungroup plus onMoved feedback.
+    const rootBefore = (await harness.pageItems(sessionId)).map(item => item.logicalId);
+    const moveCountBefore = moveCalls.length;
+    liveTabSync.ownership.add(tabA.id);
+    try {
+        // Emit both events while ownership is still held; ownership must be sampled at receipt time.
+        mock.emitTabUpdated(tabA.id, { groupId: -1 }, { ...(await mock.tabs.get(tabA.id)), groupId: -1 });
+        mock.tabs.onMoved.emit(tabA.id, { windowId: 1, fromIndex: 0, toIndex: 1 });
+    } finally {
+        liveTabSync.ownership.delete(tabA.id);
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal((await repository.getNode(logicalA)).containerId, logicalGroupId, 'feedback must not ungroup logical tab');
+    assert.equal(moveCalls.length, moveCountBefore, 'owned feedback must not move logical nodes');
+    assert.deepEqual((await harness.pageItems(sessionId)).map(item => item.logicalId), rootBefore);
+
+    // Stale snapshot: payload says group 4242 but current native tab is still ungrouped.
+    mock.emitTabUpdated(tabB.id, { groupId: 4242 }, { ...(await mock.tabs.get(tabB.id)), groupId: -1 });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal((await repository.getNode(logicalB)).containerId, sessionId, 'stale snapshot must be ignored');
+    assert.equal(moveCalls.length, moveCountBefore);
+    assert.equal((await harness.readNodes()).length, 3, 'no logical group node created for stale snapshot');
+
+    // External genuine ungroup moves A back to the root session container once.
+    const moveCountBeforeUngroup = moveCalls.length;
+    await mock.tabs.ungroup([tabA.id]);
+    await waitFor(async () => (await repository.getNode(logicalA)).containerId === sessionId, 'external ungroup applied');
+    await waitFor(async () => {
+        groupLinks = await repository.getNativeGroupLinks(1);
+        return !groupLinks.some(link => link.nativeGroupId === nativeGroupId);
+    }, 'native group link removed with native group removal');
+    assert.equal(moveCalls.length, moveCountBeforeUngroup + 1, 'external ungroup must move logical tab once');
+});
+
+// ---------------------------------------------------------------------------
+// Placement integration through onCreated with saved-only neighbors
+// ---------------------------------------------------------------------------
+
+test('onCreated left-live-anchor preserves saved-only suffix after the live anchor', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    const savedA = await harness.createLogicalTab({ url: 'https://a.test/', title: 'A' });
+    const savedS = await harness.createLogicalTab({ url: 'https://s.test/', title: 'S', anchorLogicalId: savedA.logicalId, relation: 'after' });
+    const nativeA = mock.seedTab({ windowId: 1, index: 0, url: 'https://a.test/', title: 'A' });
+    await harness.attachNative(nativeA, savedA.logicalId);
+    liveTabSync.start();
+    const createdTab = await mock.tabs.create({ windowId: 1, url: 'https://x.test/', active: true });
+    await waitFor(async () => (await harness.readLiveLinks()).length === 2, 'X imported beside live A');
+    const order = (await harness.pageItems(sessionId)).map(item => item.url);
+    assert.deepEqual(order, ['https://a.test/', 'https://x.test/', 'https://s.test/']);
+    const xLogicalId = repository.liveByNativeTabId.get(createdTab.id);
+    assert.ok(xLogicalId && xLogicalId !== savedA.logicalId && xLogicalId !== savedS.logicalId);
+});
+
+test('onCreated right-before fallback preserves a saved-only prefix', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    const savedS = await harness.createLogicalTab({ url: 'https://s.test/', title: 'S' });
+    const savedA = await harness.createLogicalTab({ url: 'https://a.test/', title: 'A', anchorLogicalId: savedS.logicalId, relation: 'after' });
+    const savedB = await harness.createLogicalTab({ url: 'https://b.test/', title: 'B', anchorLogicalId: savedA.logicalId, relation: 'after' });
+    const nativeA = mock.seedTab({ windowId: 1, index: 1, url: 'https://a.test/', title: 'A' });
+    await harness.attachNative(nativeA, savedA.logicalId);
+    liveTabSync.start();
+    const createdTab = await mock.tabs.create({ windowId: 1, index: 0, url: 'https://x.test/', active: true });
+    await waitFor(async () => (await harness.readLiveLinks()).length === 2, 'X imported before live A');
+    const order = (await harness.pageItems(sessionId)).map(item => item.url);
+    assert.deepEqual(order, ['https://s.test/', 'https://x.test/', 'https://a.test/', 'https://b.test/']);
+    assert.ok(repository.liveByNativeTabId.get(createdTab.id));
+    assert.ok(savedS.logicalId && savedB.logicalId);
+});
+
+test('onCreated ungrouped tab after a grouped live member anchors at the group boundary in root', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    const groupReceipt = await repository.createGroup({ sessionId, containerId: sessionId, name: 'G', color: 'blue' });
+    await groupReceipt.materialized;
+    const logicalGroup = groupReceipt.value;
+    const member = await harness.createLogicalTab({ containerId: logicalGroup.logicalId, url: 'https://member.test/', title: 'Member' });
+    const later = await harness.createLogicalTab({ url: 'https://later.test/', title: 'Later', anchorLogicalId: logicalGroup.logicalId, relation: 'after' });
+    const nativeGroupId = 77;
+    mock.seedGroup({ id: nativeGroupId, windowId: 1, title: 'Native G', color: 'blue' });
+    const nativeMember = mock.seedTab({ windowId: 1, index: 0, url: 'https://member.test/', title: 'Member', groupId: nativeGroupId });
+    await harness.attachNative(nativeMember, member.logicalId);
+    const linkReceipt = await repository.upsertNativeGroupLink({
+        windowId: 1,
+        nativeGroupId,
+        sessionId,
+        logicalGroupId: logicalGroup.logicalId,
+        updatedAt: 1234
+    });
+    await linkReceipt.materialized;
+
+    liveTabSync.start();
+    const createdTab = await mock.tabs.create({ windowId: 1, url: 'https://x.test/', active: true });
+    await waitFor(async () => (await harness.readLiveLinks()).length === 2, 'ungrouped X imported after group');
+    const rootItems = await harness.pageItems(sessionId);
+    assert.deepEqual(rootItems.map(item => item.kind === 'group' ? item.name : item.url), ['G', 'https://x.test/', 'https://later.test/']);
+    const xLogicalId = repository.liveByNativeTabId.get(createdTab.id);
+    const xNode = await repository.getNode(xLogicalId);
+    assert.equal(xNode.containerId, sessionId, 'new ungrouped tab must not enter the native/logical group');
+    const groupChildren = await harness.pageItems(logicalGroup.logicalId);
+    assert.deepEqual(groupChildren.map(item => item.url), ['https://member.test/']);
+    assert.ok(later.logicalId);
+});
+
+// ---------------------------------------------------------------------------
+// Restart reconciliation, internal filtering and metadata updates
+// ---------------------------------------------------------------------------
+
+test('protected bridge tab IDs and excludeNativeTabIds skip import/unmount and allow explicit handling after unprotect', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    liveTabSync.start();
+
+    // One ordinary tab and one simulated temporary bridge tab whose ID is protected and excluded from sync.
+    const ordinaryTab = mock.seedTab({ windowId: 1, index: 0, url: 'https://ordinary.test/', title: 'Ordinary' });
+    const bridgeTab = mock.seedTab({ windowId: 1, index: 1, url: 'https://bridge-target.test/', title: 'Bridge' });
+    liveTabSync.addProtectedTabId(bridgeTab.id);
+    assert.equal(liveTabSync.isProtectedTabId(bridgeTab.id), true);
+    assert.equal(liveTabSync.isProtectedTabId(ordinaryTab.id), false);
+
+    // excludeNativeTabIds accepts a Set (and takes precedence over other inclusion rules).
+    const syncResult = await liveTabSync.syncWindowToSession(1, sessionId, { excludeNativeTabIds: new Set([bridgeTab.id]), includeBridge: true });
+    assert.deepEqual(syncResult, { attached: 0, created: 1, skipped: 1 });
+    let nodes = await harness.readNodes();
+    let links = await harness.readLiveLinks();
+    assert.equal(nodes.length, 1);
+    assert.equal(nodes[0].url, 'https://ordinary.test/');
+    assert.equal(links.length, 1);
+    assert.equal(links[0].nativeTabId, ordinaryTab.id);
+    assert.equal(links.some(link => link.nativeTabId === bridgeTab.id), false);
+    assert.equal(nodes.some(node => node.url === 'https://bridge-target.test/'), false);
+    assert.ok(await mock.tabs.get(bridgeTab.id), 'protected bridge tab must remain open');
+
+    // Event-driven import also ignores the protected bridge tab completely.
+    mock.emitCreated(bridgeTab.id);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal((await harness.readNodes()).length, 1);
+    assert.equal((await harness.readLiveLinks()).length, 1);
+    assert.equal(repository.liveByNativeTabId.has(bridgeTab.id), false);
+
+    // Removing protection later allows explicit handling (creation of a logical node and live link).
+    assert.equal(liveTabSync.removeProtectedTabId(bridgeTab.id), true);
+    assert.equal(liveTabSync.isProtectedTabId(bridgeTab.id), false);
+    mock.emitCreated(bridgeTab.id);
+    await waitFor(async () => {
+        const currentLinks = await harness.readLiveLinks();
+        return currentLinks.some(link => link.nativeTabId === bridgeTab.id);
+    }, 'unprotected bridge tab imported explicitly');
+    const bridgeLogicalId = repository.liveByNativeTabId.get(bridgeTab.id);
+    assert.ok(bridgeLogicalId);
+    assert.equal((await harness.readLiveLinks()).length, 2);
+
+    // Protecting a mapped native ID suppresses unmount without reporting it closed or failed and never closes the tab.
+    liveTabSync.addProtectedTabId(bridgeTab.id);
+    const protectedUnmount = await liveTabSync.unmountLogicalIds([bridgeLogicalId]);
+    assert.deepEqual(protectedUnmount, { unmountedIds: [], failedIds: [] });
+    assert.ok(await mock.tabs.get(bridgeTab.id), 'protected native tab must never be closed by unmountLogicalIds');
+    assert.ok((await harness.readLiveLinks()).some(link => link.nativeTabId === bridgeTab.id), 'protected live link must remain attached');
+    assert.ok((await harness.readNodes()).some(node => node.logicalId === bridgeLogicalId), 'logical node must remain');
+
+    // Removing protection allows explicit unmount to close and detach it while keeping the logical node.
+    assert.equal(liveTabSync.removeProtectedTabId(bridgeTab.id), true);
+    const unprotectedUnmount = await liveTabSync.unmountLogicalIds([bridgeLogicalId]);
+    assert.deepEqual(unprotectedUnmount, { unmountedIds: [bridgeLogicalId], failedIds: [] });
+    let bridgeGone = false;
+    try { await mock.tabs.get(bridgeTab.id); } catch { bridgeGone = true; }
+    assert.equal(bridgeGone, true);
+    assert.ok((await harness.readNodes()).some(node => node.logicalId === bridgeLogicalId));
+    assert.equal((await harness.readLiveLinks()).some(link => link.nativeTabId === bridgeTab.id), false);
+    // The ordinary tab/live link remains untouched throughout.
+    assert.ok((await harness.readLiveLinks()).some(link => link.nativeTabId === ordinaryTab.id));
+    assert.equal(repository.liveByNativeTabId.get(ordinaryTab.id), links[0].logicalId);
+});
+
+test('syncWindowToSession reconciles changed native tab ids one-to-one by URL and native order over the session live set', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    const first = await harness.createLogicalTab({ url: 'https://same.test/', title: 'First' });
+    const second = await harness.createLogicalTab({ url: 'https://same.test/', title: 'Second' });
+    // Persisted pre-restart live links with old native ids and matching lastKnown metadata.
+    for (const [oldNativeId, logicalId, index] of [[100, first.logicalId, 0], [101, second.logicalId, 1]]) {
+        const receipt = await repository.attachLive({
+            nativeTabId: oldNativeId,
+            windowId: 1,
+            groupId: -1,
+            index,
+            url: 'https://same.test/',
+            title: 'First',
+            lastKnownUrl: 'https://same.test/',
+            lastKnownTitle: 'First',
+            lastKnownIndex: index
+        }, logicalId);
+        await receipt.materialized;
+    }
+    // Browser restart yields new native ids and fresh native tabs with the same URLs/titles in order.
+    const newFirstTab = mock.seedTab({ windowId: 1, index: 0, url: 'https://same.test/', title: 'First' });
+    const newSecondTab = mock.seedTab({ windowId: 1, index: 1, url: 'https://same.test/', title: 'Second' });
+    assert.ok(newFirstTab.id !== 100 && newSecondTab.id !== 101);
+    const result = await liveTabSync.syncWindowToSession(1, sessionId);
+    assert.deepEqual(result, { attached: 2, created: 0, skipped: 0 });
+    assert.equal(repository.liveByNativeTabId.get(newFirstTab.id), first.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(newSecondTab.id), second.logicalId);
+    const links = await harness.readLiveLinks();
+    assert.equal(links.length, 2, 'old native ids must be detached when replaced by matched new ids');
+    assert.deepEqual(links.map(link => link.nativeTabId).sort((a, b) => a - b), [newFirstTab.id, newSecondTab.id].sort((a, b) => a - b));
+    assert.equal((await harness.readNodes()).length, 2, 'restart reconciliation must not duplicate logical nodes');
+});
+
+test('syncWindowToSession skips internal/mru tabs, imports normal tabs sequentially, and supports includeBridge', async () => {
+    const harness = await createSyncHarness({ isInternalTab: tab => Boolean(tab?.internalTab) || /^chrome-extension:\/\/[^/]+\/mru\//.test(tab?.url ?? '') });
+    const { mock, liveTabSync, sessionId } = harness;
+    mock.seedTab({ windowId: 1, index: 0, url: 'https://one.test/', title: 'One' });
+    mock.seedTab({ windowId: 1, index: 1, url: 'chrome-extension://test-extension/mru/popup.html', title: 'MRU' });
+    mock.seedTab({ windowId: 1, index: 2, url: 'https://two.test/', title: 'Two' });
+    mock.seedTab({ windowId: 1, index: 3, url: 'https://three.test/', title: 'Three', internalTab: true });
+    const result = await liveTabSync.syncWindowToSession(1, sessionId);
+    assert.deepEqual(result, { attached: 0, created: 2, skipped: 2 });
+    const order = (await harness.pageItems(sessionId)).map(item => item.url);
+    assert.deepEqual(order, ['https://one.test/', 'https://two.test/']);
+    assert.equal((await harness.readNodes()).length, 2);
+    assert.equal((await harness.readLiveLinks()).length, 2);
+});
+
+test('focusOrMountLogicalTab mounts a grouped logical tab into a native group and records the nativeGroupLink', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    const groupReceipt = await repository.createGroup({ sessionId, containerId: sessionId, name: 'Saved Group', color: 'green' });
+    await groupReceipt.materialized;
+    const logicalGroup = groupReceipt.value;
+    const saved = await harness.createLogicalTab({ containerId: logicalGroup.logicalId, url: 'https://group-mounted.test/', title: 'Group mounted' });
+    liveTabSync.start();
+    const result = await liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    assert.equal(result.action, 'mounted');
+    const mountedTab = await mock.tabs.get(result.tabId);
+    assert.ok(Number.isInteger(mountedTab.groupId) && mountedTab.groupId !== -1, 'mounted grouped logical tab must join a native group');
+    const nativeGroup = await mock.tabGroups.get(mountedTab.groupId);
+    assert.equal(nativeGroup.title, 'Saved Group');
+    assert.equal(nativeGroup.color, 'green');
+    const links = await repository.getNativeGroupLinks(1);
+    assert.ok(links.some(link => link.nativeGroupId === mountedTab.groupId && link.logicalGroupId === logicalGroup.logicalId));
+    const liveLinks = await harness.readLiveLinks();
+    assert.equal(liveLinks.length, 1);
+    assert.equal(liveLinks[0].nativeGroupId, mountedTab.groupId);
+    assert.equal((await repository.getNode(saved.logicalId)).containerId, logicalGroup.logicalId);
+});
+
+test('unmountLogicalIds collects failures without throwing away successful unmounts', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const firstTab = mock.seedTab({ windowId: 1, index: 0, url: 'https://unmount-one.test/', title: 'One' });
+    const secondTab = mock.seedTab({ windowId: 1, index: 1, url: 'https://unmount-two.test/', title: 'Two' });
+    mock.emitCreated(firstTab.id);
+    mock.emitCreated(secondTab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 2, 'two live tabs before unmount batch');
+    const firstLogicalId = repository.liveByNativeTabId.get(firstTab.id);
+    const secondLogicalId = repository.liveByNativeTabId.get(secondTab.id);
+    const originalRemove = mock.tabs.remove;
+    mock.tabs.remove = async ids => {
+        const idList = Array.isArray(ids) ? ids : [ids];
+        if (idList.includes(firstTab.id)) throw new Error('simulated native close failure');
+        return originalRemove.call(mock.tabs, ids);
+    };
+    const result = await liveTabSync.unmountLogicalIds([firstLogicalId, secondLogicalId]);
+    assert.deepEqual(result.unmountedIds, [secondLogicalId]);
+    assert.deepEqual(result.failedIds, [firstLogicalId]);
+    const links = await harness.readLiveLinks();
+    assert.ok(links.some(link => link.nativeTabId === firstTab.id && link.logicalId === firstLogicalId), 'failed close must keep its live link');
+    assert.ok(!links.some(link => link.nativeTabId === secondTab.id), 'successful close must detach its live link');
+    const nodes = await harness.readNodes();
+    assert.equal(nodes.length, 2, 'logical nodes are preserved for both failed and successful unmounts');
+    assert.equal((await mock.tabs.query({ windowId: 1 })).some(tab => tab.id === firstTab.id), true);
+});
+
+test('metadata onUpdated updates logical URL/title and URL checkpoints flush before unmount', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, url: 'https://start.test/', title: 'Start' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'initial tab import');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    mock.simulateNavigate(tab.id, { url: 'https://navigated.test/article', title: 'Navigated title' });
+    await waitFor(async () => {
+        const node = await repository.getNode(logicalId);
+        return node && node.url === 'https://navigated.test/article' && node.title === 'Navigated title';
+    }, 'metadata update persisted to logical node');
+    await liveTabSync.flushTabMetadata(tab.id);
+    const stored = (await harness.readNodes()).find(node => node.logicalId === logicalId);
+    assert.equal(stored.url, 'https://navigated.test/article');
+    assert.equal(stored.title, 'Navigated title');
+});
