@@ -197,6 +197,8 @@ nativeGroupId: number                -1 when ungrouped
 lastKnownUrl: string
 lastKnownTitle: string
 lastKnownIndex: number
+lastPersistedUrl: string             nodes row was materialized with this URL; maintained on disk
+lastPersistedTitle: string           nodes row was materialized with this title; maintained on disk
 unmountPending?: boolean             transient state, cleared or reconciled on startup
 updatedAt: number
 ```
@@ -208,6 +210,8 @@ Indexes:
 - Non-unique `bySessionId` on `sessionId` (session-scoped live-only queries).
 
 Do not index by URL. On startup, matching uses the small live association table and native live tabs, not all saved nodes.
+
+`lastPersistedUrl` and `lastPersistedTitle` are durable-content markers: on disk they are updated only in the same materialization transaction that writes the corresponding values into the `nodes` record (or when values are verified already present in that materialized record). They let the materializer skip redundant `nodes` writes when content has not changed. They never replace journal durability: unmount safety comes from committing the latest metadata checkpoint into `opJournal`.
 
 #### 5.5 `nativeGroupLinks`
 
@@ -274,6 +278,8 @@ bookmarkId: string | null            existing mapped bookmark for update/delete;
 dirtyContent: boolean
 dirtyPosition: boolean
 dirtyGroupMeta: boolean
+anchorLogicalId?: string | null      latest semantic placement anchor for fast export path
+positionRelation?: 'after' | 'before' | null
 tombstone: { title: string, url: string | null, parentBookmarkId: string | null } | null
 revision: number
 ```
@@ -310,6 +316,24 @@ Events are coalesced per bookmark/container, then processed in `lastSeq` order i
 Fields: `{ conflictId, type: 'content'|'move'|'delete'|'folder'|'session-folder', logicalId, bookmarkId, localSnapshot, externalSnapshot, baseSnapshot, createdAt, status: 'pending'|'resolved' }`.
 
 Only unresolved user-relevant conflicts go here. Ordinary nonconflicting imports and exports do not create conflict rows.
+
+#### 5.11 `opJournal` (persistent serial operation queue)
+
+`keyPath: 'seq'` (positive integer assigned by the in-memory mutation pipeline).
+
+Each row is one unapplied, durable operation record:
+
+```text
+seq: number                          monotonic sequence for total ordering
+kind: 'write-set' | 'command'       write-set holds precomputed record values; command is for cold base reads
+writes: Array<{ store: string, key: string | number, op: 'put' | 'delete', value?: Object }>
+command?: Object                     domain command payload, used only for cold base-record commands
+createdAt: number
+```
+
+No `applied` flag is needed. A journal row is deleted in the exact same IndexedDB transaction that applies its materialized writes. If that transaction commits, both the writes and the deletion commit. If it aborts, both roll back and the journal row remains for replay.
+
+`meta` also stores `lastAllocatedSeq` and `lastMaterializedSeq`. Every journal write transaction updates `lastAllocatedSeq` to the highest `seq` included. Startup sequence allocation resumes above `max(meta.lastAllocatedSeq, meta.lastMaterializedSeq, highest pending opJournal.seq)`. Only the background `MutationPipeline` writes domain stores; UI pages, MRU, and bookmark shadow never write `nodes` or `liveLinks` directly.
 
 ---
 
@@ -353,15 +377,17 @@ When `labelBetween` returns null, run `RelabelPlanner.plan(containerId, anchorPo
 
 ### 7. Core repository and domain invariants
 
-Create `LogicalRepository` as the only domain writer for logical records. Background listeners, MRU, and session services call it; they do not write `nodes` directly. Every mutation method returns a result after the IndexedDB transaction commits and then emits domain events for live/sidebar consumers.
+Create `LogicalRepository` as the domain reducer and query interface over logical records, backed by `MutationPipeline` as the **only writer** of domain stores in IndexedDB. Background listeners, MRU, session services, and bookmark import reconciliation call repository methods; none writes `nodes` or `liveLinks` directly to IndexedDB.
+
+For hot cached operations, `LogicalRepository` runs a synchronous reducer that updates the bounded in-memory working set and produces a precomputed write set and domain deltas. It emits those domain deltas immediately with `durabilityState: 'pending-journal'` and returns a `MutationReceipt` without awaiting IndexedDB. The persistent serial queue later commits the write set to `opJournal` (`durable` barrier) and materializes it into the domain tables (`materialized` barrier). On a journal failure, the pipeline rebuilds affected caches from committed IDB and emits corrective deltas; callers awaiting a destructive barrier must abort that destructive step.
 
 Key invariants:
 
 1. `logicalId` never changes. Moving or grouping updates `containerId` and `label` only.
 2. Order relabeling never changes `revision` and never creates outbox entries.
-3. Content changes (`title`, `url`), group metadata changes, and semantic position changes increment `revision` and update outbox flags in the same transaction.
-4. Live link changes update `liveLinks` and emit live-state events, but do not change `revision` for bookmark purposes (they can update a separate `liveStateVersion` if useful; do not reuse logical content revision for bookmark export).
-5. All events emitted to the sidebar after a commit carry `logicalId` and the new `revision`. Consumers ignore stale events with `event.revision < knownRevision` for that node (equality is idempotent).
+3. Content changes (`title`, `url`), group metadata changes, and semantic position changes increment in-memory `revision` and place matching `nodes` and `exportOutbox` changes in the same journal write set, so they materialize atomically.
+4. Live link changes update the in-memory live maps and place `liveLinks` changes in the journal write set, but do not change content `revision` for bookmark purposes (they can update a separate `liveStateVersion` if useful; do not reuse logical content revision for bookmark export).
+5. Domain events emitted to the sidebar carry `logicalId`, the new `revision`, and `durabilityState` (`'pending-journal'` initially; consumers never infer persistence from UI receipt). Consumers ignore stale events with `event.revision < knownRevision` for that node (equality is idempotent). If a journal write fails, rollback/corrective deltas carry the restored revision and explicit error state.
 6. No repository hot-path method scans an entire container to find an item by ID. Use primary key `get(logicalId)`. Neighbor lookup uses `byContainerLabel` with `IDBKeyRange` and a cursor.
 7. Each native `nativeTabId` appears in at most one `liveLinks` row. Attaching a native tab already linked to logical A to logical B updates that row to B in one transaction and emits live-state deltas for both A and B so A’s live indicator is cleared.
 8. A logical node’s `sessionId` always equals its owning container’s session. Moving across sessions updates moved nodes’ `sessionId` and counters (and for a moved group, updates descendant `sessionId` values in bounded batches). When a group moves as a container, only the group node’s `containerId` and bookmark position change; its children stay in that group container, so update their `sessionId` as an internal field update **without** `dirtyPosition` outbox entries or bookmark child moves. A group node must never be moved into its own `logicalId` or into one of its descendant group containers; reject that move before writing.
@@ -371,34 +397,43 @@ Key invariants:
 Required public methods (exact signatures for implementation):
 
 ```javascript
+type MutationReceipt<T> = {
+  seq: number,
+  value: T,
+  durable: Promise<void>,        // resolves after opJournal transaction commit
+  materialized: Promise<void>    // resolves after domain/outbox writes + journal deletion commit
+};
+
 class LogicalRepository {
-  async init(): Promise<void>
-  async createSession({ name }): Promise<SessionRecord>
+  async init(): Promise<void>     // replays pending opJournal rows before resolving ready
+  createSession({ name }): MutationReceipt<SessionRecord>
   async listSessions(): Promise<Array<{ sessionId, name, lastActiveLogicalId, logicalTabCount }>>
   async getSession(sessionId): Promise<SessionRecord | null>
-  async updateSessionMeta(sessionId, patch): Promise<SessionRecord>
-  async getNode(logicalId): Promise<NodeRecord | null>
-  async createTab({ sessionId, containerId, url, title, anchorLogicalId = null, relation = 'after' }): Promise<NodeRecord>
-  async createGroup({ sessionId, containerId, name, color, anchorLogicalId = null, relation = 'after' }): Promise<NodeRecord>
-  async moveNodes(logicalIds, targetContainerId, position): Promise<void>
-  // position = { anchorLogicalId, relation: 'before'|'after' } or { endOfContainer: true }
-  async updateTabMetadata(logicalId, { url, title, favIconUrl = undefined }): Promise<NodeRecord | null>
-  async updateGroupMeta(logicalId, { name, color }): Promise<NodeRecord | null>
-  async attachLive(nativeTabSnapshot, logicalId): Promise<void>
-  async detachLive(nativeTabId, { expectedLogicalId = null } = {}): Promise<string | null>
-  async replaceLiveLinks(links): Promise<void>
+  updateSessionMeta(sessionId, patch): MutationReceipt<SessionRecord>
+  async getNode(logicalId): Promise<NodeRecord | null> // memory cache first, else IDB after materialization barrier
+  createTab({ sessionId, containerId, url, title, anchorLogicalId = null, relation = 'after' }): MutationReceipt<NodeRecord>
+  createGroup({ sessionId, containerId, name, color, anchorLogicalId = null, relation = 'after' }): MutationReceipt<NodeRecord>
+  moveNodes(logicalIds, targetContainerId, position): MutationReceipt<void>
+  // position = { anchorLogicalId, relation: 'before'|'after', exportAnchorLogicalId?, exportRelation? } or { endOfContainer: true }
+  updateTabMetadata(logicalId, { url, title, favIconUrl = undefined }): MutationReceipt<NodeRecord | null>
+  updateGroupMeta(logicalId, { name, color }): MutationReceipt<NodeRecord | null>
+  attachLive(nativeTabSnapshot, logicalId): MutationReceipt<void>
+  detachLive(nativeTabId, { expectedLogicalId = null } = {}): MutationReceipt<string | null>
+  replaceLiveLinks(links): MutationReceipt<void>
   async getLiveLinksForWindow(windowId): Promise<LiveLink[]>
   async getLiveLinksForLogical(logicalId): Promise<LiveLink[]>
   async getLiveLogicalIdsForSession(sessionId): Promise<Set<string>>
   async getContainerPage(containerId, { afterLabel = null, beforeLabel = null, limit = 100 } = {}): Promise<Page>
   async getAdjacentInContainer(containerId, label, direction, excludeLogicalIds = new Set()): Promise<NodeRecord | null>
-  // direction 'next' or 'prev'; uses byContainerLabel cursor range with exclusive bounds and skips excluded IDs
+  // direction 'next' or 'prev'; uses cache or byContainerLabel cursor range with exclusive bounds and skips excluded IDs
   async getFirstContainerItem(containerId): Promise<NodeRecord | null>
-  async setLastActiveLogical(sessionId, logicalId): Promise<void>
-  async deleteNodes(logicalIds, { childrenBehavior = 'preserve-in-parent' } = {}): Promise<Array<{ logicalId, bookmarkId }>>
-  async deleteGroupIncludingChildren(logicalGroupId): Promise<void> // explicit confirmed operation only
+  setLastActiveLogical(sessionId, logicalId): MutationReceipt<void>
+  deleteNodes(logicalIds, { childrenBehavior = 'preserve-in-parent' } = {}): MutationReceipt<Array<{ logicalId, bookmarkId }>>
+  deleteGroupIncludingChildren(logicalGroupId): MutationReceipt<void> // explicit confirmed operation only
 }
 ```
+
+Cold operations whose base record is not in the bounded memory cache return `Promise<MutationReceipt<T>>`: the pipeline reads the base record after prior journal materialization barriers, then performs the same deterministic reducer step. All write-set journal entries contain final computed record values rather than commands to recompute placement at replay time. `position.exportAnchorLogicalId` and `position.exportRelation` record the semantic placement anchor for the bookmark shadow fast export path.
 
 `getContainerPage` cursor semantics: `afterLabel` returns nodes with `label > afterLabel` in ascending label order; `beforeLabel` queries `label < beforeLabel` in reverse cursor direction and then returns that page in ascending label order. The runtime `GET_CONTAINER_PAGE` bridge resolves `anchorLogicalId` through one `getNode` read and converts it to these label bounds. Both labels null means start at the container’s first item for direction `'next'`.
 
@@ -476,11 +511,11 @@ Rules for native events:
 
 - `tabs.onCreated`:
   - Run existing per-tab import ownership protection (`tabImportQueue` semantics).
-  - Re-read current native tab facts (`chrome.tabs.get`) before committing.
-  - Match pending mount token by window and logical intent. If matched, attach to that logicalId in one strict transaction and move to the intended group if required. Do not create a new logical record.
-  - Otherwise resolve placement, persist one new logical node, and attach its liveLink in one strict transaction. If placement position needs an anchor label, perform label computation within the repository transaction. Outbox records the new logical node, but no bookmark API is called by this listener.
+  - Re-read current native tab facts (`chrome.tabs.get`) before planning.
+  - Match pending mount token by window and logical intent. If matched, attach to that logicalId through the synchronous repository reducer and enqueue its write set. Do not create a new logical record.
+  - Otherwise resolve placement, create one logical node in the hot model, and attach its liveLink through the reducer. The journal write set contains the new node, live link, counters, and coalesced outbox record. No bookmark API is called by this listener.
 - `tabs.onUpdated`:
-  - Apply metadata to IDB immediately for URL changes; title/favicon updates can be coalesced for a short interval but must be flushed before unmount. Outbox records content dirtiness. Never call bookmark API directly here.
+  - Apply metadata to the hot model immediately and enqueue the node/outbox write set for URL changes. Title/favicon updates can be coalesced briefly but are flushed to the journal before unmount. `lastPersistedUrl/Title` markers in `liveLinks` advance only when the corresponding `nodes` values materialize. Never call bookmark API directly here.
   - Group changes use current native facts (`chrome.tabs.get`) and `LiveTabOwnership` so programmatic moves are not mistaken for external ungroup. Adapt the existing group-removal classifier to repository group containers. Do not reload bookmarks.
 - `tabs.onMoved`:
   - Keep early `LiveTabOwnership` filtering and scoped operation serialization. Do not rely on a fixed 50 ms sleep as the only ordering guarantee; re-query current native order inside the operation.
@@ -488,10 +523,11 @@ Rules for native events:
 - `tabs.onActivated`:
   - Update MRU bounded visit tracking (logicalId) and `session.lastActiveLogicalId` (coalesced small write). Emit `active-changed` delta to sidebar. Do not reload or write bookmarks.
 
-Unmounting (initiated by InfiniTabs) is a durable two-phase operation:
+Unmounting (initiated by InfiniTabs) uses journal-first durability:
 
-1. Re-read live native tabs to capture latest `url` and `title`. Commit metadata and unmount-pending state into IndexedDB using a strict transaction. `liveLinks` may remain until native closure is confirmed. Do not enqueue bookmark-only writes that could block or fail this step.
-2. Call `chrome.tabs.remove` for the confirmed native IDs. Only after native closure is observed or confirmed, remove corresponding `liveLinks` and emit live-state deltas. Logical records remain. If closure fails or tabs still exist, keep their live links and report the failure rather than lying that they unmounted.
+1. Re-read live native tabs to capture latest `url` and `title`. Enqueue one metadata-checkpoint write set containing the latest node content, outbox metadata flags, and `unmountPending: true` on `liveLinks`. Use a strict journal transaction (`durability: 'strict'`) and `await receipt.durable`. Do **not** wait for full `nodes` materialization.
+2. Once the journal is durable, the operation is recoverable even if the worker dies before materialization. Call `chrome.tabs.remove` for the confirmed native IDs.
+3. Only after native closure is observed or confirmed, enqueue removal of corresponding `liveLinks` and clear unmount state. Logical records remain. If journal write fails or native closure fails/tabs remain open, keep their live links, reconcile from current facts, and report failure rather than claiming unmount. On worker restart, pending journal rows replay before state is served and native tabs are reconciled with liveLinks.
 
 Unexpected native tab close (`tabs.onRemoved` not owned by an explicit logical delete):
 
@@ -500,8 +536,8 @@ Unexpected native tab close (`tabs.onRemoved` not owned by an explicit logical d
 Explicit `deleteNodes`:
 
 - Persist MRU recovery information first (bounded recovery store keyed by logical identity or recovery ID).
-- In one IDB transaction, collect mapped `bookmarkId`s for tombstones, remove `nodes` (and group containers/children according to explicit semantics), remove `liveLinks`, and write `operation: 'delete'` outbox records with base tombstone data. Emit deltas after commit.
-- If deleting logical tabs that have live attachments is requested, close the native attachments after durable IDB deletion/tombstone commit. Bookmark removal happens later in the bookmark shadow flush.
+- The reducer prepares one write set to remove `nodes` (and group containers/children according to explicit semantics), remove `liveLinks`, and write `operation: 'delete'` outbox records with base tombstone data. Enqueue it and `await receipt.durable` before closing any native attachments or treating deletion as durable. Emit immediate memory deltas with pending status and corrective deltas only if journal commit fails.
+- Bookmark removal happens later in the bookmark shadow flush after the journal write materializes into `exportOutbox`.
 
 Mounting (`focusOrMountLogicalTab` replacement):
 
@@ -546,36 +582,39 @@ When `enabled` becomes true after being false:
 
 #### 10.2 Coalesced export algorithm
 
-`BookmarkShadowCoordinator` owns one serial queue. It reads outbox rows with `seq <= startMaxSeq` using `bySeq`. New outbox writes during export receive larger `seq` values and are not deleted by this batch.
+`BookmarkShadowCoordinator` owns one serial queue. Before reading `exportOutbox`, it awaits `mutationPipeline.materializePending()` (a materialization barrier only for the exporter, never for live operations) so it never exports outbox state from an operation whose journal write later fails. It then reads outbox rows with `seq <= startMaxSeq` using `bySeq`. New outbox writes during export receive larger `seq` values and are not deleted by this batch.
 
-For each dirty session and affected container:
+### Common path: fast semantic-anchor export (no whole-container merge)
 
-1. Group outbox entries into session container work. Resolve group folders before tab bookmarks so new tab moves into groups always have a parent bookmark folder. Deletion order is the reverse for structural safety: for group deletion with preserved children, move every surviving child bookmark out of the group folder to its new parent bookmark folder and verify its `parentId` before removing the group folder. Never call `bookmarks.remove(folderId)` on a group folder that still has children unless `deleteGroupIncludingChildren` was explicitly confirmed; in normal `deleteNodes` behavior, if `getChildren(folderId)` is non-empty after planned moves, skip folder removal and record a recoverable conflict instead of recursively deleting bookmark children.
-2. For each affected `shadowContainers` entry, if its `bookmarkContainerId` is missing in Chrome, handle missing-folder policy (default: recreate the shadow folder for that session/container and mark its children for re-linking; for an entire session folder externally deleted, set `status: 'missing-folder'` and require explicit confirmation or scheduled restore according to a safe prompt rather than silently rebuilding a huge tree without warning). For normal operation, all folders exist and are reused.
-3. Read current bookmark children of only the affected container via `chrome.bookmarks.getChildren(bookmarkContainerId)` (O(k) browser response and JS array), not `getSubTree` of the session tree.
-4. Build current bookmark ID order and map known bookmark IDs through `shadowLinks` to logical IDs. External unlinked bookmarks inside the container are handled first according to manual-add policy:
-   - If `importManualBookmarksInManagedFolders` is true and they are ordinary URL bookmarks inside a managed session/group container, import them into IndexedDB as new logical nodes with new UUIDs, current label position, and new `shadowLinks` base entries. Do not write them back.
-   - If false, leave them untouched and exclude them from managed moves/removals.
-5. Merge order for dirty positions:
-   - `localPositionDirtyIds` = logical IDs with pending outbox `dirtyPosition` or never-mapped new items.
-   - `mergedIds` = linked current bookmark order as logical IDs (plus manually imported new items if enabled), with local outbox `delete` items removed only when their deletion is approved by conflict policy.
-   - For each `logicalId` in `localPositionDirtyIds` in its current IndexedDB relative order: remove it from a temporary doubly linked list built from `mergedIds` and insert it immediately after its nearest preceding logical item that is present in `mergedIds`, or immediately before its nearest following item present, or append if no anchor. Use a `Map<logicalId, ListNode>` so removal and insertion are O(1); building and converting back is O(k), total merge O(k + K).
-   - Persist the resulting merged order to IndexedDB by assigning fresh spaced labels in order (without changing domain revision or adding new outbox entries), preserving IDs, metadata, and live links. This makes IndexedDB converge to the merged order while local dirty positions are preserved.
-6. Compute bookmark content operations:
-   - For `operation: 'upsert'` with `dirtyContent`, compare current node title/URL to the actual bookmark node fetched from `getChildren` results. Call `bookmarks.update(bookmarkId, { title, url })` only when different. This updates in place and preserves bookmark ID and Chrome Sync bookmark identity.
-   - For `operation: 'delete'`, check current bookmark existence and compare to outbox tombstone/base. If bookmark still matches base and policy permits deletion, call `bookmarks.remove`. If externally modified, leave the bookmark, detach/update the shadow link according to conflict record, and never delete external edits.
-7. Compute minimal position moves with LIS (longest increasing subsequence):
-   - Create current and desired arrays of bookmark IDs from `mergedIds` after planned creates/deletes. Filter to bookmark IDs that exist or will be created.
-   - Compute an LIS of current items by their index in the desired sequence. Items in the LIS already have a correct relative order and do not need moving.
-   - Move only non-LIS items (and place newly created items at their desired positions). Maintain `workingIds` and a `Map<bookmarkId, index>` locally so each `bookmarks.move` destination is computed from current in-memory working order rather than repeated `bookmarks.get`.
-   - Respect Chromium bookmark `move()` pre-removal destination index semantics: if moving within the same parent and oldIndex < requested destination index, subtract one. Reuse repository-documented Chromium verification; never use native tab final-index semantics here.
-   - Apply each `bookmarks.move` and update `workingIds` and its index map after each call (or only in affected index range). For newly created bookmarks, create them at the target index in working order and register the returned `bookmarkId` immediately in `shadowLinks` with `lastExportedRevision` set appropriately after confirmation.
-8. Creation recovery: because Chrome assigns bookmark IDs on create, persist the returned bookmark ID to `shadowLinks` and outbox mapping immediately after each create acknowledgment. If the worker dies after a create executed but before mapping commit, recovery before retry looks for an unclaimed bookmark in the intended parent matching pending URL/title and recent context; if unique, claim it rather than creating a duplicate. Never delete an unclaimed bookmark based on guesswork. Rare unresolved duplicate shadow bookmarks are reported in shadow health, not used to justify wiping the folder.
-9. After a bounded slice (`batchSize` bookmark write calls) yield (`setTimeout(resolve, 0)`) so the browser stays responsive. Track `lastExportedRevision` only for revisions actually written.
-10. In a final IndexedDB transaction for the completed slice:
-    - Re-read outbox rows by logicalId and delete only rows whose `seq` is still the same `seq` that was processed. A newer edit has a higher `seq` and survives.
-    - Update `shadowLinks` `baseTitle`, `baseUrl`, `baseParentBookmarkId`, and `lastExportedRevision` for items whose current logical revision was written.
-    - Recompute `baseOrderHash` from current bookmark child IDs for touched containers (read current `getChildren` once per touched container after the batch) and update `shadowContainers.updatedAt`.
+For an affected container with **no external order conflict flag** from `bookmarkInbox`/`shadowConflicts` and no unhandled external manual-add flag:
+
+1. Resolve the session/group shadow folder mappings (`shadowContainers`), creating only missing parent folders before children. Group all outbox `upsert` and `delete` rows for that container by logicalId; outbox is already coalesced to one row per logicalId.
+2. Order `upsert` rows by current in-memory/IDB logical order (the queue reads through repository materialized state). Process `delete` rows separately with tombstone checks.
+3. For each dirty item, process only that item rather than walking the container:
+   - Content: if `dirtyContent`, read the materialized node by `logicalId` and call `bookmarks.update(existingBookmarkId, { title, url })` only when the bookmark’s current fields differ (use cached event/current values or a targeted node read). This updates the same bookmark in place.
+   - Position: if `dirtyPosition` or `bookmarkId` is null, use the recorded semantic intent `positionRelation` (`after`/`before`) and `anchorLogicalId`. Translate the anchor logical node through `shadowLinks` to its `anchorBookmarkId`. Read `anchorNode = await bookmarks.get(anchorBookmarkId)` to obtain its **current** numeric index and parent; compute destination `parentId` and `index` relative to that anchor. Call `bookmarks.create` for new items or `bookmarks.move` for existing items. Respect pre-removal index adjustment for same-parent moves. If several new items form a chain, use the previously created bookmark node as the next item’s anchor to avoid redundant `get` calls.
+   - If `anchorBookmarkId` no longer exists or its parent conflicts with the target container, fall back to resolving current repository neighbors or use the full conflict merge path below. Never use a stale index stored at enqueue time.
+   - Group deletion with preserved children still obeys the deletion safety rule: move every surviving child bookmark out of the folder first, verify its `parentId`, and only then remove an empty group folder. Never call `bookmarks.remove` on a non-empty folder unless explicit descendant deletion was confirmed.
+4. Persist newly created bookmark IDs immediately to `shadowLinks`. In each completed slice, conditionally delete outbox rows only when their current `seq` equals the processed `seq`, and update `baseTitle`, `baseUrl`, `baseParentBookmarkId`, and `lastExportedRevision` for the revisions actually written.
+5. At the end of a clean export pass, refresh `baseOrderHash` once per touched container from current bookmark child IDs. That single O(k) browser read per touched container at pass end is allowed; it avoids whole-container IDB scans, fresh label writes for every item, and LIS computation. External reorder detection remains exact.
+
+### Conflict-only path: whole-container order merge and LIS diff
+
+Use this path only when external order changes overlap local position dirty flags in the same container, when semantic anchor resolution repeatedly fails because of structural divergence, or on an explicit full consistency check:
+
+1. Read current bookmark children of only the affected container via `chrome.bookmarks.getChildren(bookmarkContainerId)`, never `getSubTree`.
+2. Import or retain external unlinked bookmarks according to the manual-add policy.
+3. Build `localPositionDirtyIds` and `mergedIds`. Starting from current bookmark logical order, place each local dirty item in its current logical relative order after its nearest preceding logical item present in the merged list, or before its nearest following item, or append. Use a temporary `Map<logicalId, ListNode>` doubly linked list for O(1) insertion/removal; total merge is O(k + K).
+4. Persist merged order labels to IndexedDB in bounded transactions without changing domain revision or adding new outbox entries, so IndexedDB converges to the merged order while local dirty positions are preserved. Handle group child moves before any group folder deletion.
+5. Compute content operations (`update` in place only when values differ; delete only per tombstone/conflict policy).
+6. Compute LIS of current bookmark IDs by their index in desired `mergedIds` and move only non-LIS items using a mutable `workingIds` list/index map and pre-removal index semantics. New items are created at desired positions and mapped immediately to `shadowLinks`.
+7. Apply the same creation-recovery, conditional outbox deletion, base update, and `baseOrderHash` refresh rules as the common path.
+
+### Creation recovery, yielding, and failure handling (both paths)
+
+- Creation recovery: because Chrome assigns bookmark IDs on create, persist each returned bookmark ID immediately. If the worker dies after create executed but before mapping commit, recovery looks for an unclaimed bookmark in the intended parent matching pending URL/title and recent context; if unique, claim it rather than duplicating. Never delete unclaimed bookmarks by guesswork.
+- Yield after each `batchSize` bookmark write calls with `setTimeout(resolve, 0)` and run the conditional outbox/base transaction per completed slice so progress survives worker suspension.
+- On failed bookmark calls, retain uncompleted outbox entries, record error status, and retry with exponential backoff (start 30 s, cap 30 min with jitter). Never roll back materialized logical state or wipe folders.
 11. On any failed bookmark call, retain uncompleted outbox entries, record last error status, and schedule exponential backoff retry (start 30 seconds, cap 30 minutes with small jitter). Do not roll back IndexedDB logical state and do not loop tightly.
 
 Outbox `seq` conditional deletion plus base updates are crucial. Never clear outbox wholesale after an asynchronous loop.
@@ -676,7 +715,7 @@ Re-enabling sets `enabled = true`, reconciles pending coalesced outbox and curre
 
 ### 12. Sidebar protocol and bounded rendering
 
-The sidebar must not receive a full N-item session after each operation. Background repository emits domain events after IDB commit; `SessionEventBridge` maps them to messages for the window(s) bound to that `sessionId`.
+The sidebar must not receive a full N-item session after each operation. Background repository emits immediate in-memory domain events after the synchronous reducer commits its cache changes (tagged `durabilityState: 'pending-journal'`, followed by corrective deltas if journal persistence ever fails); `SessionEventBridge` maps them to messages for the window(s) bound to that `sessionId`. Sidebar interaction therefore never waits for materialized `nodes` writes.
 
 Runtime messages:
 
@@ -730,8 +769,8 @@ Compatibility during migration milestones may temporarily retain a full-state ad
 - `bindWindowToSession(windowId, sessionId)` sets `windowToSession` and updates session binding metadata. It loads at most session metadata and live links for that window, never `loadSessionFromBookmarks`.
 - `saveTabsBeforeUnloading` replacement:
   - Await per-tab import ownership for unmapped live tabs so each already has a logical node.
-  - Commit latest URL/title metadata to `nodes` in a **strict IndexedDB transaction** and update `liveLinks`. Do not wait on `bookmarks.update` or `BookmarkUpdate.flush()`.
-  - Then close native tabs. Bookmark shadow export can run later. This preserves the safety property while removing bookmark serialization from the critical unmount path.
+  - Enqueue one metadata-checkpoint write set through `MutationPipeline` and await its strict journal commit (`receipt.durable`). Do not wait for full materialization or on `bookmarks.update` / `BookmarkUpdate.flush()`.
+  - Then close native tabs. Because the journal is durable and startup replays it before serving state, crash recovery restores exact logical metadata even if materialization had not run. Bookmark shadow export can run later.
 - `isWorkspaceTrivial` uses `session.logicalTabCount` and fetches at most one node to inspect URL, never `session.logicalTabs`.
 - Workspace snapshots keep `{ sessionId (UUID), windowId (reference only) }` plus geometry and name. `restoreWorkspace` validates sessions via `repository.getSession`, creates/rebinds windows, mounts the target last active logical node, and never calls `chrome.bookmarks.get(sessionId)` to prove a session exists.
 - Session rename updates `session.name` and enqueues a shadow group-folder title update (no live reload). Session delete uses explicit confirmed logical deletion and shadow tombstones.
@@ -775,7 +814,7 @@ MRU must work when Smart Bookmark Shadow is disabled and must not read the whole
 |---|---:|---:|---:|
 | Focus live logical tab | O(1) map lookup + native activate | O(M) live maps | None |
 | Mount unmounted logical tab | O(log N) one node read or cache hit + native create | Bounded | None on mount itself; no bookmark write needed |
-| Unmount live tab | O(log N) strict metadata/link transaction + native close | Bounded | Later outbox may carry metadata only, not position |
+| Unmount live tab | O(1) hot-map updates; await strict `opJournal` commit (page work O(log J), J = pending journal rows) + native close | Bounded | Materialized outbox updates later; never waited on for unmount |
 | Native `tabs.onCreated` | O(M) live placement + O(log N) node write | Bounded | Later one create at next export |
 | Native `tabs.onMoved` | O(M) live placement + O(log N) moved-node update | Bounded | Later moves only net moved items |
 | Metadata update | O(log N) record write | Bounded | Later coalesced `update` in place |
@@ -784,15 +823,31 @@ MRU must work when Smart Bookmark Shadow is disabled and must not read the whole
 | Worker wake within browser session | O(M + G_live) live-link reads | O(M) | None |
 | Full browser restart live reconciliation | Bounded by M native/live-association sets | O(M) | None |
 | Sidebar page fetch | O(log N + S) | O(S) loaded items | None |
-| Shadow export | Outbox coalescing O(D), container merge and bookmark diff O(k log k) per affected container | Outbox O(dirty items), no N mirror | Targeted creates/updates/moves only; Chromium full-model serialization remains, but infrequent |
+| Shadow export fast path | O(D) distinct dirty items plus their anchor lookups; no whole-container label rewrite or LIS | Outbox O(dirty items), no N mirror | Targeted creates/updates/moves only; browser API internal cost per call still applies |
+| Shadow conflict order merge | O(k + K) merge + O(k log k) LIS per conflicted container only | Bounded temporary working structure | Used only on overlapping external/local order conflicts or explicit consistency checks |
 | Restore from bookmarks | O(N_session) once | Per import batch | Reads chosen bookmark session subtree |
+
+### Explicit in-memory O(1) versus persistent O(log N) (and journal page work)
+
+The complexity guarantees in this design apply at different layers and must never be conflated in reviews or benchmarks:
+
+| Layer | Data structure | Lookup / move / enqueue cost | What the cost depends on |
+|---|---|---|---|
+| In-memory live maps | `Map<nativeTabId, logicalId>`, `Map<logicalId, Set<nativeTabId>>` | O(1) expected lookup/update | M (live tabs) for memory size, not lookup depth |
+| Bounded hot-order cache | D labels on nodes plus bounded `prevInCache`/`nextInCache` links and `Map<logicalId, CacheNode>` | O(1) expected label/link updates after anchor lookup; local relabel block bounded | Bounded cache size S, not N |
+| Enqueue to mutation pipeline | Ring buffer with head index (never `Array.shift()`) | O(1) amortized per queued operation | Number of queued items for memory only |
+| Durable journal write | IndexedDB `opJournal` keyed by `seq` | Expected O(log J) B-tree page work per small row; J = pending journal rows, normally small | Group commit amortizes transaction/fsync/IPC overhead across K rows, so fixed overhead per operation is O(1/K) |
+| Materialized domain write | IndexedDB `nodes`/`exportOutbox` B-tree indexes | Expected O(log N) page work per distinct record after write-set folding | Performed sequentially by background materializer, not on live interactive hot path |
+
+A strict unmount commits its metadata checkpoint to the small `opJournal` tree and does not have to wait for materialized `nodes` writes. Full materialization still occurs promptly in the background and is atomic with journal-row deletion.
 
 A caveat remains and must be documented in tests/reports: no pure WebExtension can prevent Chromium from serializing its bookmark file during bookmark shadow exports. The redesign removes that serialization from hot-path latency and reduces its frequency. It does not eliminate the browser-level cost when the user explicitly chooses frequent shadow exports. At extreme bookmark counts, users can disable shadow.
 
 ### 15. Required failure semantics
 
-- **Before unmounting native tabs:** logical state is durably committed in IndexedDB. If anything fails, native tabs stay open or failure is reported with actual surviving tabs; logical records are not lost.
-- **If worker is killed during IDB transaction:** IndexedDB aborts uncommitted transaction; outbox and node update roll back together. On retry, event or reconciliation re-reads current facts.
+- **Before unmounting native tabs:** the metadata-checkpoint write set is durably committed in `opJournal` (strict transaction). Full materialization is not required first because startup replays `opJournal` before serving state. If journal write fails, native tabs are not closed; failure is reported and cache reconciled from committed state.
+- **If worker is killed after journal commit before materialization:** `opJournal` rows remain. Startup replays them in sequence order and materializes state + deletes journal rows atomically.
+- **If worker is killed during a materialization transaction:** IndexedDB aborts the whole transaction, so domain/outbox writes and journal deletions roll back together. All batch rows remain for deterministic replay.
 - **If worker is killed during bookmark export:** IndexedDB logical state is already committed. Outbox entries remain except conditionally cleared per acknowledged item. Next export resumes without full-folder wipe.
 - **If external bookmark changed since base:** do not overwrite unrelated or conflicting external state silently. Apply exact three-way rules and conflict records.
 - **If a bookmark is deleted externally:** default policy records a conflict and keeps logical tab. It neither deletes logical data nor silently recreates the bookmark before user choice.
@@ -811,8 +866,9 @@ Create focused modules. Do not add all logic back into `background.js`.
 |---|---|
 | `src/core/indexeddb-driver.js` | Small promise/transaction wrapper: `openDatabase`, `requestToPromise`, `transactionDone`, strict durability helper, key-range helpers, and store-level batch helpers. No domain rules. |
 | `src/core/order-labels.js` | Pure label constants, `labelBetween`, `labelAfterLast`, `initialLabel`, and pure `computeRelabelAssignments` functions. |
-| `src/core/logical-store.js` | Schema version, object store/index creation, low-level transactions over `nodes`, `sessions`, `liveLinks`, `nativeGroupLinks`, `shadowLinks`, `shadowContainers`, `exportOutbox`, `bookmarkInbox`, `shadowConflicts`, and `meta`. Accepts `{ databaseName, idbFactory }`. |
-| `src/core/logical-repository.js` | Domain methods in Section 7, label relabel integration, counters, outbox coalescing in the same transaction, and domain event emitter. |
+| `src/core/logical-store.js` | Schema version, object store/index creation (including `opJournal`), low-level transactions over `nodes`, `sessions`, `liveLinks`, `nativeGroupLinks`, `shadowLinks`, `shadowContainers`, `exportOutbox`, `bookmarkInbox`, `shadowConflicts`, `opJournal`, and `meta`. Accepts `{ databaseName, idbFactory }`. |
+| `src/core/mutation-pipeline.js` | Persistent serial queue with WAL: ring buffer, synchronous reducer integration, sequence allocation, journal group commit, write-set folding, two-phase label materialization, conditional journal-row deletion, startup replay, `durable`/`materialized` barriers, and failure recovery. |
+| `src/core/logical-repository.js` | Synchronous domain reducer and query methods in Section 7, bounded hot-order cache, label relabel integration, counters, write-set generation (nodes/liveLinks/exportOutbox together), and domain event emitter. Never writes domain stores outside `MutationPipeline`. |
 | `src/core/live-placement.js` | Pure/Chrome-boundary placement resolver using native live tabs and live maps (left/right/group rules). |
 | `src/core/live-tab-sync.js` | Native tabs/groups/windows listeners, live map ownership, operation queues, strict unmount/mount, group feedback suppression. |
 | `src/core/bookmark-gateway.js` | Narrow wrapper for bookmark create/update/move/remove/getChildren/get/getSubTree for shadow and restore. Encapsulates Chrome index semantics and makes unit testing easy. |
@@ -823,7 +879,8 @@ Create focused modules. Do not add all logic back into `background.js`.
 | `src/core/session-event-bridge.js` | Translates repository domain events into paged/delta runtime messages to bound windows. |
 | `test/helpers/memory-logical-driver.js` | Deterministic in-memory repository driver for fast Node unit tests; does not replace real IDB tests. |
 | `test/core/order-labels.test.mjs` | Label and relabel tests including adversarial repeated midpoint insertion. |
-| `test/core/logical-repository.test.mjs` | Repository CRUD, labels, counters, live links, transaction/outbox atomicity, disabled shadow behavior. |
+| `test/core/logical-repository.test.mjs` | Reducer CRUD, labels, counters, live links, write-set/outbox content, bounded cache, disabled shadow behavior. |
+| `test/core/mutation-pipeline.test.mjs` | Ring buffer complexity, journal group commit, write-set folding, two-phase label materialization, crash replay points, barriers, rollback/recovery, and label swaps. |
 | `test/core/live-placement.test.mjs` | Left/right/group boundary placement examples and duplicate native identities. |
 | `test/core/bookmark-shadow.test.mjs` | Outbox coalescing, LIS minimal moves, partial failures, tombstones, external merge, disable/re-enable. |
 | `test/core/bookmark-restore.test.mjs` | Fresh IDB restore, legacy mapping, no duplicate mirror on re-export. |
@@ -881,21 +938,26 @@ Modify: `src/background.js` (wiring only over time), `src/sidebar.js`, `src/opti
 - [ ] **Step 1: Write** Python Playwright test that opens an isolated database name inside a real Chromium page/worker, verifies object store names, `keyPath`s, unique index on `byContainerLabel`, and cursors returning exact label order.
 - [ ] **Step 2: Run** test against baseline and verify it fails because `LogicalStore` is absent.
 - [ ] **Step 3: Implement** schema and driver methods; verify cursor pagination never fetches more than requested items plus one lookahead item.
-- [ ] **Step 4: Test strict transactions** by throwing inside a transaction that writes both a `nodes` row and an `exportOutbox` row, verifying neither row exists after abort.
+- [ ] **Step 4: Test strict transactions** by throwing inside a transaction that writes a `nodes` row, an `exportOutbox` row, and deletes an `opJournal` row, verifying none of the writes and none of the deletion take effect after abort. Also verify `opJournal` exists with keyPath `seq`.
 - [ ] **Step 5: Run** `python test/verify_indexeddb_core.py --artifacts-dir <temp dir>` with bundled Chromium and commit `feat: add IndexedDB logical store schema`.
 
-### Task 4: `LogicalRepository`, counters, outbox coalescing, and domain events
+### Task 4: `LogicalRepository` and persistent serial mutation pipeline (`opJournal`)
 
 **Files:**
+- Create: `src/core/mutation-pipeline.js`
 - Create: `src/core/logical-repository.js`
+- Test: `test/core/mutation-pipeline.test.mjs`
 - Test: `test/core/logical-repository.test.mjs`
 
-**Interfaces:** Section 7 exact methods plus `onDomainEvent(listener)` returning an unsubscribe function. Outbox coalescing remains active in IndexedDB whether Smart Bookmark Shadow is enabled or disabled.
+**Interfaces:** `MutationPipeline` with `init()`, `enqueue({ kind, writes | command, strict = false }): { seq, durable, materialized }`, `materializePending(): Promise<void>` (exporter/read barrier), `getPendingCount()`, and `close()`. `LogicalRepository` follows Section 7 exact `MutationReceipt` signatures and `onDomainEvent(listener)`. Outbox coalescing in write sets remains active whether Smart Bookmark Shadow is enabled or disabled.
 
-- [ ] **Step 1: Write failing tests** for stable logicalId across moves/grouping, `revision` increments only on semantic changes, relabel producing zero outbox rows, create+delete of unexported node producing zero outbox rows, repeated move collapsing to one `exportOutbox` row, group parent counters, one nativeTabId moving from logical A to B clearing A’s link, cross-session move updating `sessionId`, cross-session group move updating descendant `sessionId` without child outbox rows, rejection of moving a group into its own descendant, group delete preserving children by default, and live link many-to-one behavior.
-- [ ] **Step 2: Test page and neighbor queries** with 20,000 preloaded nodes in the in-memory driver, instrumenting driver reads; assert `getAdjacentInContainer` and `getContainerPage` read no full container and no more than `limit + 1` cursor rows for a page.
-- [ ] **Step 3: Implement** repository methods and outbox writes in the same transactions. All domain events fire only after commit.
-- [ ] **Step 4: Run** `node --test test/core/logical-repository.test.mjs` and commit `feat: add logical repository and coalesced outbox`.
+- [ ] **Step 1: Write pipeline failing tests** for ring buffer O(1) amortized push/pop without `Array.shift`, group journal commit writing all K rows in one transaction, and `durable` resolving on journal commit while `materialized` remains pending until main-table materialization.
+- [ ] **Step 2: Write crash-point tests** for: kill after journal commit before materialization → replay applies exact write-set values and deletes rows; kill during materialization transaction → node/outbox writes and journal deletions all roll back and replay succeeds; two records swapping labels in one batch → temporary negative labels prevent unique-index collision; repeated writes to same node in a batch → folded last value wins with correct final revision and outbox state.
+- [ ] **Step 3: Write failure tests** for journal transaction failure (simulated quota/abort): `durable` rejects, `unmount` callers do not close native tabs, caches rebuild from committed IDB and replay only durable pending journal rows, and corrective deltas reach subscribers. Test startup with new operations arriving during replay: they receive higher `seq` and execute only after replay completes.
+- [ ] **Step 4: Write reducer tests** for stable logicalId across moves/grouping, `revision` increments only on semantic changes, relabel producing zero outbox writes and no revision increment, create+delete of unexported node removing its queued upsert, repeated move collapsing outbox to one row, group counters, nativeTabId moving from A to B clearing A’s link, cross-session group move updating descendant `sessionId` without child outbox rows, group cycle rejection, and default child-preserving group deletion.
+- [ ] **Step 5: Test page and neighbor queries** with 20,000 preloaded nodes using bounded caches plus indexed queries; assert hot cache moves are O(1) map/pointer updates and `getAdjacentInContainer`/`getContainerPage` do not scan a full container.
+- [ ] **Step 6: Implement** `mutation-pipeline.js` and repository reducer methods using Section 7 and Part IX exact rules. Enforce that no other module writes `nodes` or `liveLinks` directly.
+- [ ] **Step 7: Run** `node --test test/core/mutation-pipeline.test.mjs test/core/logical-repository.test.mjs` and commit `feat: add WAL-backed mutation pipeline and logical repository`.
 
 ### Task 5: Native placement resolver and live tab synchronizer
 
@@ -909,7 +971,7 @@ Modify: `src/background.js` (wiring only over time), `src/sidebar.js`, `src/opti
 - `LiveTabSync` class accepting `{ chrome, repository, ownership, sessionService, eventBridge, mru }` with `start()`, `stop()`, `attachNativeTab`, `detachNativeTab`, `unmountLogicalIds(logicalIds)`, `focusOrMountLogicalTab(windowId, logicalId)`, and `syncWindowNativeFacts(windowId)`.
 
 - [ ] **Step 1: Write placement tests** for every rule and example in Section 8, including saved-only prefix and suffix cases, root/group boundaries, missing anchor fallback, and native duplicate URLs mapping by native tab ID.
-- [ ] **Step 2: Write sync tests** with stateful native mocks showing unmount persists strict metadata before `chrome.tabs.remove`, unexpected close keeps logical records, mount uses pending token and creates no second logical node, metadata updates do not call bookmark APIs, and programmatic native moves do not feed back into logical moves.
+- [ ] **Step 2: Write sync tests** with stateful native mocks showing unmount awaits strict journal `receipt.durable` before `chrome.tabs.remove` and never waits for full `nodes` materialization; killing the worker immediately after journal durability before materialization still restores exact metadata on replay. Also test `lastPersistedUrl`/`lastPersistedTitle` markers update only on materialization, allowing redundant `nodes` writes to be skipped while journal durability still governs unmount. Test unexpected close keeps logical records, mount uses pending token and creates no second logical node, metadata updates do not call bookmark APIs, and programmatic native moves do not feed back into logical moves.
 - [ ] **Step 3: Implement** `live-placement.js` and `live-tab-sync.js` by adapting existing `LiveTabOwnership`, `tabImportQueue`, group-removal classification, and late native checks. Keep ownership reference counting and per-tab queue semantics.
 - [ ] **Step 4: Run** tests and commit `feat: add incremental live tab synchronization`.
 
@@ -939,7 +1001,7 @@ Modify: `src/background.js` (wiring only over time), `src/sidebar.js`, `src/opti
 
 **Interfaces:** `class BookmarkShadowCoordinator` with `init()`, `setEnabled(boolean): Promise<void>`, `scheduleFlush()`, `flushNow(): Promise<ShadowStatus>`, `notifyDomainEvent(event)`, `getStatus()`, and `restoreFromBookmarks(request)`. Use settings defaults in Section 10.1. All outbox/base writes must follow Section 10.2 exact conditional rules.
 
-- [ ] **Step 1: Write failing tests** for in-place URL update with unchanged bookmark ID, outbox create+move+delete coalescing, partial failure retaining remaining outbox, new edit during export surviving conditional outbox deletion, and bounded batch yielding.
+- [ ] **Step 1: Write failing tests** for in-place URL update with unchanged bookmark ID, outbox create+move+delete coalescing, partial failure retaining remaining outbox, new edit during export surviving conditional outbox deletion, and bounded batch yielding. Test that exporter calls `materializePending()` before reading outbox. Test the fast semantic-anchor path on 20,000-item containers with 5 dirty items: no whole-container IDB label rewrite and no LIS run, only targeted anchor reads/writes, and conflict-path fallback on overlapping external reorder.
 - [ ] **Step 2: Test global disabled behavior:** set `enabled=false`, run 100 logical creates/moves/metadata updates/unmounts, assert zero calls to every bookmark method and zero inbox changes to IDB, and assert outbox has at most one record per distinct dirty logical node.
 - [ ] **Step 3: Test re-enable:** after disabled edits, re-enable and verify dirty outbox items export to their existing or new bookmark locations and no stale IDB record is overwritten by bookmark content.
 - [ ] **Step 4: Implement** coordinator and run unit tests.
@@ -1016,7 +1078,7 @@ Modify: `src/background.js` (wiring only over time), `src/sidebar.js`, `src/opti
 - Modify: `src/background.js` (replace `loadSessionFromBookmarks`/`reloadSessionAndPreserveState` callers; remove legacy hot-path code once all consumers use repository)
 - Test: update `test/test_move_logical_tabs.js`, `test/test_active_tab_sync.js`, `test/test_switch_session.js`, `test/test_startup_restore.js`, `test/test_add_new_tab.js` and group lifecycle fixtures to run against repository-backed background
 
-**Interfaces:** `SessionService` methods `createSession`, `bindWindowToSession`, `switchSession`, `renameSession`, `saveTabsBeforeUnloading`, `getWorkspaceSnapshot`, `restoreWorkspace`, and `isWorkspaceTrivial`. `saveTabsBeforeUnloading` returns after strict IDB commit, never bookmark flush.
+**Interfaces:** `SessionService` methods `createSession`, `bindWindowToSession`, `switchSession`, `renameSession`, `saveTabsBeforeUnloading`, `getWorkspaceSnapshot`, `restoreWorkspace`, and `isWorkspaceTrivial`. `saveTabsBeforeUnloading` returns after the strict `opJournal` commit (`receipt.durable`), never bookmark flush and never waiting for full materialization.
 
 - [ ] **Step 1: Update regression oracles before implementation** so `test_move_logical_tabs.js` asserts `logicalId` and bookmark mapping stability instead of the old assertion that reload regenerates IDs. Assert ordinary operations issue zero `getSubTree` calls.
 - [ ] **Step 2: Run** those tests and confirm expected failures against old code.
@@ -1062,7 +1124,7 @@ Modify: `src/background.js` (wiring only over time), `src/sidebar.js`, `src/opti
 - [ ] **Step 1: Instrument repository driver counters** (rows read/written by primary key, cursor rows visited, container full scans, `getSubTree` calls). Instrumentation is test-driver-only, not a production API.
 - [ ] **Step 2: Assert for fixed M and varying N** (e.g. N=10,000, 100,000, 1,000,000) that cursor rows visited per ordinary create/move and metadata update are bounded by a small constant independent of N and container full scans are zero. Wall-clock time may be printed for information, never used as the only scalability assertion.
 - [ ] **Step 3: Run manual N=1,000,000 benchmark** in an isolated local process with adequate memory, store summary evidence in a committed `test/verification/indexeddb-core.md` (command, environment, operation counts, peak memory measurement method and limitation), and do not require a 1M dataset on every CI run.
-- [ ] **Step 4: Fault injection in Chromium** for worker termination during metadata outbox transaction, worker termination after bookmark create before mapping, partial bookmark move failure, external reorder during export, and extension reload with live tabs. Assert recovery with no lost logical IDs and no uncontrolled bookmark loops.
+- [ ] **Step 4: Fault injection in Chromium** for worker termination before journal commit, immediately after journal commit before materialization, and inside a materialization transaction deleting multiple journal rows; worker termination after bookmark create before mapping; partial bookmark move failure; external reorder during export; and extension reload with live tabs. Assert recovery with no lost logical IDs, exact write-set replay, no duplicate materialization, and no uncontrolled bookmark loops.
 - [ ] **Step 5: Commit** `test: add large scale and fault injection coverage`.
 
 ### Task 16: CI, documentation, and final cutover
@@ -1091,7 +1153,7 @@ Modify: `src/background.js` (wiring only over time), `src/sidebar.js`, `src/opti
 3. **External reorder plus local reorder of different items in the same container** → local full order write erasing external changes. Owner: Task 6 and Task 8 order merge tests asserting clean items retain external order and dirty items take local positions.
 4. **Order-label relabel mistaken for semantic position changes** → thousands of unnecessary bookmark moves. Owner: Task 4 test asserting zero outbox and zero revision increments from pure relabel, and Task 7 test asserting zero `bookmarks.move` calls for label maintenance.
 5. **MRU or workspace code reintroducing a full catalog/session load** → O(N) memory or bookmark reads when shadow is disabled. Owner: Task 13 bounded catalog test and Task 12 `getSubTree` call assertions.
-6. **Strict unmount skipped when metadata is already equal to logical record but not yet persisted** → close before durable write. Owner: Task 5 unmount test with a failing first transaction attempt and verifying native tabs are not removed until a later commit succeeds.
+6. **Unmount closes after journal commit assumption but journal write failed or replay was skipped on startup** → loss of last metadata or wrong state on restart. Owner: Task 5 unmount tests with failing journal transaction and worker kill after journal commit before materialization, plus startup replay ordering tests in Task 4.
 7. **Native group events during programmatic sidebar move mistaken for Ungroup** → group membership oscillation. Owner: adapted group lifecycle tests in Task 12 plus Task 5 ownership tests.
 
 ### 18. Functional acceptance criteria
@@ -1107,7 +1169,7 @@ The redesign is complete only when all of these are demonstrated on the same exa
 - Re-enable reconciles coalesced changes without overwriting newer IndexedDB state from stale bookmarks.
 - External bookmark changes are detected through bookmark events. Conservative defaults are honored and conflicts are recorded rather than silently dropping data.
 - When IndexedDB is absent, sessions are recovered from bookmark session subfolders with correct group structure, order, URLs, titles, and bookmark links. Initial export after restore performs zero unnecessary writes.
-- Live unmount commits strict IndexedDB state before closing native tabs. Worker/browser restart recovers live associations using only the small live set rather than scanning N logical nodes.
+- Live unmount commits the latest metadata checkpoint into strict `opJournal` state before closing native tabs and relies on startup journal replay rather than full materialization latency. Worker/browser restart recovers live associations using only the small live set rather than scanning N logical nodes.
 - Sidebar applies incremental deltas and keeps DOM rows bounded independently of N in large synthetic sessions.
 - Existing adapted movement, mounting, active/reload, session switch, startup restore, and MRU Chromium flows pass on exact head, and new IDB/shadow tests pass.
 
@@ -1136,4 +1198,306 @@ External verified sources:
 
 If you are the receiving agent, use this instruction:
 
-> Read `docs/infinitabs-core-redesign-handoff.md` completely and read `AGENTS.md`. Work in a fresh worktree from current `main`, never in the root or another agent’s worktree, and preserve user changes. Implement the plan in Tasks 1–16 using TDD, small reviewable PRs, independent review, and exact-head verification. IndexedDB is the primary logical store with persistent order labels and an ordered index—not a linked list and never a regenerated `logicalId` model. Every session is mirrored by Smart Bookmark Shadow by default; global disable must result in zero bookmark calls while IndexedDB and MRU continue to work. Keep `logicalId` UUID-based and `bookmarkId` only in shadow links. Do not reduce the design back to periodic session reload or delete-and-recreate bookmark folders. Do not resume unrelated backlog PRs until the user re-prioritizes them.
+> Read `docs/infinitabs-core-redesign-handoff.md` completely and read `AGENTS.md`. Work in a fresh worktree from current `main`, never in the root or another agent’s worktree, and preserve user changes. Implement the plan in Tasks 1–16 using TDD, small reviewable PRs, independent review, and exact-head verification. IndexedDB is the primary logical store with persistent order labels and an ordered index—not a persistent linked list and never a regenerated `logicalId` model (the bounded hot cache may hold transient neighbor links). Domain mutations go through `MutationPipeline`: O(1) bounded in-memory updates immediately, durable `opJournal` group commits, and sequential atomic materialization that deletes journal rows in the same transaction. Unmount awaits `receipt.durable`, not full materialization. Every session is mirrored by Smart Bookmark Shadow by default; global disable must result in zero bookmark calls while IndexedDB and MRU continue to work. Keep `logicalId` UUID-based and `bookmarkId` only in shadow links. Do not reduce the design back to periodic session reload or delete-and-recreate bookmark folders. Do not resume unrelated backlog PRs until the user re-prioritizes them.
+
+---
+
+## Part IX — Persistent serial queue with write-ahead journaling (binding architecture and complete rationale)
+
+This part records the full architecture discussion requested by the user and makes it binding. It explains **why** we use a persistent queue with write-ahead journaling, **how** it decouples in-memory O(1) operations from slower materialized IndexedDB writes, and **how** it preserves atomicity and crash recovery.
+
+**Why we are doing this:** Directly awaiting a full domain transaction on every operation couples interactive latency to `nodes` and index writes. A pure in-memory queue decouples latency but loses queued operations if the MV3 service worker dies. A persistent serial queue with write-ahead journaling (`opJournal`) lets the in-memory model run at O(1) expected/amortized cost while guaranteeing that once the journal transaction commits, the operation is durable and recoverable even if it has not yet been materialized into the main tables.
+
+An additional IndexedDB rule drives the implementation: **an IndexedDB transaction must not be held open across arbitrary non-IDB `await` calls or timers**, because the browser can auto-commit an idle transaction. The materializer therefore computes or folds all record values **before** opening the transaction, submits all its requests synchronously inside the transaction callback (with no intervening non-IDB await), and then awaits `transactionDone`. Never write half of a write set, await an external service, and resume later in the same transaction.
+
+### 1. The architecture
+
+Separate the pipeline into three stages:
+
+```text
+Producer (live-tab event, sidebar action, MRU, etc.)
+        │
+        │ synchronous call, O(1) amortized
+        ▼
+1. In-memory reducer
+    - validates operation
+    - computes resulting record values
+    - updates hot in-memory model immediately
+    - creates a write-set payload for persistence
+    - enqueues { seq, writeSet } into a ring buffer
+        │
+        ├─ returns immediately to caller / UI
+        │
+        ▼
+2. Journal writer (serial async consumer)
+    - writes the queued { seq, writeSet } records into IDB `opJournal`
+    - writes them in one or a few IDB transactions (group commit)
+    - when journal transaction commits:
+          operation is durable and replayable
+        │
+        ▼
+3. Materializer (same serial pipeline, later stage)
+    - reads pending journal entries in sequence order
+    - applies their writes to `nodes`, `liveLinks`, `exportOutbox`, etc.
+    - deletes those journal entries in the SAME transaction
+    - commits once
+```
+
+The two promises exposed by `enqueue` correspond to different stages:
+
+```javascript
+{
+  seq,
+  durable: Promise,        // resolves when the journal write commits
+  materialized: Promise    // resolves when main tables are updated and journal row deleted
+}
+```
+
+`MutationPipeline.enqueue` in the runtime returns an object whose `durable` and `materialized` promises are shared per `seq`. When a journal group transaction commits, the pipeline resolves `durable` for every `seq` included in that transaction. It does not resolve `materialized` until the later domain/outbox transaction commits. Callers await whichever barrier an operation actually needs.
+
+### 2. The atomicity trick: write materialized state and delete the journal row in one transaction
+
+Suppose a queued operation contains these writes:
+
+```text
+put node X with containerId = G and new label
+put updated group counter
+put coalesced exportOutbox entry for X
+delete old liveLink if applicable
+```
+
+The materializer performs all of those writes **and deletes journal row `seq`**, inside one IndexedDB transaction.
+
+The outcomes are only:
+
+| Crash timing | Database state after restart |
+|---|---|
+| Crash before journal write commits | Operation never became durable; in-memory uncommitted update is discarded on restart. |
+| Crash after journal write commits, before materialization commits | Journal row still exists. Startup replays it. Main tables and journal deletion are rolled back together. |
+| Crash after materialization commits | Materialized records and journal-row deletion are both committed. No replay is needed. |
+
+There is no state where the journal entry is deleted but its materialized writes were lost. No separate `applied` boolean is required; row deletion and data application share one atomic transaction.
+
+#### Why the write-set payload makes replay deterministic
+
+Each journal entry contains the **already-computed record values**, not a request to “recompute the move later”:
+
+```javascript
+{
+  seq: 812,
+  writes: [
+    { store: 'nodes', key: 'logical-X', op: 'put', value: { /* newNodeFields, label: 1572864 */ } },
+    { store: 'exportOutbox', key: 'logical-X', op: 'put', value: { /* outboxFields, seq: 405 */ } }
+  ]
+}
+```
+
+On replay, the pipeline applies those exact values in journal sequence order. It does not need to rediscover labels from whatever state the database happens to have later. This makes replay deterministic, ordered, and idempotent in final effect because repeated `put(key, value)` of the same value converges to the same value. For the rare `kind: 'command'` cold operation whose base record was not in cache, the transaction reads its base values inside the materialization transaction itself, computes writes there without yielding to non-IDB awaits, writes them, and deletes the command row in that same transaction. A crash before commit rolls back the read-state writes together, so retry sees the same base state.
+
+### 3. In-memory label order: D labels plus a bounded working-set cache
+
+For the in-memory model, use:
+
+```text
+Map<logicalId, CachedNode>    for O(1) expected lookup by logicalId
+
+CachedNode:
+    logicalId
+    containerId
+    label                    // persistent D label
+    prevInCache              // bounded-cache neighbor, not a persistent link field
+    nextInCache
+```
+
+The cache is bounded by visible pages and live working-set size, not N.
+
+For placement after an anchor:
+
+1. `Map.get(anchorLogicalId)` gives the anchor in O(1) expected time.
+2. `anchor.nextInCache` gives the next cached item in O(1).
+3. Compute the D label between their labels in O(1), or relabel a small bounded block.
+4. Update a bounded number of cache links and the map in O(1).
+5. Emit sidebar deltas immediately.
+6. Package the resulting record values into a journal write set and push into the ring buffer.
+
+So the hot in-memory operation is O(1) expected/amortized. The persistent label value is stored in the journal write set and later written to IndexedDB.
+
+**Boundary:** this O(1) claim applies to records in the in-memory working set. An arbitrary cold record among one million unmounted tabs cannot be read from RAM in O(1) if its metadata is not in RAM. Cold operations either go through IndexedDB lookup in the serial consumer after prior materialization barriers or load a page first. That is a memory-capacity limit, not a queue limitation.
+
+### 4. The serial queue must be sequential in effect, not just in call order
+
+JavaScript’s single thread prevents two synchronous reducers from running simultaneously, but `async` functions can interleave at `await`. Therefore:
+
+1. **The reducer is completely synchronous.** No `await` inside the in-memory update. It validates first and either completes its bounded update or fails before mutating. If unexpected failure occurs after partial local mutation, restore the captured bounded undo snapshot before returning.
+2. **Only the serial consumer writes domain tables to IndexedDB.** Sidebar, MRU, live-tab listeners, bookmark importer, and bookmark shadow never independently write `nodes` or `liveLinks`.
+3. **All new operations go through the same queue**, including operations triggered while recovering the journal.
+
+Use a ring buffer with a head index, not `Array.shift()` because `Array.shift()` is O(n). A ring buffer push and head-pointer advance is O(1) amortized.
+
+```javascript
+class SerialMutationPipeline {
+    #ring = [];
+    #head = 0;
+    #running = false;
+
+    enqueue(operation) {
+        const seq = this.#allocateSeq();
+        // Synchronous, bounded in-memory update:
+        const { writeSet, domainDeltas, undoSnapshot } =
+            this.#reducer.applyAndCaptureUndo(operation);
+        const entry = { seq, writeSet, undoSnapshot, domainDeltas };
+        this.#ring.push(entry);          // O(1) amortized
+        this.#ensureConsumerRunning();
+        return {
+            seq,
+            durable: this.#makeDurablePromise(seq),
+            materialized: this.#makeMaterializedPromise(seq)
+        };
+    }
+}
+```
+
+The consumer processes batches in `seq` order and never runs two materialization transactions concurrently. Periodically compact the consumed prefix of the ring array when `#head` is large so consumed slots do not retain write sets in memory.
+
+### 5. Batching journal writes and batching materialization correctly
+
+#### Journal write batching
+
+If several operations arrive before the consumer starts, write their journal rows in one IndexedDB transaction. This is **group commit**: the fixed transaction and flush cost is amortized across K operations. Keep one journal row per logical `seq` so conditional recovery and deletion remain precise. The journal transaction also updates `meta.lastAllocatedSeq` to the batch maximum.
+
+#### Materialization batching and label uniqueness
+
+When materializing K journal entries in one transaction, do not blindly apply all their intermediate values. If operation 1 changes a label and operation 2 changes the same node again, only the final value is needed.
+
+Fold the batch’s write sets by `(storeName, key)` in `seq` order:
+
+- Last `put` for a key wins over earlier `put`.
+- Last `delete` wins over earlier `put`/`delete`.
+- Folded `exportOutbox` values already reflect the domain reducer’s dirty-flag and latest-revision merge rules.
+
+Because precomputed write sets do not read intermediate database state, the folded final values produce the exact final state after sequential application.
+
+Handle the unique `byContainerLabel` index carefully:
+
+1. In the first pass inside the transaction, delete records being removed and write changed-label `nodes` records with temporary negative labels (`-1`, `-2`, …), freeing old positive labels.
+2. In the second pass, write final positive-label `nodes` values and all other final records/outbox values.
+3. Delete the K journal rows and update `meta.lastMaterializedSeq`.
+4. Commit the transaction once.
+
+If two records swap labels, writing final values one by one could temporarily violate a unique index. Temporary unique negative labels inside the same uncommitted transaction avoid that without exposing intermediate state to readers.
+
+If a batch fails due to a specific entry’s invalid data, do not retry forever as one batch. Keep the journal rows, isolate by halving batches (or falling back to one entry per transaction) to identify a poison command, move that command’s failure information to an error/conflict record, and process remaining valid entries in order. Never mark failed journal rows materialized by deleting them without their domain effect.
+
+### 6. What “durable” means for unmount and other destructive actions
+
+For ordinary live operations, the UI and live model update immediately and `durable` completes in the background.
+
+For destructive actions—most importantly unmounting a native tab—await only the **journal commit**, not full materialization:
+
+```text
+1. Compute metadata update and outbox/live updates in memory.
+2. Enqueue write set in opJournal.
+3. await entry.durable            // strict journal transaction committed
+4. Now close native tab with chrome.tabs.remove
+```
+
+Suppose the worker crashes immediately after step 3 and before materialization. On next startup:
+
+- `opJournal` still contains the operation.
+- Startup replays the journal into `nodes` and `exportOutbox`.
+- The logical record is present with the latest URL and title.
+- The native tab is already closed, so it remains logically unmounted.
+- Nothing is lost.
+
+Therefore unmount never needs to wait for the N-sized `nodes` table write before closing the tab. It only needs the small journal record to be durable. Use `durability: 'strict'` for this critical journal transaction where supported; record in pipeline health when strict durability is unsupported so verification never assumes an unverified flush mode.
+
+There is still a distinction between applying an operation in memory before journal commit (optimistic UI) and after journal commit. If the worker is killed **after memory update but before journal commit**, that in-memory operation was never durable and is lost on restart. Rules to contain this:
+
+- Never perform a destructive native close/delete before `durable` resolves.
+- Do not claim “saved to disk” in UI before `durable` resolves.
+- If a journal write fails, rebuild affected caches from committed IDB state plus all still-pending durable journal rows, emit corrective deltas, and reject `durable` for the failed batch.
+- Do not simply restore only the last single operation’s undo snapshot when several later in-memory operations may depend on it. Rebuilding from committed IDB plus durable pending journal entries gives the exact committed state without speculative dependencies.
+
+### 7. Worker restart and event ordering
+
+A persistent journal only works if startup replay cannot be overtaken by new operations. Use a startup barrier:
+
+```text
+Startup:
+    open IndexedDB
+    read all pending opJournal rows in seq order
+    replay/materialize them in batches
+    reconcile liveLinks with actual native tabs
+    mark queue as ready
+
+Only then:
+    release queued native events and UI commands for normal processing
+```
+
+Event listeners can be registered early so Chrome does not lose notifications. Their handlers call `enqueue(...)` or hold on a readiness promise. Entries that arrive after the startup sequence watermark receive higher `seq` values and execute after replay.
+
+Sequence initialization:
+
+- Read `meta.lastAllocatedSeq`, `meta.lastMaterializedSeq`, and the maximum `seq` in pending `opJournal`.
+- Resume allocating `seq` above the maximum of those three values.
+
+After browser restart, native tab IDs may have changed. Replay domain writes first and then run the small-set `liveLinks` ↔ native tabs reconciliation. Never blindly restore stale native IDs from journal entries without validation. The persisted `lastPersistedUrl`/`lastPersistedTitle` markers in `liveLinks` are updated only during materialization, so after replay they correctly reflect which URL/title values actually landed in `nodes`.
+
+### 8. Interaction with bookmark shadow
+
+`exportOutbox` is updated in the **materialization transaction**, not written to bookmarks directly from the in-memory reducer. That gives:
+
+> **Smart Bookmark Shadow only ever sees materialized, committed IndexedDB state.**
+
+The sequence is:
+
+```text
+In-memory model → opJournal durable → nodes + liveLinks + exportOutbox materialized atomically
+                                            │
+                                            ▼
+                              BookmarkShadow reads exportOutbox
+```
+
+Before an export pass, the bookmark coordinator awaits `mutationPipeline.materializePending()`, a barrier that resolves once journal entries submitted before the barrier have materialized (or failed with an explicit error). Live operations do not await this barrier.
+
+Bookmark inbox events accepted as external edits to logical data enter the same serial mutation pipeline as journal commands (or precomputed write-set journal entries). Local user operations and external bookmark imports therefore cannot interleave inside `nodes` or label computations.
+
+Bookmark-only tables (`shadowLinks`, `shadowContainers`, `shadowConflicts`) are managed by the bookmark shadow coordinator, provided they never write `nodes` or `liveLinks` directly. Shadow coordinator transactions never run concurrently with domain materialization transactions on overlapping store sets when updating logical mappings; serialize them through a shared transaction scheduler or non-overlapping store ownership.
+
+### 9. Complexity after decoupling
+
+Let **N** = persisted logical items, **J** = pending journal rows (normally small), **K** = journal entries per transaction, and **D** = distinct dirty records after folding.
+
+| Part | Complexity |
+|---|---|
+| In-memory enqueue into ring buffer | O(1) amortized |
+| In-memory lookup by logicalId | O(1) expected Map lookup |
+| In-memory move in bounded linked cache | O(1) pointer updates plus bounded label work |
+| Label midpoint computation | O(1); occasional bounded local relabel |
+| Journal append page work | Expected O(log J) index-page work per small record; J normally small |
+| Transaction/flush overhead per operation | Amortized O(1/K) through group commit |
+| Materialized `nodes` writes | Expected O(log N) per distinct record after folding, performed in background not on live hot path |
+| Materialized batch transaction | One transaction per batch; journal rows deleted atomically in same transaction |
+| Unmount wait after continuous metadata persistence | Strict journal transaction durability only; native close after that |
+| Full restart replay | O(number of pending unapplied journal operations) |
+
+The expensive O(log N) materialized `nodes` work still exists, but it is removed from the interactive critical path. Unmount relies on the small journal write instead of waiting for all materialized table updates. The queue does not make IndexedDB page operations O(1); it hides their latency from interactive work and amortizes transaction overhead.
+
+#### Explicit in-memory O(1) versus persistent O(log N) summary
+
+- **O(1) expected in memory:** live map lookup, cached neighbor lookup, cached link update, midpoint computation, ring-buffer enqueue, and outbox dirty-flag updates on cached records. These depend on bounded cache size and M, never N.
+- **O(log J) journal persistence:** appending to `opJournal`, where J is backlog length rather than total saved tabs. Group commit reduces fixed transaction overhead per operation to O(1/K).
+- **O(log N) materialized persistence:** updating the large `nodes` B-tree and its indexes. This occurs sequentially in the background and is coalesced by folding multiple pending writes to the same record into one final record value.
+- **O(log N + S) page reads:** uncached page or neighbor queries against `byContainerLabel`, unless satisfied from the hot cache. No full-container scans.
+
+### 10. Implementation obligations added by this architecture
+
+The following are mandatory for implementers, in addition to Task 4 in Part VI:
+
+1. Create `src/core/mutation-pipeline.js` and `opJournal` schema store before converting `LogicalRepository` writes. Never leave a mixed mode where some domain writes bypass the queue.
+2. Store complete precomputed write sets for hot operations (`kind: 'write-set'`) so replay never recomputes historical placement. Use `kind: 'command'` only for cold base-dependent operations and execute them inside one IndexedDB transaction without non-IDB awaits.
+3. Keep all journal transaction requests inside one `db.transaction()` scope and await only IndexedDB request/transaction completion after submission. Never hold a transaction open while awaiting timers, Chrome APIs, or message promises.
+4. Enforce the single writer rule for `nodes` and `liveLinks` in code review and tests. Only `MutationPipeline` invokes `put`/`delete` on those stores.
+5. Use `receipt.durable` as the unmount/delete durability barrier, with strict journal durability. Do not revert to waiting for full `nodes` materialization.
+6. Serialize `BookmarkShadowCoordinator` behind `materializePending()` before outbox reads. Keep bookmark network/API calls outside all IndexedDB transactions.
+7. Test every crash boundary explicitly, including: before journal commit, after journal commit before materialization, mid-materialization transaction abort, during batch isolation after a poison command, and during startup replay with newly arriving native events.
