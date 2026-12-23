@@ -6,7 +6,7 @@ import { MutationPipeline } from '../../src/core/mutation-pipeline.js';
 import { MemoryLogicalDriver } from '../helpers/memory-logical-driver.js';
 import { SessionEventBridge } from '../../src/core/session-event-bridge.js';
 
-const createHarness = async ({ maxPageSize, maxItemsPerCall, windowToSession = {} } = {}) => {
+const createHarness = async ({ maxPageSize, maxItemsPerCall, windowToSession = {}, chrome = null, getWindowToSession = null } = {}) => {
     const driver = new MemoryLogicalDriver();
     const pipeline = new MutationPipeline({ store: driver, maxBatchSize: 64 });
     let counter = 0;
@@ -22,11 +22,12 @@ const createHarness = async ({ maxPageSize, maxItemsPerCall, windowToSession = {
     const binding = { ...windowToSession };
     const options = {
         repository: repo,
-        getWindowToSession: () => ({ ...binding }),
+        getWindowToSession: getWindowToSession ?? (() => ({ ...binding })),
         sendMessage: async message => { messages.push(structuredClone(message)); }
     };
     if (maxPageSize !== undefined) options.maxPageSize = maxPageSize;
     if (maxItemsPerCall !== undefined) options.maxItemsPerCall = maxItemsPerCall;
+    if (chrome !== null) options.chrome = chrome;
     const bridge = new SessionEventBridge(options);
     return { driver, pipeline, repo, bridge, messages, binding };
 };
@@ -304,7 +305,8 @@ test('event bridge query handlers implement bounded Section 12 protocol messages
         name: 'Query A',
         lastActiveLogicalId: created[5].logicalId,
         logicalTabCount: 30,
-        rootItemCount: 30
+        rootItemCount: 30,
+        activeNativeTabId: null
     });
     assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 999 }), null);
     assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: null }), null);
@@ -556,4 +558,191 @@ test('GET_LOGICAL_ITEMS chunks repository reads into at most maxItemsPerCall and
     customHarness.repo.getNodesByIds = async ids => { emptyChunks.push(ids.length); return []; };
     assert.deepEqual(await customHarness.bridge.handleMessage({ type: 'GET_LOGICAL_ITEMS', logicalIds: [] }), { items: [] });
     assert.deepEqual(emptyChunks, []);
+});
+
+test('GET_SESSION_META always includes activeNativeTabId from the active tab query', async () => {
+    const queryCalls = [];
+    const chrome = {
+        tabs: {
+            query: async queryInfo => {
+                queryCalls.push(structuredClone(queryInfo));
+                if (queryInfo?.windowId === 7 && queryInfo?.active === true) return [{ id: 4242, windowId: 7, active: true }];
+                if (queryInfo?.windowId === 9 && queryInfo?.active === true) return [{ tabId: 5151, windowId: 9, active: true }];
+                return [];
+            }
+        }
+    };
+    const harness = await createHarness({ chrome });
+    const { repo, bridge, binding } = harness;
+    const sessionA = await createSession(repo, 'Active Meta');
+    binding['7'] = sessionA.sessionId;
+    binding['8'] = sessionA.sessionId;
+    binding['9'] = sessionA.sessionId;
+
+    const meta = await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 7 });
+    assert.equal(meta.activeNativeTabId, 4242);
+    assert.ok(Object.prototype.hasOwnProperty.call(meta, 'activeNativeTabId'));
+    assert.deepEqual(queryCalls.at(-1), { windowId: 7, active: true });
+
+    const emptyMeta = await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 8 });
+    assert.equal(emptyMeta.activeNativeTabId, null);
+    assert.ok(Object.prototype.hasOwnProperty.call(emptyMeta, 'activeNativeTabId'));
+
+    const tabIdMeta = await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 9 });
+    assert.equal(tabIdMeta.activeNativeTabId, 5151);
+    assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 999 }), null);
+});
+
+test('event bridge caps oversized maxPageSize at 200 while preserving smaller custom caps', async () => {
+    const capped = await createHarness({ maxPageSize: 100000 });
+    assert.equal(capped.bridge.maxPageSize, 200);
+    const session = await createSession(capped.repo, 'Capped Page');
+    await createTab(capped.repo, session.sessionId, 'https://capped.test/0', 'Capped 0');
+    const pageCalls = [];
+    const originalGetContainerPage = capped.repo.getContainerPage.bind(capped.repo);
+    capped.repo.getContainerPage = async (containerId, options = {}) => {
+        pageCalls.push({ containerId, ...options });
+        return originalGetContainerPage(containerId, options);
+    };
+    const page = await capped.bridge.handleMessage({
+        type: 'GET_CONTAINER_PAGE',
+        sessionId: session.sessionId,
+        containerId: session.sessionId,
+        limit: 100000
+    });
+    assert.equal(pageCalls.length, 1);
+    assert.equal(pageCalls[0].limit, 200);
+    assert.ok(page.items.length <= 200);
+    const small = await createHarness({ maxPageSize: 8 });
+    assert.equal(small.bridge.maxPageSize, 8);
+});
+
+test('notifySessionListChanged preserves the prior sidebar list when listSessions rejects', async () => {
+    const harness = await createHarness();
+    const { repo, bridge, messages } = harness;
+    const session = await createSession(repo, 'Still Listed');
+    void session;
+    const originalListSessions = repo.listSessions.bind(repo);
+    repo.listSessions = async () => { throw new Error('list sessions failed'); };
+    messages.length = 0;
+    await bridge.notifySessionListChanged();
+    assert.deepEqual(messages, [], 'must not broadcast an empty session list on repository failure');
+    repo.listSessions = originalListSessions;
+    await bridge.notifySessionListChanged();
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].type, 'SESSIONS_LIST_CHANGED');
+    assert.equal(messages[0].sessions.length, 1);
+});
+
+test('SessionEventBridge accepts plain Map/object getWindowToSession sources and functions returning a Map', async () => {
+    const harness = await createHarness();
+    const { repo } = harness;
+    const session = await createSession(repo, 'Direct Mapping');
+    const tab = await createTab(repo, session.sessionId, 'https://direct.test/', 'Direct');
+    const directMap = new Map([[10, session.sessionId]]);
+    const plainObject = { '10': session.sessionId };
+    const functionMap = () => new Map([[10, session.sessionId]]);
+    for (const source of [directMap, plainObject, functionMap]) {
+        const messages = [];
+        const bridge = new SessionEventBridge({
+            repository: repo,
+            getWindowToSession: source,
+            sendMessage: async message => { messages.push(structuredClone(message)); }
+        });
+        bridge.handleDomainEvent({
+            type: 'node-upsert',
+            sessionId: session.sessionId,
+            logicalId: tab.logicalId,
+            node: { ...tab, title: 'Direct Update' },
+            durabilityState: 'pending-journal'
+        });
+        assert.equal(messages.length, 1);
+        assert.equal(messages[0].type, 'LOGICAL_NODES_CHANGED');
+        assert.equal(messages[0].windowId, 10);
+        assert.equal(messages[0].sessionId, session.sessionId);
+    }
+});
+
+test('cross-session node-move removes the moved row from old session windows and upserts it in new session windows', async () => {
+    const harness = await createHarness();
+    const { repo, bridge, messages, binding } = harness;
+    const sessionA = await createSession(repo, 'Move Source');
+    const sessionB = await createSession(repo, 'Move Target');
+    binding['10'] = sessionA.sessionId;
+    binding['20'] = sessionB.sessionId;
+    const tabA = await createTab(repo, sessionA.sessionId, 'https://move-a.test/', 'Move A');
+    const tabB = await createTab(repo, sessionB.sessionId, 'https://move-b.test/', 'Move B');
+    bridge.start();
+    messages.length = 0;
+    const moveReceipt = await repo.moveNodes([tabA.logicalId], sessionB.sessionId, { endOfContainer: true });
+    await moveReceipt.materialized;
+
+    const oldMessage = messages.find(message => message.windowId === 10
+        && Array.isArray(message.deleted)
+        && message.deleted.some(entry => entry.logicalId === tabA.logicalId));
+    assert.ok(oldMessage, 'old-session window must receive a delta removing the moved logicalId');
+    assert.equal(oldMessage.sessionId, sessionA.sessionId);
+    assert.equal(oldMessage.crossSessionMoveOut, true);
+    assert.deepEqual(oldMessage.moved, []);
+    assert.deepEqual(oldMessage.upserts, []);
+
+    const newMessage = messages.find(message => message.windowId === 20
+        && ((Array.isArray(message.moved) && message.moved.some(entry => entry.logicalId === tabA.logicalId))
+            || (Array.isArray(message.upserts) && message.upserts.some(node => node.logicalId === tabA.logicalId))));
+    assert.ok(newMessage, 'new-session window must receive the moved/upsert delta');
+    assert.equal(newMessage.sessionId, sessionB.sessionId);
+    const movedEntry = newMessage.moved.find(entry => entry.logicalId === tabA.logicalId);
+    assert.ok(movedEntry, 'new-session delta includes the moved entry');
+    assert.equal(movedEntry.containerId, sessionB.sessionId);
+    assert.ok(newMessage.upserts.some(node => node.logicalId === tabA.logicalId && node.sessionId === sessionB.sessionId));
+    assert.ok(messages.every(message => message.windowId === 10 || message.windowId === 20));
+    void tabB;
+});
+
+test('GET_CONTAINER_PAGE prev initial page includes a node labeled Number.MAX_SAFE_INTEGER', async () => {
+    const harness = await createHarness({ maxPageSize: 5 });
+    const { driver, repo, bridge } = harness;
+    const session = await createSession(repo, 'Max Label');
+    const normal = await createTab(repo, session.sessionId, 'https://normal-label.test/', 'Normal Label');
+    await driver.runTransaction(['nodes'], 'readwrite', tx => {
+        tx.put('nodes', {
+            logicalId: 'max-label-node',
+            sessionId: session.sessionId,
+            kind: 'tab',
+            containerId: session.sessionId,
+            label: Number.MAX_SAFE_INTEGER,
+            revision: 1,
+            url: 'https://max-label.test/',
+            title: 'Max Label',
+            createdAt: 1,
+            updatedAt: 1
+        });
+    });
+    const sessionRecord = await driver.read('sessions', session.sessionId);
+    await driver.runTransaction(['sessions'], 'readwrite', tx => {
+        tx.put('sessions', { ...sessionRecord, rootItemCount: 2, logicalTabCount: 2 });
+    });
+    await repo.reloadCacheFromStore();
+    const lastPage = await bridge.handleMessage({
+        type: 'GET_CONTAINER_PAGE',
+        sessionId: session.sessionId,
+        containerId: session.sessionId,
+        direction: 'prev',
+        limit: 1
+    });
+    assert.deepEqual(lastPage.items.map(item => item.logicalId), ['max-label-node']);
+    assert.equal(lastPage.items[0].label, Number.MAX_SAFE_INTEGER);
+    assert.equal(lastPage.childCount, 2);
+    assert.equal(lastPage.hasMoreBefore, true);
+    assert.equal(lastPage.hasMoreAfter, false);
+    const allPage = await bridge.handleMessage({
+        type: 'GET_CONTAINER_PAGE',
+        sessionId: session.sessionId,
+        containerId: session.sessionId,
+        direction: 'prev',
+        limit: 5
+    });
+    assert.deepEqual(allPage.items.map(item => item.logicalId), [normal.logicalId, 'max-label-node']);
+    assert.equal(allPage.hasMoreBefore, false);
+    assert.equal(allPage.hasMoreAfter, false);
 });

@@ -43,23 +43,39 @@ const summarizeSessionListEntry = session => ({
     logicalTabCount: Number.isSafeInteger(session.logicalTabCount) ? session.logicalTabCount : 0
 });
 
+const normalizeMaxPageSize = value => {
+    // Section 12 pages must stay bounded regardless of a caller-supplied cap: clamp to [1, 200] while preserving smaller custom caps.
+    const numeric = Number(value);
+    const floored = Number.isFinite(numeric) ? Math.floor(numeric) : NaN;
+    return Math.min(DEFAULT_MAX_PAGE_SIZE, Math.max(1, floored || DEFAULT_MAX_PAGE_SIZE));
+};
+
 export class SessionEventBridge {
     constructor({
         repository = null,
+        // Recommended for live updates: getWindowToSession: () => sessionService.windowToSession.
+        // For convenience a plain object or Map is also accepted and wrapped in a snapshot-returning function.
         getWindowToSession = () => ({}),
         sendMessage = async () => undefined,
         maxPageSize = DEFAULT_MAX_PAGE_SIZE,
-        maxItemsPerCall = MAX_LOGICAL_ITEMS_BATCH
+        maxItemsPerCall = MAX_LOGICAL_ITEMS_BATCH,
+        chrome = null
     } = {}) {
         if (!repository || typeof repository.onDomainEvent !== 'function') {
             throw new TypeError('SessionEventBridge requires a LogicalRepository-compatible repository');
         }
-        if (typeof getWindowToSession !== 'function') throw new TypeError('getWindowToSession must be a function');
+        if (typeof getWindowToSession === 'function') {
+            this.getWindowToSession = getWindowToSession;
+        } else if (getWindowToSession instanceof Map || (getWindowToSession && typeof getWindowToSession === 'object')) {
+            this.getWindowToSession = () => getWindowToSession;
+        } else {
+            throw new TypeError('getWindowToSession must be a function, Map, or plain object');
+        }
         if (typeof sendMessage !== 'function') throw new TypeError('sendMessage must be a function');
         this.repository = repository;
-        this.getWindowToSession = getWindowToSession;
         this.sendMessage = sendMessage;
-        this.maxPageSize = validatePositiveInteger(maxPageSize, 'maxPageSize');
+        this.chrome = chrome && typeof chrome === 'object' ? chrome : null;
+        this.maxPageSize = normalizeMaxPageSize(maxPageSize);
         this.maxItemsPerCall = Math.min(MAX_LOGICAL_ITEMS_BATCH, validatePositiveInteger(maxItemsPerCall, 'maxItemsPerCall'));
         this.unsubscribe = null;
     }
@@ -102,7 +118,6 @@ export class SessionEventBridge {
         const delta = this.#buildDelta(event);
         if (!delta) return;
         const targets = this.#targetWindowsFor(delta.sessionId, delta.explicitWindowId);
-        if (targets.length === 0) return;
         for (const windowId of targets) {
             const message = {
                 type: MESSAGE_TYPES.LOGICAL_NODES_CHANGED,
@@ -117,6 +132,28 @@ export class SessionEventBridge {
                 durabilityState: delta.durabilityState
             };
             this.#dispatch(message);
+        }
+        // Cross-session node-move: the repository emits node-move only for the destination session with previousSessionId set.
+        // Windows still bound to the source session need an explicit removal delta. The deleted entry plus crossSessionMoveOut flag
+        // tells the sidebar contract to remove that row without treating it as permanent deletion; destination windows receive the
+        // moved/upsert delta above so the row appears in its new session container.
+        if (delta.crossSessionMoveOut) {
+            const previousTargets = this.#targetWindowsFor(delta.previousSessionId, null);
+            for (const windowId of previousTargets) {
+                this.#dispatch({
+                    type: MESSAGE_TYPES.LOGICAL_NODES_CHANGED,
+                    windowId,
+                    sessionId: delta.previousSessionId,
+                    upserts: [],
+                    moved: [],
+                    deleted: [{ logicalId: delta.crossSessionMoveOut.logicalId, revision: delta.crossSessionMoveOut.revision }],
+                    liveChanges: [],
+                    activeLogicalId: null,
+                    sessionMeta: null,
+                    durabilityState: delta.durabilityState,
+                    crossSessionMoveOut: true
+                });
+            }
         }
     }
 
@@ -141,12 +178,18 @@ export class SessionEventBridge {
 
     /** Sends the bounded session summary list (ids, names, counts, lastActiveLogicalId) without any logical tab arrays. */
     async notifySessionListChanged() {
-        let sessions = [];
+        let sessions;
         try {
             const listed = await this.repository.listSessions();
-            sessions = Array.isArray(listed) ? listed.map(summarizeSessionListEntry) : [];
+            if (!Array.isArray(listed)) {
+                console.warn('[SessionEventBridge] Session list is unavailable; keeping the prior sidebar list');
+                return;
+            }
+            sessions = listed.map(summarizeSessionListEntry);
         } catch (error) {
+            // Never broadcast an empty list on a transient repository failure: that would erase the user's prior sidebar list.
             console.warn('[SessionEventBridge] Failed to list sessions', error);
+            return;
         }
         await this.#dispatchAsync({
             type: MESSAGE_TYPES.SESSIONS_LIST_CHANGED,
@@ -215,6 +258,8 @@ export class SessionEventBridge {
         const base = {
             sessionId,
             explicitWindowId: event.windowId ?? null,
+            previousSessionId: null,
+            crossSessionMoveOut: null,
             durabilityState,
             upserts: [],
             moved: [],
@@ -230,13 +275,21 @@ export class SessionEventBridge {
                 return base;
             }
             case 'node-move': {
+                const revision = event.revision ?? event.node?.revision ?? 0;
                 base.moved = [{
                     logicalId: event.logicalId,
                     containerId: event.node?.containerId ?? event.containerId ?? event.targetContainerId ?? null,
                     anchorLogicalId: event.anchorLogicalId ?? null,
                     relation: event.relation ?? null,
-                    revision: event.revision ?? event.node?.revision ?? 0
+                    revision
                 }];
+                const previousSessionId = event.previousSessionId ?? null;
+                if (previousSessionId && previousSessionId !== sessionId) {
+                    base.previousSessionId = previousSessionId;
+                    base.crossSessionMoveOut = { logicalId: event.logicalId, revision };
+                    // The destination sidebar may not have loaded this row before the move, so include the updated node as an upsert.
+                    if (event.node) base.upserts = [event.node];
+                }
                 return base;
             }
             case 'node-delete': {
@@ -295,13 +348,37 @@ export class SessionEventBridge {
         if (!sessionId) return null;
         const session = await this.repository.getSession(sessionId);
         if (!session) return null;
+        const activeNativeTabId = await this.#queryActiveNativeTabId(message.windowId);
         return {
             sessionId: session.sessionId,
             name: session.name,
             lastActiveLogicalId: session.lastActiveLogicalId ?? null,
             logicalTabCount: Number.isSafeInteger(session.logicalTabCount) ? session.logicalTabCount : 0,
-            rootItemCount: Number.isSafeInteger(session.rootItemCount) ? session.rootItemCount : 0
+            rootItemCount: Number.isSafeInteger(session.rootItemCount) ? session.rootItemCount : 0,
+            // Section 12 always includes this field; null means the window has no observable active native tab.
+            activeNativeTabId
         };
+    }
+
+    async #queryActiveNativeTabId(windowId) {
+        const query = this.chrome?.tabs?.query;
+        if (typeof query !== 'function') return null;
+        const numericWindowId = Number(windowId);
+        const queryWindowId = Number.isSafeInteger(numericWindowId) ? numericWindowId : windowId;
+        try {
+            const tabs = await query.call(this.chrome.tabs, { windowId: queryWindowId, active: true });
+            if (!Array.isArray(tabs)) return null;
+            for (const tab of tabs) {
+                if (!tab || typeof tab !== 'object') continue;
+                if (tab.active === false) continue;
+                const candidate = Number.isSafeInteger(tab.id) ? tab.id : tab.tabId;
+                if (Number.isSafeInteger(candidate)) return candidate;
+            }
+            return null;
+        } catch (error) {
+            console.warn('[SessionEventBridge] Failed to query active native tab', error);
+            return null;
+        }
     }
 
     async #handleGetContainerPage(message) {
@@ -331,17 +408,49 @@ export class SessionEventBridge {
     }
 
     async #fetchDirectionalPage(containerId, { afterLabel = null, beforeLabel = null, direction = 'next', limit }) {
-        let effectiveAfter = afterLabel ?? null;
-        let effectiveBefore = beforeLabel ?? null;
+        const effectiveAfter = afterLabel ?? null;
+        const effectiveBefore = beforeLabel ?? null;
         if (direction === 'prev' && effectiveBefore === null && effectiveAfter === null) {
-            // Reverse paging without bounds starts at the container's end; the repository returns the page in ascending order.
-            effectiveBefore = MAX_LABEL;
+            // Reverse paging without bounds starts at the container's end. A node may legally carry label === Number.MAX_SAFE_INTEGER (MAX_LABEL),
+            // so an exclusive MAX_LABEL upper bound would silently drop it. LogicalRepository exposes bounded adjacent probing because its
+            // LogicalStore validates beforeLabel <= MAX_LABEL; adapters without that probe receive the larger finite exclusive bound Number.MAX_VALUE.
+            if (typeof this.repository.getAdjacentInContainer !== 'function') {
+                const page = await this.repository.getContainerPage(containerId, {
+                    afterLabel: null,
+                    beforeLabel: Number.MAX_VALUE,
+                    limit
+                });
+                return this.#normalizeContainerPage(containerId, page);
+            }
+            const [belowPage, maxLabelNode] = await Promise.all([
+                this.repository.getContainerPage(containerId, { afterLabel: null, beforeLabel: MAX_LABEL, limit }),
+                this.repository.getAdjacentInContainer(containerId, MAX_LABEL - 1, 'next', new Set())
+            ]);
+            const normalizedBelow = this.#normalizeContainerPage(containerId, belowPage);
+            if (!maxLabelNode || typeof maxLabelNode !== 'object' || !maxLabelNode.logicalId) return normalizedBelow;
+            const belowItems = normalizedBelow.items.filter(item => item.logicalId !== maxLabelNode.logicalId);
+            const combined = [...belowItems, maxLabelNode].sort((left, right) => {
+                if (left.label !== right.label) return left.label - right.label;
+                return String(left.logicalId).localeCompare(String(right.logicalId));
+            });
+            const items = combined.slice(-limit);
+            return {
+                containerId: normalizedBelow.containerId,
+                items,
+                hasMoreBefore: normalizedBelow.hasMoreBefore || combined.length > items.length,
+                hasMoreAfter: false,
+                childCount: normalizedBelow.childCount
+            };
         }
         const page = await this.repository.getContainerPage(containerId, {
             afterLabel: effectiveAfter,
             beforeLabel: effectiveBefore,
             limit
         });
+        return this.#normalizeContainerPage(containerId, page);
+    }
+
+    #normalizeContainerPage(containerId, page) {
         const items = Array.isArray(page?.items) ? page.items : [];
         return {
             containerId: page?.containerId ?? containerId,
