@@ -130,7 +130,9 @@ export class SessionEventBridge {
                 liveChanges: delta.liveChanges.map(entry => ({ ...clone(entry), windowId })),
                 activeLogicalId: delta.activeLogicalId ?? null,
                 sessionMeta: clone(delta.sessionMeta) ?? null,
-                durabilityState: delta.durabilityState
+                durabilityState: delta.durabilityState,
+                // Repository rollback corrections are authoritative committed deltas; B3 uses this flag alongside durabilityState.
+                corrective: delta.corrective
             };
             this.#dispatch(message);
         }
@@ -152,6 +154,7 @@ export class SessionEventBridge {
                     activeLogicalId: null,
                     sessionMeta: null,
                     durabilityState: delta.durabilityState,
+                    corrective: delta.corrective,
                     crossSessionMoveOut: true
                 });
             }
@@ -256,12 +259,16 @@ export class SessionEventBridge {
         const type = event.type;
         const sessionId = event.sessionId ?? event.session?.sessionId ?? event.node?.sessionId ?? null;
         const durabilityState = event.durabilityState ?? 'pending-journal';
+        // LogicalRepository emits rollback corrections with corrective:true and durabilityState:'committed' (restoring older committed revisions);
+        // normalize absent or non-boolean markers to false so every LOGICAL_NODES_CHANGED delta keeps the same explicit corrective field.
+        const corrective = Boolean(event.corrective);
         const base = {
             sessionId,
             explicitWindowId: event.windowId ?? null,
             previousSessionId: null,
             crossSessionMoveOut: null,
             durabilityState,
+            corrective,
             upserts: [],
             moved: [],
             deleted: [],
@@ -318,6 +325,8 @@ export class SessionEventBridge {
                 return base;
             }
             default:
+                // session-delete (including corrective session-delete) has no LOGICAL_NODES_CHANGED delta representation in this bridge and is ignored here;
+                // all mapped delta types above carry the corrective flag through base.
                 return null;
         }
     }

@@ -69,6 +69,7 @@ test('event bridge routes deltas only to bound windows and maps every repository
     assert.ok(messages.every(message => message.windowId === 10));
     assert.ok(messages.every(message => message.sessionId === sessionA.sessionId));
     assert.ok(messages.every(message => message.durabilityState === 'pending-journal'));
+    assert.ok(messages.every(message => message.corrective === false), 'ordinary pending events must explicitly carry corrective:false');
     assert.ok(messages.every(message => !Object.prototype.hasOwnProperty.call(message, 'logicalTabs')));
     assert.ok(messages.every(message => JSON.stringify(message).length < 4000));
     const upsertA1 = messages.find(message => message.upserts.some(node => node.logicalId === tabA1.logicalId));
@@ -700,6 +701,8 @@ test('cross-session node-move removes the moved row from old session windows and
     assert.ok(oldMessage, 'old-session window must receive a delta removing the moved logicalId');
     assert.equal(oldMessage.sessionId, sessionA.sessionId);
     assert.equal(oldMessage.crossSessionMoveOut, true);
+    assert.equal(oldMessage.corrective, false);
+    assert.equal(oldMessage.durabilityState, 'pending-journal');
     assert.deepEqual(oldMessage.moved, []);
     assert.deepEqual(oldMessage.upserts, []);
 
@@ -708,12 +711,242 @@ test('cross-session node-move removes the moved row from old session windows and
             || (Array.isArray(message.upserts) && message.upserts.some(node => node.logicalId === tabA.logicalId))));
     assert.ok(newMessage, 'new-session window must receive the moved/upsert delta');
     assert.equal(newMessage.sessionId, sessionB.sessionId);
+    assert.equal(newMessage.corrective, false);
+    assert.equal(newMessage.durabilityState, 'pending-journal');
     const movedEntry = newMessage.moved.find(entry => entry.logicalId === tabA.logicalId);
     assert.ok(movedEntry, 'new-session delta includes the moved entry');
     assert.equal(movedEntry.containerId, sessionB.sessionId);
     assert.ok(newMessage.upserts.some(node => node.logicalId === tabA.logicalId && node.sessionId === sessionB.sessionId));
     assert.ok(messages.every(message => message.windowId === 10 || message.windowId === 20));
     void tabB;
+});
+
+test('corrective committed events forward corrective:true across mapped delta types while ordinary events forward corrective:false', async () => {
+    const harness = await createHarness();
+    const { repo, bridge, messages, binding } = harness;
+    const session = await createSession(repo, 'Corrective Source');
+    const tab = await createTab(repo, session.sessionId, 'https://committed.test/', 'Committed');
+    binding['10'] = session.sessionId;
+    const dispatch = event => {
+        messages.length = 0;
+        bridge.handleDomainEvent({ sessionId: session.sessionId, ...event });
+        return messages;
+    };
+
+    // Rollback corrective upsert restores an older committed revision; the bridge must forward the corrective flag and that older revision unchanged.
+    const correctiveUpsert = dispatch({
+        type: 'node-upsert',
+        logicalId: tab.logicalId,
+        revision: tab.revision,
+        node: { ...tab, title: 'Restored Older', revision: tab.revision },
+        corrective: true,
+        durabilityState: 'committed'
+    });
+    assert.equal(correctiveUpsert.length, 1);
+    assert.equal(correctiveUpsert[0].corrective, true);
+    assert.equal(correctiveUpsert[0].durabilityState, 'committed');
+    assert.equal(correctiveUpsert[0].upserts.length, 1);
+    assert.equal(correctiveUpsert[0].upserts[0].logicalId, tab.logicalId);
+    assert.equal(correctiveUpsert[0].upserts[0].revision, tab.revision);
+    assert.equal(correctiveUpsert[0].upserts[0].title, 'Restored Older');
+
+    // Ordinary pending upsert without a corrective marker stays non-corrective and pending.
+    const pendingUpsert = dispatch({
+        type: 'node-upsert',
+        logicalId: tab.logicalId,
+        revision: tab.revision + 1,
+        node: { ...tab, title: 'Pending Only', revision: tab.revision + 1 },
+        durabilityState: 'pending-journal'
+    });
+    assert.equal(pendingUpsert.length, 1);
+    assert.equal(pendingUpsert[0].corrective, false);
+    assert.equal(pendingUpsert[0].durabilityState, 'pending-journal');
+    assert.equal(pendingUpsert[0].upserts[0].title, 'Pending Only');
+
+    // Omitted durability defaults to pending-journal while the absent corrective flag normalizes to false.
+    const defaultedUpsert = dispatch({ type: 'node-upsert', logicalId: tab.logicalId, node: tab });
+    assert.equal(defaultedUpsert.length, 1);
+    assert.equal(defaultedUpsert[0].corrective, false);
+    assert.equal(defaultedUpsert[0].durabilityState, 'pending-journal');
+
+    // Committed non-corrective deltas (for example administrative import) remain distinguishable from rollback corrections.
+    const committedNonCorrective = dispatch({
+        type: 'session-meta',
+        session: { ...session, name: 'Imported Session', logicalTabCount: 3 },
+        durabilityState: 'committed'
+    });
+    assert.equal(committedNonCorrective.length, 1);
+    assert.equal(committedNonCorrective[0].corrective, false);
+    assert.equal(committedNonCorrective[0].durabilityState, 'committed');
+
+    // Corrective node-delete, live-change, session-meta, active-changed, and node-move all carry corrective:true with committed durability.
+    const correctiveDelete = dispatch({
+        type: 'node-delete',
+        logicalId: tab.logicalId,
+        revision: tab.revision,
+        corrective: true,
+        durabilityState: 'committed'
+    });
+    assert.equal(correctiveDelete.length, 1);
+    assert.equal(correctiveDelete[0].corrective, true);
+    assert.equal(correctiveDelete[0].durabilityState, 'committed');
+    assert.deepEqual(correctiveDelete[0].deleted, [{ logicalId: tab.logicalId, revision: tab.revision }]);
+
+    const correctiveLive = dispatch({
+        type: 'live-change',
+        logicalId: tab.logicalId,
+        liveTabIds: [71, 72],
+        revision: tab.revision,
+        corrective: true,
+        durabilityState: 'committed'
+    });
+    assert.equal(correctiveLive.length, 1);
+    assert.equal(correctiveLive[0].corrective, true);
+    assert.equal(correctiveLive[0].durabilityState, 'committed');
+    assert.deepEqual(correctiveLive[0].liveChanges, [{
+        logicalId: tab.logicalId,
+        liveTabIds: [71, 72],
+        revision: tab.revision,
+        windowId: 10
+    }]);
+
+    const correctiveMeta = dispatch({
+        type: 'session-meta',
+        session: { ...session, name: 'Restored Session', logicalTabCount: 1, revision: 1 },
+        corrective: true,
+        durabilityState: 'committed'
+    });
+    assert.equal(correctiveMeta.length, 1);
+    assert.equal(correctiveMeta[0].corrective, true);
+    assert.equal(correctiveMeta[0].durabilityState, 'committed');
+    assert.deepEqual(correctiveMeta[0].sessionMeta, {
+        name: 'Restored Session',
+        lastActiveLogicalId: session.lastActiveLogicalId ?? null,
+        logicalTabCount: 1
+    });
+
+    const correctiveActive = dispatch({
+        type: 'active-changed',
+        activeLogicalId: tab.logicalId,
+        session: { ...session, lastActiveLogicalId: tab.logicalId, revision: 2 },
+        corrective: true,
+        durabilityState: 'committed'
+    });
+    assert.equal(correctiveActive.length, 1);
+    assert.equal(correctiveActive[0].corrective, true);
+    assert.equal(correctiveActive[0].durabilityState, 'committed');
+    assert.equal(correctiveActive[0].activeLogicalId, tab.logicalId);
+    assert.equal(correctiveActive[0].sessionMeta.lastActiveLogicalId, tab.logicalId);
+
+    const correctiveMove = dispatch({
+        type: 'node-move',
+        logicalId: tab.logicalId,
+        node: tab,
+        revision: tab.revision,
+        corrective: true,
+        durabilityState: 'committed'
+    });
+    assert.equal(correctiveMove.length, 1);
+    assert.equal(correctiveMove[0].corrective, true);
+    assert.equal(correctiveMove[0].durabilityState, 'committed');
+    assert.equal(correctiveMove[0].moved.length, 1);
+    assert.equal(correctiveMove[0].moved[0].logicalId, tab.logicalId);
+});
+
+test('cross-session move forwarding carries corrective:true and committed durability to both destination and source removal messages', async () => {
+    const harness = await createHarness();
+    const { repo, bridge, messages, binding } = harness;
+    const source = await createSession(repo, 'Corrective Move Source');
+    const destination = await createSession(repo, 'Corrective Move Destination');
+    binding['10'] = source.sessionId;
+    binding['20'] = destination.sessionId;
+    const node = {
+        logicalId: 'logical-moved-corrective',
+        sessionId: destination.sessionId,
+        kind: 'tab',
+        containerId: destination.sessionId,
+        label: 1000,
+        revision: 1,
+        url: 'https://corrective-move.test/',
+        title: 'Corrective Move',
+        createdAt: 1,
+        updatedAt: 1
+    };
+    bridge.handleDomainEvent({
+        type: 'node-move',
+        sessionId: destination.sessionId,
+        logicalId: node.logicalId,
+        node,
+        revision: node.revision,
+        previousSessionId: source.sessionId,
+        corrective: true,
+        durabilityState: 'committed'
+    });
+    assert.equal(messages.length, 2);
+    const sourceMessage = messages.find(message => message.windowId === 10);
+    const destinationMessage = messages.find(message => message.windowId === 20);
+    assert.ok(sourceMessage, 'source window must receive the removal delta');
+    assert.ok(destinationMessage, 'destination window must receive the move delta');
+    for (const message of [sourceMessage, destinationMessage]) {
+        assert.equal(message.type, 'LOGICAL_NODES_CHANGED');
+        assert.equal(message.corrective, true);
+        assert.equal(message.durabilityState, 'committed');
+    }
+    assert.equal(sourceMessage.sessionId, source.sessionId);
+    assert.equal(sourceMessage.crossSessionMoveOut, true);
+    assert.deepEqual(sourceMessage.deleted, [{ logicalId: node.logicalId, revision: node.revision }]);
+    assert.deepEqual(sourceMessage.moved, []);
+    assert.deepEqual(sourceMessage.upserts, []);
+    assert.equal(destinationMessage.sessionId, destination.sessionId);
+    assert.equal(destinationMessage.moved[0].logicalId, node.logicalId);
+    assert.equal(destinationMessage.upserts[0].logicalId, node.logicalId);
+});
+
+test('event bridge forwards committed corrective deltas emitted by real repository journal-failure rollback', async () => {
+    const harness = await createHarness();
+    const { driver, repo, bridge, messages, binding } = harness;
+    const session = await createSession(repo, 'Rollback Session');
+    const tab = await createTab(repo, session.sessionId, 'https://rolled-back.test/', 'Committed Title');
+    const attachReceipt = await repo.attachLive({
+        nativeTabId: 701,
+        windowId: 10,
+        url: 'https://rolled-back.test/',
+        title: 'Committed Title',
+        index: 0
+    }, tab.logicalId);
+    await attachReceipt.materialized;
+    await repo.materializePending();
+    binding['10'] = session.sessionId;
+    bridge.start();
+    messages.length = 0;
+
+    driver.failNextTransaction('injected journal failure for bridge rollback test', info => info.mode === 'readwrite' && info.storeNames.includes('opJournal'));
+    await assert.rejects(
+        () => repo.applyExternalTabMetadata(tab.logicalId, { title: 'Uncommitted Title', url: 'https://uncommitted.test/' }),
+        /injected journal failure for bridge rollback test/
+    );
+
+    // The optimistic delta delivered before the failure stays pending and non-corrective; recovery then emits committed corrective deltas.
+    const pendingMessage = messages.find(message => message.upserts.some(node => node.logicalId === tab.logicalId && node.title === 'Uncommitted Title'));
+    assert.ok(pendingMessage, 'optimistic pending node-upsert delta must have been delivered to the bound window');
+    assert.equal(pendingMessage.windowId, 10);
+    assert.equal(pendingMessage.corrective, false);
+    assert.equal(pendingMessage.durabilityState, 'pending-journal');
+
+    const correctiveMessages = messages.filter(message => message.corrective === true);
+    assert.ok(correctiveMessages.length >= 2, 'rollback recovery must emit corrective node and live deltas');
+    assert.ok(correctiveMessages.every(message => message.windowId === 10 && message.sessionId === session.sessionId));
+    assert.ok(correctiveMessages.every(message => message.durabilityState === 'committed'));
+    const correctiveNode = correctiveMessages.find(message => message.upserts.some(node => node.logicalId === tab.logicalId));
+    assert.ok(correctiveNode, 'rollback corrective node-upsert must reach the bound window');
+    const restoredNode = correctiveNode.upserts.find(node => node.logicalId === tab.logicalId);
+    assert.equal(restoredNode.title, 'Committed Title');
+    assert.equal(restoredNode.url, 'https://rolled-back.test/');
+    assert.equal(restoredNode.revision, tab.revision, 'corrective upsert carries the older committed revision');
+    const correctiveLive = correctiveMessages.find(message => message.liveChanges.some(entry => entry.logicalId === tab.logicalId));
+    assert.ok(correctiveLive, 'rollback corrective live-change must reach the bound window');
+    assert.ok(correctiveLive.liveChanges.some(entry => entry.logicalId === tab.logicalId && entry.liveTabIds.includes(701)));
+    bridge.stop();
 });
 
 test('GET_CONTAINER_PAGE prev initial page includes a node labeled Number.MAX_SAFE_INTEGER', async () => {
