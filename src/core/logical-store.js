@@ -1,0 +1,421 @@
+// Production IndexedDB schema and low-level storage helpers for the InfiniTabs logical core. This module owns store/index creation and transaction mechanics, never domain reducers or bookmark rules.
+
+import { getKeyRangeConstructor, openDatabase, requestToPromise, transactionDone } from './indexeddb-driver.js';
+import { MAX_LABEL } from './order-labels.js';
+
+/** Default production database name from the handoff schema; tests must override it with a unique disposable name. */
+export const DATABASE_NAME = 'infinitabs-core';
+
+/** Binding schema version for the redesigned core database. */
+export const SCHEMA_VERSION = 1;
+
+/** Default page size used when callers omit a limit. */
+export const DEFAULT_PAGE_LIMIT = 100;
+
+const defineStore = (name, keyPath, indexes = []) => Object.freeze({
+    name,
+    keyPath: Array.isArray(keyPath) ? Object.freeze([...keyPath]) : keyPath,
+    indexes: Object.freeze(indexes.map(index => Object.freeze({
+        name: index.name,
+        keyPath: Array.isArray(index.keyPath) ? Object.freeze([...index.keyPath]) : index.keyPath,
+        unique: Boolean(index.unique)
+    })))
+});
+
+/** Exact Section 5 object stores, key paths, and indexes. The order is stable for introspection in tests and diagnostics. */
+export const STORE_DEFINITIONS = Object.freeze([
+    defineStore('meta', 'key'),
+    defineStore('sessions', 'sessionId'),
+    defineStore('nodes', 'logicalId', [
+        { name: 'byContainerLabel', keyPath: ['containerId', 'label'], unique: true },
+        { name: 'bySessionId', keyPath: 'sessionId', unique: false }
+    ]),
+    defineStore('liveLinks', 'nativeTabId', [
+        { name: 'byLogicalId', keyPath: 'logicalId', unique: false },
+        { name: 'byWindowId', keyPath: 'windowId', unique: false },
+        { name: 'bySessionId', keyPath: 'sessionId', unique: false }
+    ]),
+    defineStore('nativeGroupLinks', ['windowId', 'nativeGroupId'], [
+        { name: 'byLogicalGroupId', keyPath: 'logicalGroupId', unique: false }
+    ]),
+    defineStore('shadowLinks', 'bookmarkId', [
+        { name: 'byLogicalId', keyPath: 'logicalId', unique: true },
+        { name: 'byBaseParent', keyPath: 'baseParentBookmarkId', unique: false }
+    ]),
+    defineStore('shadowContainers', 'containerId'),
+    defineStore('exportOutbox', 'logicalId', [
+        { name: 'bySeq', keyPath: 'seq', unique: false }
+    ]),
+    defineStore('bookmarkInbox', 'key', [
+        { name: 'bySeq', keyPath: 'lastSeq', unique: false }
+    ]),
+    defineStore('shadowConflicts', 'conflictId'),
+    defineStore('opJournal', 'seq')
+]);
+
+/** Fast lookup for validating store names in the hot path. */
+export const STORE_DEFINITION_BY_NAME = new Map(STORE_DEFINITIONS.map(definition => [definition.name, definition]));
+
+/** Fresh default meta rows written during first schema creation. */
+export function createDefaultMetaRecords() {
+    return [
+        { key: 'schemaVersion', value: SCHEMA_VERSION },
+        { key: 'coreMigration', value: { state: 'not-started', version: 1, sessionsDone: [], startedAt: null, completedAt: null } },
+        { key: 'rootBookmarkFolderId', value: null },
+        { key: 'lastAllocatedSeq', value: 0 },
+        { key: 'lastMaterializedSeq', value: 0 }
+    ];
+}
+
+const ensureStore = (db, transaction, definition) => {
+    const store = db.objectStoreNames.contains(definition.name)
+        ? transaction.objectStore(definition.name)
+        : db.createObjectStore(definition.name, { keyPath: definition.keyPath });
+    for (const index of definition.indexes) {
+        if (!store.indexNames.contains(index.name)) {
+            store.createIndex(index.name, index.keyPath, { unique: index.unique });
+        }
+    }
+    return store;
+};
+
+const upgradeSchema = (db, event) => {
+    const transaction = event?.target?.transaction ?? event?.currentTarget?.transaction;
+    if (!transaction) {
+        throw new Error('IndexedDB upgrade event is missing its versionchange transaction');
+    }
+    let metaStore = null;
+    for (const definition of STORE_DEFINITIONS) {
+        const store = ensureStore(db, transaction, definition);
+        if (definition.name === 'meta') metaStore = store;
+    }
+    // Only fresh databases receive seeded defaults; future schema migrations must handle their own data transformation.
+    if ((event.oldVersion ?? 0) === 0 && metaStore) {
+        for (const record of createDefaultMetaRecords()) metaStore.put(record);
+    }
+};
+
+const normalizeStoreNames = storeNames => {
+    const names = typeof storeNames === 'string' ? [storeNames] : [...storeNames];
+    if (names.length === 0 || names.some(name => typeof name !== 'string' || !STORE_DEFINITION_BY_NAME.has(name))) {
+        throw new TypeError('Unknown or empty IndexedDB store name list');
+    }
+    if (new Set(names).size !== names.length) {
+        throw new TypeError('IndexedDB transaction store names must be unique');
+    }
+    return names;
+};
+
+/** Creates transaction-scoped write helpers whose requests are submitted synchronously by the caller. */
+const createTransactionHelpers = transaction => Object.freeze({
+    raw: transaction,
+    put(storeName, value) {
+        return transaction.objectStore(storeName).put(value);
+    },
+    add(storeName, value) {
+        return transaction.objectStore(storeName).add(value);
+    },
+    delete(storeName, key) {
+        return transaction.objectStore(storeName).delete(key);
+    },
+    clear(storeName) {
+        return transaction.objectStore(storeName).clear();
+    },
+    get(storeName, key) {
+        return transaction.objectStore(storeName).get(key);
+    },
+    getAll(storeName, query) {
+        return query === undefined ? transaction.objectStore(storeName).getAll() : transaction.objectStore(storeName).getAll(query);
+    },
+    getByIndex(storeName, indexName, key) {
+        return transaction.objectStore(storeName).index(indexName).get(key);
+    },
+    getAllByIndex(storeName, indexName, key) {
+        return transaction.objectStore(storeName).index(indexName).getAll(key);
+    }
+});
+
+/**
+ * LogicalStore owns the production IndexedDB connection and schema helpers.
+ * It exposes single-record/index conveniences plus an atomic runTransaction scope; domain code decides what records to write while the pipeline enforces serial materialization.
+ */
+export class LogicalStore {
+    #openPromise = null;
+    #database = null;
+
+    constructor({ databaseName = DATABASE_NAME, idbFactory = globalThis.indexedDB } = {}) {
+        if (typeof databaseName !== 'string' || databaseName.length === 0) {
+            throw new TypeError('databaseName must be a non-empty string');
+        }
+        this.databaseName = databaseName;
+        this.idbFactory = idbFactory;
+        this.strictDurabilitySupported = true;
+        this.lastTransactionDurability = null;
+    }
+
+    /** The open IDBDatabase handle, exposed for schema diagnostics and test introspection only. */
+    get db() {
+        return this.#database;
+    }
+
+    get database() {
+        return this.#database;
+    }
+
+    get isOpen() {
+        return Boolean(this.#database);
+    }
+
+    /** Opens the database, creating the exact version 1 schema on first use. Repeated calls share one open promise. */
+    async open() {
+        if (this.#database) return this;
+        if (this.#openPromise) return this.#openPromise;
+        if (!this.idbFactory) {
+            throw new Error('IndexedDB is unavailable in this environment');
+        }
+        this.#openPromise = (async () => {
+            const db = await openDatabase(this.databaseName, SCHEMA_VERSION, upgradeSchema, this.idbFactory);
+            this.#database = db;
+            // A later schema upgrade in another tab must not leave this connection blocking the versionchange forever.
+            db.onversionchange = () => {
+                try { db.close(); } catch { /* Closing an already closing handle is harmless. */ }
+                if (this.#database === db) this.#database = null;
+            };
+            return this;
+        })();
+        try {
+            return await this.#openPromise;
+        } finally {
+            this.#openPromise = null;
+        }
+    }
+
+    /** Closes the connection; callers own connection lifetime separately from logical services. */
+    close() {
+        if (this.#database) {
+            try { this.#database.close(); } catch { /* Ignore a double close during teardown. */ }
+            this.#database = null;
+        }
+    }
+
+    #requireDatabase() {
+        if (!this.#database) throw new Error('LogicalStore is not open');
+        return this.#database;
+    }
+
+    #validateStoreName(storeName) {
+        if (!STORE_DEFINITION_BY_NAME.has(storeName)) {
+            throw new TypeError(`Unknown IndexedDB object store "${String(storeName)}"`);
+        }
+        return storeName;
+    }
+
+    /**
+     * Starts one transaction with the requested durability when supported.
+     * If a browser rejects the options object we fall back to a default transaction and mark strictDurabilitySupported false so health reporting never claims a strict flush that did not happen.
+     */
+    #beginTransaction(storeNames, mode, durability = 'default') {
+        const db = this.#requireDatabase();
+        const names = normalizeStoreNames(storeNames);
+        if (mode !== 'readonly' && mode !== 'readwrite') {
+            throw new TypeError(`Unsupported IndexedDB transaction mode "${String(mode)}"`);
+        }
+        if (mode === 'readwrite' && durability && durability !== 'default') {
+            try {
+                const transaction = db.transaction(names, mode, { durability });
+                if (typeof transaction.durability === 'string' && transaction.durability !== durability) {
+                    this.strictDurabilitySupported = false;
+                    this.lastTransactionDurability = transaction.durability;
+                    return { transaction, effectiveDurability: transaction.durability };
+                }
+                this.lastTransactionDurability = typeof transaction.durability === 'string' ? transaction.durability : durability;
+                return { transaction, effectiveDurability: durability };
+            } catch (error) {
+                if (!(error instanceof TypeError)) throw error;
+                this.strictDurabilitySupported = false;
+                const transaction = db.transaction(names, mode);
+                this.lastTransactionDurability = typeof transaction.durability === 'string' ? transaction.durability : 'default';
+                return { transaction, effectiveDurability: this.lastTransactionDurability };
+            }
+        }
+        const transaction = db.transaction(names, mode);
+        this.lastTransactionDurability = typeof transaction.durability === 'string' ? transaction.durability : 'default';
+        return { transaction, effectiveDurability: 'default' };
+    }
+
+    /**
+     * Runs a synchronous request-submission scope inside one IndexedDB transaction and awaits only transaction completion.
+     * Awaiting non-IndexedDB work inside scopeFn is rejected because an idle transaction can auto-commit and break atomicity.
+     */
+    async runTransaction(storeNames, mode, scopeFn, { durability = 'default' } = {}) {
+        if (typeof scopeFn !== 'function') {
+            throw new TypeError('runTransaction requires a synchronous scope function');
+        }
+        const { transaction, effectiveDurability } = this.#beginTransaction(storeNames, mode, durability);
+        const done = transactionDone(transaction, { durability: effectiveDurability });
+        const helpers = createTransactionHelpers(transaction);
+        try {
+            const result = scopeFn(helpers);
+            if (result && typeof result.then === 'function') {
+                throw new TypeError('IndexedDB transaction scope must not return a promise or await non-IDB work');
+            }
+        } catch (error) {
+            try {
+                if (transaction.readyState !== 'done') transaction.abort();
+            } catch { /* The transaction may already have aborted because of a request error. */ }
+            try { await done; } catch { /* Preserve the caller's original error instead of the rollback abort error. */ }
+            throw error;
+        }
+        await done;
+    }
+
+    /** Reads one record by primary key. */
+    async read(storeName, key) {
+        const name = this.#validateStoreName(storeName);
+        const { transaction } = this.#beginTransaction([name], 'readonly');
+        const done = transactionDone(transaction);
+        try {
+            const value = await requestToPromise(transaction.objectStore(name).get(key));
+            await done;
+            return value;
+        } catch (error) {
+            try { await done; } catch { /* The transaction abort is secondary to the request error. */ }
+            throw error;
+        }
+    }
+
+    /** Enumerates one store in primary-key order, matching IDBObjectStore.getAll ordering. */
+    async readAll(storeName) {
+        const name = this.#validateStoreName(storeName);
+        const { transaction } = this.#beginTransaction([name], 'readonly');
+        const done = transactionDone(transaction);
+        try {
+            const values = await requestToPromise(transaction.objectStore(name).getAll());
+            await done;
+            return values;
+        } catch (error) {
+            try { await done; } catch { /* Preserve the primary failure. */ }
+            throw error;
+        }
+    }
+
+    /** Returns the first record selected by an index key, matching IDBIndex.get semantics. */
+    async getByIndex(storeName, indexName, key) {
+        const name = this.#validateStoreName(storeName);
+        const { transaction } = this.#beginTransaction([name], 'readonly');
+        const done = transactionDone(transaction);
+        try {
+            const value = await requestToPromise(transaction.objectStore(name).index(indexName).get(key));
+            await done;
+            return value;
+        } catch (error) {
+            try { await done; } catch { /* Preserve the primary failure. */ }
+            throw error;
+        }
+    }
+
+    /** Returns all records matching a non-unique or range index query in index order. */
+    async getAllByIndex(storeName, indexName, key) {
+        const name = this.#validateStoreName(storeName);
+        const { transaction } = this.#beginTransaction([name], 'readonly');
+        const done = transactionDone(transaction);
+        try {
+            const values = await requestToPromise(transaction.objectStore(name).index(indexName).getAll(key));
+            await done;
+            return values;
+        } catch (error) {
+            try { await done; } catch { /* Preserve the primary failure. */ }
+            throw error;
+        }
+    }
+
+    /**
+     * Queries one bounded page of a container through the unique byContainerLabel index without scanning the whole container.
+     * Forward paging fetches at most limit records plus one lookahead record; reverse paging uses the same limit+1 bound before returning records in ascending label order.
+     */
+    async queryContainerPage(containerId, options = {}) {
+        const { afterLabel = null, beforeLabel = null, limit = DEFAULT_PAGE_LIMIT } = options;
+        if (typeof containerId !== 'string' || containerId.length === 0) {
+            throw new TypeError('containerId must be a non-empty string');
+        }
+        if (!Number.isSafeInteger(limit) || limit < 1) {
+            throw new RangeError('limit must be a positive safe integer');
+        }
+        for (const [name, value] of [['afterLabel', afterLabel], ['beforeLabel', beforeLabel]]) {
+            if (value !== null && (!Number.isSafeInteger(value) || value < 0 || value > MAX_LABEL)) {
+                throw new RangeError(`${name} must be null or a safe integer label within [0, MAX_LABEL]`);
+            }
+        }
+        this.#requireDatabase();
+        const page = { containerId, items: [], hasMoreBefore: false, hasMoreAfter: false, childCount: 0 };
+        const reverse = beforeLabel !== null && afterLabel === null;
+        const emptyByBoundary = (afterLabel !== null && afterLabel >= MAX_LABEL)
+            || (beforeLabel !== null && beforeLabel <= 0)
+            || (afterLabel !== null && beforeLabel !== null && afterLabel >= beforeLabel);
+        if (emptyByBoundary) {
+            page.childCount = await this.#readContainerChildCount(containerId);
+            return page;
+        }
+        const { transaction } = this.#beginTransaction(['nodes'], 'readonly');
+        const done = transactionDone(transaction);
+        const KeyRange = getKeyRangeConstructor(this.idbFactory);
+        let range;
+        if (afterLabel !== null && beforeLabel !== null) {
+            range = KeyRange.bound([containerId, afterLabel], [containerId, beforeLabel], true, true);
+        } else if (afterLabel !== null) {
+            range = KeyRange.bound([containerId, afterLabel], [containerId, MAX_LABEL], true, false);
+        } else if (beforeLabel !== null) {
+            range = KeyRange.bound([containerId, 0], [containerId, beforeLabel], false, true);
+        } else {
+            range = KeyRange.bound([containerId, 0], [containerId, MAX_LABEL], false, false);
+        }
+        const index = transaction.objectStore('nodes').index('byContainerLabel');
+        let extraLookahead = false;
+        try {
+            await new Promise((resolve, reject) => {
+                const request = index.openCursor(range, reverse ? 'prev' : 'next');
+                request.onerror = () => reject(request.error || new Error('Container cursor failed'));
+                request.onsuccess = () => {
+                    const cursor = request.result;
+                    if (!cursor) {
+                        resolve();
+                        return;
+                    }
+                    if (page.items.length < limit) {
+                        page.items.push(cursor.value);
+                        cursor.continue();
+                    } else {
+                        // Reading this cursor value is the single lookahead record; we stop without requesting another key.
+                        extraLookahead = true;
+                        resolve();
+                    }
+                };
+            });
+            await done;
+        } catch (error) {
+            try { await done; } catch { /* Preserve the cursor failure. */ }
+            throw error;
+        }
+        if (reverse) page.items.reverse();
+        if (reverse) {
+            page.hasMoreBefore = extraLookahead;
+            page.hasMoreAfter = page.items.length > 0 && beforeLabel !== null;
+        } else {
+            page.hasMoreBefore = page.items.length > 0 && afterLabel !== null;
+            page.hasMoreAfter = extraLookahead || (page.items.length > 0 && beforeLabel !== null);
+        }
+        page.childCount = await this.#readContainerChildCount(containerId);
+        return page;
+    }
+
+    /** Reads the stored primary-model counter for a root session or group container without scanning children. */
+    async #readContainerChildCount(containerId) {
+        const group = await this.read('nodes', containerId);
+        if (group && group.kind === 'group') return Number.isSafeInteger(group.childCount) ? group.childCount : 0;
+        const session = await this.read('sessions', containerId);
+        if (session && Number.isSafeInteger(session.rootItemCount)) return session.rootItemCount;
+        return 0;
+    }
+}
+
+export default LogicalStore;
