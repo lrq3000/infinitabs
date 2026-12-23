@@ -1,0 +1,276 @@
+// Pure bookmark-tree import planner for the InfiniTabs core redesign.
+// Builds deterministic session/group/tab plans plus shadowLinks base records from one session bookmark subtree without calling chrome.bookmarks or touching IndexedDB; the later importer/restore integration lane supplies the gateway subtree read and repository writes.
+
+import { parseGroupTitle as defaultParseGroupTitle } from '../utils.js';
+
+// Spacing between consecutive item labels in a container, matching the LABEL_GAP exported by order-labels.js on the sibling integration branch. Kept as a local constant here because order-labels.js is not merged into this planner branch yet; integration should reuse the shared symbol. Large spacing leaves midpoint room between labels for cheap future insertions without renumbering siblings.
+export const IMPORT_LABEL_GAP = 1048576;
+
+/**
+ * Validation error carrying every plan defect found by validateBookmarkImportPlan.
+ */
+export class BookmarkImportValidationError extends Error {
+    constructor(errors) {
+        super(`Invalid bookmark import plan: ${errors.join('; ')}`);
+        this.name = 'BookmarkImportValidationError';
+        this.code = 'INVALID_BOOKMARK_IMPORT_PLAN';
+        this.errors = errors;
+    }
+}
+
+function defaultCreateUuid() {
+    if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+    throw new Error('buildSessionImportPlan requires an injected createUuid function when crypto.randomUUID is unavailable');
+}
+
+function validateBookmarkNodeId(node, label) {
+    if (!node || typeof node !== 'object') throw new TypeError(`${label} must be a bookmark node object`);
+    if (typeof node.id !== 'string' || node.id.length === 0) throw new TypeError(`${label} requires a non-empty string bookmark id`);
+}
+
+function normalizeGroupTitle(parser, folderTitle) {
+    let parsed;
+    try {
+        parsed = parser(folderTitle);
+    } catch (error) {
+        throw new Error(`parseGroupTitle failed for bookmark folder title "${folderTitle}": ${error.message}`, { cause: error });
+    }
+    const name = typeof parsed?.name === 'string' ? parsed.name : folderTitle;
+    const color = typeof parsed?.color === 'string' && parsed.color.length > 0 ? parsed.color : 'grey';
+    return { name, color };
+}
+
+/**
+ * Builds a pure import plan for one bookmark session folder subtree (or a single-element array as returned by chrome.bookmarks.getSubTree).
+ * The session folder maps to a session container (`sessionPlan.sessionId`), group folders become group nodes whose logicalId is the child container ID, URL bookmarks become tab nodes with kind 'tab', and shadow links preserve bookmark IDs in `links[].bookmarkId` with base fields initialized from bookmark values. Logical IDs come exclusively from the injected createUuid factory and never reuse bookmark IDs. Labels are assigned per container in bookmark order via initialLabel(index), starting at index 0 for each container; the default assigns IMPORT_LABEL_GAP * (index + 1) so consecutive labels keep midpoint room for future ordered inserts. The returned structure is deterministic and independent of UUID lexical values; optional now sets shadow link updatedAt (default 0) and initialRevision sets imported node revisions (default 0).
+ * @param {object|object[]} sessionBookmarkSubtree
+ * @param {{ createUuid?: () => string, initialLabel?: (index: number) => number, parseGroupTitle?: (fullTitle: string) => { name: string, color: string }, initialRevision?: number, now?: number }} options
+ * @returns {{ sessionPlan: object, groupNodes: object[], tabNodes: object[], links: object[] }}
+ */
+export function buildSessionImportPlan(sessionBookmarkSubtree, {
+    createUuid = defaultCreateUuid,
+    initialLabel = index => IMPORT_LABEL_GAP * (index + 1),
+    parseGroupTitle = defaultParseGroupTitle,
+    initialRevision = 0,
+    now = 0
+} = {}) {
+    const sessionFolder = Array.isArray(sessionBookmarkSubtree) ? sessionBookmarkSubtree[0] : sessionBookmarkSubtree;
+    validateBookmarkNodeId(sessionFolder, 'sessionBookmarkSubtree');
+    if (Array.isArray(sessionBookmarkSubtree) && sessionBookmarkSubtree.length !== 1) throw new RangeError('sessionBookmarkSubtree array must contain exactly one session folder node');
+    if (sessionFolder.url !== undefined && sessionFolder.url !== null) throw new TypeError('sessionBookmarkSubtree must be a bookmark folder, not a URL bookmark');
+    if (typeof createUuid !== 'function') throw new TypeError('createUuid must be a function');
+    if (typeof initialLabel !== 'function') throw new TypeError('initialLabel must be a function');
+    if (typeof parseGroupTitle !== 'function') throw new TypeError('parseGroupTitle must be a function');
+    if (typeof initialRevision !== 'number' || !Number.isInteger(initialRevision) || initialRevision < 0) throw new RangeError('initialRevision must be a non-negative integer');
+    if (typeof now !== 'number' || !Number.isFinite(now)) throw new TypeError('now must be a finite number');
+
+    const groupNodes = [];
+    const tabNodes = [];
+    const links = [];
+    // The session container ID is allocated first so traversal allocation order is stable and documented.
+    const sessionId = createUuid();
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('createUuid must return a non-empty string');
+    const seenLogicalIds = new Set([sessionId]);
+    const allocateLogicalId = () => {
+        const logicalId = createUuid();
+        if (typeof logicalId !== 'string' || logicalId.length === 0) throw new Error('createUuid must return a non-empty string');
+        if (seenLogicalIds.has(logicalId)) throw new Error(`createUuid returned duplicate logicalId: ${logicalId}`);
+        seenLogicalIds.add(logicalId);
+        return logicalId;
+    };
+    const sessionPlan = {
+        sessionId,
+        bookmarkContainerId: sessionFolder.id,
+        title: sessionFolder.title ?? '',
+        name: sessionFolder.title ?? '',
+        revision: 0,
+        rootItemCount: 0,
+        logicalTabCount: 0,
+        children: []
+    };
+
+    const makeLink = (bookmarkNode, logicalId, kind, baseUrl, parentBookmarkId) => ({
+        bookmarkId: bookmarkNode.id,
+        logicalId,
+        kind,
+        baseTitle: bookmarkNode.title ?? '',
+        baseUrl,
+        baseParentBookmarkId: parentBookmarkId,
+        lastExportedRevision: initialRevision,
+        updatedAt: now
+    });
+
+    const walkChildren = (folderNode, containerId, childLogicalIds) => {
+        // Iterate direct children in exact bookmark order; each container restarts initialLabel at index 0 and returns its total descendant tab count for counter fields.
+        const children = Array.isArray(folderNode.children) ? folderNode.children : [];
+        let logicalTabCount = 0;
+        for (let index = 0; index < children.length; index++) {
+            const child = children[index];
+            validateBookmarkNodeId(child, `bookmark child at index ${index} of folder ${folderNode.id}`);
+            const label = initialLabel(index);
+            if (typeof label !== 'number' || !Number.isSafeInteger(label) || label <= 0) throw new RangeError(`initialLabel(${index}) must return a positive safe integer; got ${label}`);
+            if (child.url !== undefined && child.url !== null) {
+                if (typeof child.url !== 'string') throw new TypeError(`Bookmark ${child.id} url must be a string`);
+                const logicalId = allocateLogicalId();
+                const tabNode = {
+                    logicalId,
+                    sessionId,
+                    kind: 'tab',
+                    containerId,
+                    label,
+                    revision: initialRevision,
+                    url: child.url,
+                    title: child.title ?? ''
+                };
+                tabNodes.push(tabNode);
+                links.push(makeLink(child, logicalId, 'tab', tabNode.url, folderNode.id));
+                childLogicalIds.push(logicalId);
+                logicalTabCount++;
+                continue;
+            }
+            // Any non-URL bookmark node is a group folder. Its own logicalId doubles as the containerId for all nested children, and group metadata is parsed into clean name/color fields.
+            const logicalId = allocateLogicalId();
+            const folderTitle = child.title ?? '';
+            const { name, color } = normalizeGroupTitle(parseGroupTitle, folderTitle);
+            const groupNode = {
+                logicalId,
+                sessionId,
+                kind: 'group',
+                containerId,
+                label,
+                revision: initialRevision,
+                name,
+                color,
+                childCount: 0,
+                logicalTabCount: 0
+            };
+            groupNodes.push(groupNode);
+            links.push(makeLink(child, logicalId, 'group', null, folderNode.id));
+            childLogicalIds.push(logicalId);
+            const nestedLogicalIds = [];
+            const nestedTabCount = walkChildren(child, logicalId, nestedLogicalIds);
+            groupNode.childCount = Array.isArray(child.children) ? child.children.length : 0;
+            groupNode.logicalTabCount = nestedTabCount;
+            logicalTabCount += nestedTabCount;
+        }
+        return logicalTabCount;
+    };
+
+    const rootLogicalIds = [];
+    const totalTabs = walkChildren(sessionFolder, sessionId, rootLogicalIds);
+    sessionPlan.children = rootLogicalIds;
+    sessionPlan.rootItemCount = rootLogicalIds.length;
+    sessionPlan.logicalTabCount = totalTabs;
+    const plan = { sessionPlan, groupNodes, tabNodes, links };
+    validateBookmarkImportPlan(plan);
+    return plan;
+}
+
+function collectPlanNodeErrors(plan) {
+    const errors = [];
+    if (!plan || typeof plan !== 'object') return ['plan must be an object'];
+    if (!plan.sessionPlan || typeof plan.sessionPlan !== 'object') errors.push('plan.sessionPlan must be an object');
+    const sessionId = plan.sessionPlan?.sessionId;
+    if (typeof sessionId !== 'string' || sessionId.length === 0) errors.push('sessionPlan.sessionId must be a non-empty string');
+    if (!Array.isArray(plan.groupNodes)) errors.push('groupNodes must be an array');
+    if (!Array.isArray(plan.tabNodes)) errors.push('tabNodes must be an array');
+    if (!Array.isArray(plan.links)) errors.push('links must be an array');
+    if (errors.length > 0) return errors;
+    const nodes = [...plan.groupNodes, ...plan.tabNodes];
+    // Duplicate logical IDs are checked across group and tab nodes and against the session container ID, since a collision would make container identity ambiguous.
+    const seenLogicalIds = new Map();
+    const registerLogicalId = (logicalId, descriptor) => {
+        if (typeof logicalId !== 'string' || logicalId.length === 0) {
+            errors.push(`${descriptor} requires a non-empty string logicalId`);
+            return;
+        }
+        if (seenLogicalIds.has(logicalId)) {
+            errors.push(`Duplicate logicalId "${logicalId}" shared by ${seenLogicalIds.get(logicalId)} and ${descriptor}`);
+            return;
+        }
+        seenLogicalIds.set(logicalId, descriptor);
+    };
+    if (typeof sessionId === 'string' && sessionId.length > 0) seenLogicalIds.set(sessionId, 'sessionPlan.sessionId');
+    for (const [arrayName, nodesOfKind, expectedKind] of [['groupNodes', plan.groupNodes, 'group'], ['tabNodes', plan.tabNodes, 'tab']]) {
+        nodesOfKind.forEach((node, index) => {
+            const descriptor = `${arrayName}[${index}]`;
+            if (!node || typeof node !== 'object') {
+                errors.push(`${descriptor} must be an object`);
+                return;
+            }
+            registerLogicalId(node.logicalId, descriptor);
+            if (node.kind !== expectedKind) errors.push(`${descriptor} must have kind "${expectedKind}"`);
+            if (node.sessionId !== sessionId) errors.push(`${descriptor} sessionId does not match sessionPlan.sessionId`);
+        });
+    }
+    // Build O(1) container and cycle-check lookup maps after logical IDs are registered.
+    const groupContainers = new Map();
+    for (const groupNode of plan.groupNodes) {
+        if (groupNode && typeof groupNode.logicalId === 'string') groupContainers.set(groupNode.logicalId, groupNode);
+    }
+    const validParents = new Set();
+    if (typeof sessionId === 'string' && sessionId.length > 0) validParents.add(sessionId);
+    for (const groupId of groupContainers.keys()) validParents.add(groupId);
+    const labelsByContainer = new Map();
+    for (const node of nodes) {
+        if (!node || typeof node !== 'object') continue;
+        const descriptor = `${node.kind}:${node.logicalId}`;
+        if (typeof node.containerId !== 'string' || !validParents.has(node.containerId)) {
+            errors.push(`Invalid parent container for ${descriptor}: ${node.containerId}`);
+        }
+        if (typeof node.label !== 'number' || !Number.isSafeInteger(node.label) || node.label <= 0) {
+            errors.push(`Invalid label for ${descriptor}: ${node.label}`);
+        }
+        if (typeof node.containerId === 'string') {
+            let labels = labelsByContainer.get(node.containerId);
+            if (!labels) {
+                labels = new Map();
+                labelsByContainer.set(node.containerId, labels);
+            }
+            if (labels.has(node.label)) {
+                errors.push(`Duplicate label ${node.label} in container ${node.containerId} shared by ${labels.get(node.label)} and ${descriptor}`);
+            } else {
+                labels.set(node.label, descriptor);
+            }
+        }
+    }
+    // Group cycles: follow containerId parent links for each group node. Each group is visited at most once across all walks, so total cycle detection is O(G) after O(1) map lookups.
+    const state = new Map();
+    const reportCycle = (groupId, cycle) => {
+        errors.push(`Group cycle detected: ${cycle.join(' -> ')}`);
+        void groupId;
+    };
+    for (const startId of groupContainers.keys()) {
+        if (state.get(startId) === 2) continue;
+        const trail = [];
+        const positionInTrail = new Map();
+        let current = startId;
+        while (groupContainers.has(current)) {
+            if (state.get(current) === 2) break;
+            if (positionInTrail.has(current)) {
+                const cycleStart = positionInTrail.get(current);
+                reportCycle(current, [...trail.slice(cycleStart), current]);
+                break;
+            }
+            positionInTrail.set(current, trail.length);
+            trail.push(current);
+            const node = groupContainers.get(current);
+            const parent = node.containerId;
+            if (typeof parent !== 'string') break;
+            current = parent;
+        }
+        for (const id of trail) state.set(id, 2);
+    }
+    return errors;
+}
+
+/**
+ * Validates an import plan produced by buildSessionImportPlan (or its equivalent): no duplicate logical IDs (including collision with the session container ID), valid parent containers (sessionId or group logicalId, never a tab), unique positive labels per container, matching session IDs, and no group containment cycles. Throws BookmarkImportValidationError with every finding in `.errors` when invalid; returns true when valid.
+ * @param {object} plan
+ * @returns {true}
+ */
+export function validateBookmarkImportPlan(plan) {
+    const errors = collectPlanNodeErrors(plan);
+    if (errors.length > 0) throw new BookmarkImportValidationError(errors);
+    return true;
+}
