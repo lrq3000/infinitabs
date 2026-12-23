@@ -961,17 +961,24 @@ test('ownership suppresses programmatic group/move feedback while external group
     // Programmatic operation holds ownership and produces temporary -1 ungroup plus onMoved feedback.
     const rootBefore = (await harness.pageItems(sessionId)).map(item => item.logicalId);
     const moveCountBefore = moveCalls.length;
+    const nativeGroupBeforeOwnedFeedback = mock.tabsById.get(tabA.id).groupId;
     liveTabSync.ownership.add(tabA.id);
+    let ownedSnapshot = null;
     try {
-        // Emit both events while ownership is still held; ownership must be sampled at receipt time.
-        mock.emitTabUpdated(tabA.id, { groupId: -1 }, { ...(await mock.tabs.get(tabA.id)), groupId: -1 });
-        mock.tabs.onMoved.emit(tabA.id, { windowId: 1, fromIndex: 0, toIndex: 1 });
+        // Mutate the actual mock native tab groupId to -1 while owned so a handler that skipped the synchronous
+        // receipt-time ownership check would see a genuine ungroup after ownership is released below.
+        mock.setTabSilently(tabA.id, { groupId: -1 });
+        ownedSnapshot = await mock.tabs.get(tabA.id);
+        mock.emitTabUpdated(tabA.id, { groupId: -1 }, { ...ownedSnapshot, groupId: -1 });
+        // Programmatic native move emits onMoved while ownership is held; feedback must cause zero logical moves.
+        await mock.tabs.move(tabA.id, { windowId: 1, index: 1 });
     } finally {
         liveTabSync.ownership.delete(tabA.id);
     }
     await new Promise(resolve => setTimeout(resolve, 25));
+    mock.setTabSilently(tabA.id, { groupId: nativeGroupBeforeOwnedFeedback });
     assert.equal((await repository.getNode(logicalA)).containerId, logicalGroupId, 'feedback must not ungroup logical tab');
-    assert.equal(moveCalls.length, moveCountBefore, 'owned feedback must not move logical nodes');
+    assert.equal(moveCalls.length, moveCountBefore, 'owned group/move feedback must cause zero repository.moveNodes calls');
     assert.deepEqual((await harness.pageItems(sessionId)).map(item => item.logicalId), rootBefore);
 
     // Stale snapshot: payload says group 4242 but current native tab is still ungrouped.
@@ -1182,6 +1189,35 @@ test('syncWindowToSession skips internal/mru tabs, imports normal tabs sequentia
     assert.equal((await harness.readLiveLinks()).length, 2);
 });
 
+test('workspace bridge URL is skipped by default, imported with includeBridge, and excluded by excludeNativeTabIds', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    const bridgeUrl = mock.runtime.getURL('mru/popup.html?bridge=workspace');
+    assert.equal(liveTabSync.isInternalTab({ id: 610, url: bridgeUrl }), true);
+    const normal = mock.seedTab({ windowId: 1, index: 0, id: 611, url: 'https://normal-bridge.test/', title: 'Normal' });
+    const plainPopup = mock.seedTab({ windowId: 1, index: 1, id: 612, url: mock.runtime.getURL('mru/popup.html'), title: 'Plain MRU popup' });
+    const bridge = mock.seedTab({ windowId: 1, index: 2, id: 613, url: bridgeUrl, title: 'Workspace Bridge' });
+    const first = await liveTabSync.syncWindowToSession(1, sessionId);
+    assert.deepEqual(first, { attached: 0, created: 1, skipped: 2 });
+    assert.equal(repository.liveByNativeTabId.has(bridge.id), false);
+    assert.equal(repository.liveByNativeTabId.has(plainPopup.id), false);
+    const second = await liveTabSync.syncWindowToSession(1, sessionId, { includeBridge: true });
+    assert.deepEqual(second, { attached: 1, created: 1, skipped: 1 });
+    const bridgeLogical = repository.liveByNativeTabId.get(bridge.id);
+    assert.ok(bridgeLogical, 'includeBridge must import the real workspace bridge URL');
+    assert.equal(repository.liveByNativeTabId.has(plainPopup.id), false, 'plain MRU popup stays internal even with includeBridge');
+    assert.equal((await harness.readNodes()).length, 2);
+    const excludedBridge = mock.seedTab({ windowId: 1, index: 3, id: 614, url: bridgeUrl, title: 'Excluded Bridge' });
+    const third = await liveTabSync.syncWindowToSession(1, sessionId, { includeBridge: true, excludeNativeTabIds: [excludedBridge.id] });
+    assert.equal(third.attached, 2);
+    assert.equal(third.created, 0);
+    assert.equal(third.skipped, 2);
+    assert.equal(repository.liveByNativeTabId.has(excludedBridge.id), false, 'excludeNativeTabIds overrides includeBridge');
+    assert.equal((await harness.readNodes()).some(node => node.title === 'Excluded Bridge'), false);
+    assert.equal((await harness.readLiveLinks()).length, 2);
+    assert.ok(repository.liveByNativeTabId.has(normal.id));
+});
+
 test('focusOrMountLogicalTab mounts a grouped logical tab into a native group and records the nativeGroupLink', async () => {
     const harness = await createSyncHarness();
     const { mock, liveTabSync, repository, sessionId } = harness;
@@ -1189,9 +1225,16 @@ test('focusOrMountLogicalTab mounts a grouped logical tab into a native group an
     await groupReceipt.materialized;
     const logicalGroup = groupReceipt.value;
     const saved = await harness.createLogicalTab({ containerId: logicalGroup.logicalId, url: 'https://group-mounted.test/', title: 'Group mounted' });
+    let feedbackMoveCalls = 0;
+    const originalMoveNodes = repository.moveNodes.bind(repository);
+    repository.moveNodes = async (...args) => {
+        feedbackMoveCalls += 1;
+        return originalMoveNodes(...args);
+    };
     liveTabSync.start();
     const result = await liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
     assert.equal(result.action, 'mounted');
+    assert.equal(feedbackMoveCalls, 0, 'programmatic grouping feedback must cause zero repository.moveNodes calls');
     const mountedTab = await mock.tabs.get(result.tabId);
     assert.ok(Number.isInteger(mountedTab.groupId) && mountedTab.groupId !== -1, 'mounted grouped logical tab must join a native group');
     const nativeGroup = await mock.tabGroups.get(mountedTab.groupId);
@@ -1546,4 +1589,226 @@ test('syncWindowToSession never steals or detaches a live link whose native tab 
     assert.notEqual(link101.logicalId, l2.logicalId, 'window 1 tab must never be attached to the window 2 logical id');
     assert.equal(links.length, 2);
     assert.equal((await harness.readNodes()).length, 2);
+});
+
+// ---------------------------------------------------------------------------
+// Review finding M1: last native snapshots and transient tabs.get fallback
+// ---------------------------------------------------------------------------
+
+test('unexpected native tab close commits last known snapshot metadata before detaching live link', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, url: 'https://snapshot-start.test/', title: 'Snapshot start' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'imported tab before snapshot close');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    // Native facts change without a metadata changeInfo; the tab payload carries the latest facts and must be
+    // remembered in lastNativeSnapshots before the unexpected close arrives.
+    mock.setTabSilently(tab.id, { url: 'https://snapshot-final.test/page', title: 'Snapshot final' });
+    mock.emitTabUpdated(tab.id, { status: 'complete' });
+    assert.equal(liveTabSync.lastNativeSnapshots.get(tab.id)?.url, 'https://snapshot-final.test/page');
+    assert.equal(liveTabSync.lastNativeSnapshots.get(tab.id)?.title, 'Snapshot final');
+    // Overwrite the logical node with stale metadata so only the onRemoved snapshot checkpoint can restore the last known values.
+    const overwrite = await repository.updateTabMetadata(logicalId, { url: 'https://stale.test/', title: 'Stale' });
+    await overwrite.materialized;
+    mock.closeTabExternally(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 0, 'live link detached after unexpected close');
+    const node = await repository.getNode(logicalId);
+    assert.equal(node.url, 'https://snapshot-final.test/page');
+    assert.equal(node.title, 'Snapshot final');
+    assert.equal((await harness.readNodes())[0].url, 'https://snapshot-final.test/page');
+});
+
+test('transient tabs.get failure falls back to query for liveness and never detaches live link or mounts duplicate', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const saved = await harness.createLogicalTab({ url: 'https://transient-get.test/', title: 'Transient' });
+    const nativeTab = mock.seedTab({ windowId: 1, id: 351, url: saved.url, title: saved.title });
+    await harness.attachNative(nativeTab, saved.logicalId);
+    const originalGet = mock.tabs.get;
+    let failuresRemaining = 1;
+    mock.tabs.get = async id => {
+        if (id === 351 && failuresRemaining > 0) {
+            failuresRemaining -= 1;
+            throw new Error('transient tabs.get failure');
+        }
+        return originalGet.call(mock.tabs, id);
+    };
+    const focusResult = await liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    assert.equal(focusResult.action, 'focused');
+    assert.equal(focusResult.tabId, 351);
+    assert.equal((await mock.tabs.query({ windowId: 1 })).length, 1);
+    assert.equal((await harness.readLiveLinks()).length, 1);
+    // A spurious onRemoved while the tab is still listed by query({}) must not detach the live link.
+    failuresRemaining = 2;
+    mock.tabs.onRemoved.emit(351, { windowId: 1, isWindowClosing: false });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const links = await harness.readLiveLinks();
+    assert.equal(links.length, 1);
+    assert.equal(links[0].nativeTabId, 351);
+    assert.equal(repository.liveByNativeTabId.get(351), saved.logicalId);
+});
+
+// ---------------------------------------------------------------------------
+// Review finding M2: active/newest attachment metadata selection on unmount
+// ---------------------------------------------------------------------------
+
+test('unmount prefers the active live attachment metadata over newer and lowest-id attachments', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync } = harness;
+    liveTabSync.start();
+    const logical = await harness.createLogicalTab({ url: 'https://multi-active-initial.test/', title: 'Initial' });
+    mock.seedTab({ windowId: 1, index: 0, id: 10, url: 'https://inactive-lowest.test/', title: 'Inactive lowest', active: false });
+    mock.seedTab({ windowId: 1, index: 1, id: 20, url: 'https://active-higher.test/', title: 'Active higher', active: true });
+    const activeTab = await mock.tabs.get(20);
+    const inactiveTab = await mock.tabs.get(10);
+    // Attach active first and inactive lowest second so the inactive link has the newer updatedAt timestamp.
+    await harness.attachNative(activeTab, logical.logicalId);
+    await harness.attachNative(inactiveTab, logical.logicalId);
+    const result = await liveTabSync.unmountLogicalIds([logical.logicalId]);
+    assert.deepEqual(result, { unmountedIds: [logical.logicalId], failedIds: [] });
+    const node = (await harness.readNodes()).find(entry => entry.logicalId === logical.logicalId);
+    assert.equal(node.url, 'https://active-higher.test/');
+    assert.equal(node.title, 'Active higher');
+});
+
+test('unmount uses the most recently updated live attachment metadata when none is active', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const logical = await harness.createLogicalTab({ url: 'https://multi-recent-initial.test/', title: 'Initial' });
+    mock.seedTab({ windowId: 1, index: 0, id: 10, url: 'https://older-lowest.test/', title: 'Older lowest', active: false });
+    mock.seedTab({ windowId: 1, index: 1, id: 20, url: 'https://newer-higher.test/', title: 'Newer higher', active: false });
+    const older = await mock.tabs.get(10);
+    const newer = await mock.tabs.get(20);
+    await harness.attachNative(older, logical.logicalId);
+    await harness.attachNative(newer, logical.logicalId);
+    const linksBefore = await repository.getLiveLinksForLogical(logical.logicalId);
+    assert.ok(linksBefore.find(link => link.nativeTabId === 20).updatedAt > linksBefore.find(link => link.nativeTabId === 10).updatedAt);
+    const result = await liveTabSync.unmountLogicalIds([logical.logicalId]);
+    assert.deepEqual(result, { unmountedIds: [logical.logicalId], failedIds: [] });
+    const node = (await harness.readNodes()).find(entry => entry.logicalId === logical.logicalId);
+    assert.equal(node.url, 'https://newer-higher.test/');
+    assert.equal(node.title, 'Newer higher');
+});
+
+// ---------------------------------------------------------------------------
+// Review finding M3: visit tracking callback on native activation
+// ---------------------------------------------------------------------------
+
+test('tabs.onActivated updates lastActiveLogical and invokes onTabVisited and mru visit hooks', async () => {
+    const visits = [];
+    const mruVisits = [];
+    let harnessRef = null;
+    const harness = await createSyncHarness({
+        onTabVisited: async (logicalId, windowId) => {
+            const session = await harnessRef.repository.getSession(harnessRef.sessionId);
+            visits.push({ logicalId, windowId, lastActiveAtCallback: session?.lastActiveLogicalId ?? null });
+        },
+        mru: {
+            observeLogicalVisit: (logicalId, windowId) => {
+                mruVisits.push({ logicalId, windowId });
+            }
+        }
+    });
+    harnessRef = harness;
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, id: 501, url: 'https://visit-hook.test/', title: 'Visit hook', active: false });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'tab imported before activation');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    mock.tabs.onActivated.emit({ tabId: tab.id, windowId: 1 });
+    await waitFor(() => visits.length === 1 && mruVisits.length === 1, 'visit tracking hooks invoked');
+    assert.deepEqual(visits[0], { logicalId, windowId: 1, lastActiveAtCallback: logicalId });
+    assert.deepEqual(mruVisits[0], { logicalId, windowId: 1 });
+    await waitFor(async () => (await repository.getSession(sessionId)).lastActiveLogicalId === logicalId, 'lastActiveLogicalId updated');
+});
+
+// ---------------------------------------------------------------------------
+// Review finding M4: queued close and newer chain cleanup regression coverage
+// ---------------------------------------------------------------------------
+
+test('native tab closed while queued in per-tab import queue re-reads tabs.get failure and creates no logical node', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, index: 0, id: 701, url: 'https://closes-while-queued.test/', title: 'Closes queued' });
+    const originalGet = mock.tabs.get;
+    let releaseFirstGet;
+    const firstGate = new Promise(resolve => { releaseFirstGet = resolve; });
+    let firstEnteredResolve;
+    const firstEntered = new Promise(resolve => { firstEnteredResolve = resolve; });
+    let getCalls = 0;
+    let blockedFirst = false;
+    mock.tabs.get = async id => {
+        if (id === tab.id) {
+            getCalls += 1;
+            if (!blockedFirst) {
+                blockedFirst = true;
+                firstEnteredResolve();
+                await firstGate;
+            }
+        }
+        return originalGet.call(mock.tabs, id);
+    };
+    mock.emitCreated(tab.id);
+    await firstEntered;
+    mock.emitCreated(tab.id);
+    mock.tabsById.delete(tab.id);
+    releaseFirstGet();
+    await waitFor(() => getCalls >= 2, 'queued import re-read attempted', 1000);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal((await harness.readNodes()).length, 0);
+    assert.equal((await harness.readLiveLinks()).length, 0);
+    assert.equal(repository.liveByNativeTabId.size, 0);
+    assert.equal(liveTabSync.tabQueues.has(tab.id), false);
+});
+
+test('per-tab queue map removes only the current chain so an older settled task never clears a newer pending chain', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, index: 0, id: 711, url: 'https://queue-chain.test/', title: 'Queue chain' });
+    const logical = await harness.createLogicalTab({ url: tab.url, title: tab.title });
+    await harness.attachNative(tab, logical.logicalId);
+    const originalGet = mock.tabs.get;
+    let callCount = 0;
+    let releaseFirst;
+    const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+    let firstEnteredResolve;
+    const firstEntered = new Promise(resolve => { firstEnteredResolve = resolve; });
+    let releaseSecond;
+    const secondGate = new Promise(resolve => { releaseSecond = resolve; });
+    let secondEnteredResolve;
+    const secondEntered = new Promise(resolve => { secondEnteredResolve = resolve; });
+    mock.tabs.get = async id => {
+        if (id === tab.id) {
+            callCount += 1;
+            if (callCount === 1) {
+                firstEnteredResolve();
+                await firstGate;
+            } else if (callCount === 2) {
+                secondEnteredResolve();
+                await secondGate;
+            }
+        }
+        return originalGet.call(mock.tabs, id);
+    };
+    mock.emitCreated(tab.id);
+    await firstEntered;
+    const chainA = liveTabSync.tabQueues.get(tab.id);
+    assert.ok(chainA);
+    mock.emitCreated(tab.id);
+    const chainB = liveTabSync.tabQueues.get(tab.id);
+    assert.ok(chainB && chainB !== chainA);
+    releaseFirst();
+    await secondEntered;
+    assert.equal(liveTabSync.tabQueues.get(tab.id), chainB, 'older settled chain must not delete the newer pending chain');
+    releaseSecond();
+    await waitFor(() => !liveTabSync.tabQueues.has(tab.id), 'queue map entry cleaned after newest chain settles', 1000);
+    await chainB.catch(() => {});
+    assert.equal(liveTabSync.tabQueues.has(tab.id), false);
 });

@@ -96,7 +96,10 @@ export class LiveTabSync {
         sessionService = null,
         ownership = new LiveTabOwnership(),
         ungroupSettleMs = 30,
-        mountTokenTimeoutMs = 2000
+        mountTokenTimeoutMs = 2000,
+        onTabVisited = null,
+        mru = null,
+        maxNativeSnapshots = 512
     } = {}) {
         if (!chrome || !chrome.tabs) throw new TypeError('LiveTabSync requires a Chrome-like object with tabs APIs');
         if (!repository) throw new TypeError('LiveTabSync requires a LogicalRepository instance');
@@ -113,6 +116,13 @@ export class LiveTabSync {
         // Bounded wait used by tabs.onCreated to learn which native tab a still-unresolved chrome.tabs.create call
         // belongs to. The default 2000 ms keeps event handling responsive when a create promise hangs.
         this.mountTokenTimeoutMs = Number.isFinite(mountTokenTimeoutMs) && mountTokenTimeoutMs > 0 ? mountTokenTimeoutMs : 2000;
+        // Optional MRU visit tracking hooks invoked after a native activation updates lastActiveLogical.
+        this.onTabVisited = typeof onTabVisited === 'function' ? onTabVisited : null;
+        this.mru = mru && typeof mru.observeLogicalVisit === 'function' ? mru : null;
+        // Small bounded LRU of last observed native URL/title per native tab id, updated by create/update/sync events
+        // before a close can arrive so unexpected tabs.onRemoved can persist the last-known metadata checkpoint.
+        this.maxNativeSnapshots = Number.isFinite(maxNativeSnapshots) && maxNativeSnapshots > 0 ? Math.floor(maxNativeSnapshots) : 512;
+        this.lastNativeSnapshots = new Map();
 
         this.started = false;
         this.listenerGeneration = 0;
@@ -308,6 +318,64 @@ export class LiveTabSync {
             lastKnownUrl: getTabUrl(tab),
             lastKnownTitle: typeof tab.title === 'string' ? tab.title : ''
         };
+    }
+
+    /**
+     * Records the last observed URL/title for a native tab id in a bounded LRU map. Accepts either a tab-like object
+     * (which may carry id) or a tab id as source, plus an optional changeInfo-shaped patch whose defined url/title
+     * override the source tab fields. The oldest entry is evicted when maxNativeSnapshots is exceeded.
+     */
+    #rememberNativeSnapshot(source, patch = {}) {
+        let tabId = null;
+        let sourceTab = null;
+        if (source && typeof source === 'object') {
+            tabId = source.id;
+            sourceTab = source;
+        } else {
+            tabId = source;
+        }
+        if (tabId === undefined || tabId === null) return null;
+        const previous = this.lastNativeSnapshots.get(tabId) ?? { url: '', title: '' };
+        const patchUrl = patch && patch.url !== undefined ? patch.url : undefined;
+        const sourceUrl = sourceTab ? getTabUrl(sourceTab) : undefined;
+        let url = patchUrl !== undefined ? patchUrl : sourceUrl;
+        if (typeof url !== 'string') url = previous.url;
+        const patchTitle = patch && patch.title !== undefined ? patch.title : undefined;
+        const sourceTitle = sourceTab && typeof sourceTab.title === 'string' ? sourceTab.title : undefined;
+        let title = patchTitle !== undefined ? patchTitle : sourceTitle;
+        if (typeof title !== 'string') title = previous.title;
+        const snapshot = { url, title };
+        this.lastNativeSnapshots.delete(tabId);
+        this.lastNativeSnapshots.set(tabId, snapshot);
+        while (this.lastNativeSnapshots.size > this.maxNativeSnapshots) {
+            const oldestKey = this.lastNativeSnapshots.keys().next().value;
+            this.lastNativeSnapshots.delete(oldestKey);
+        }
+        return snapshot;
+    }
+
+    /**
+     * Picks the unmount metadata source: the active live attachment when one is active, otherwise the live
+     * attachment whose link was updated most recently (tie-broken by native tab lastAccessed), never simply the
+     * lowest numeric native tab id.
+     */
+    #selectPrimaryLiveAttachment(liveTabs) {
+        const active = liveTabs.find(entry => entry.tab && entry.tab.active === true);
+        if (active) return active;
+        let best = liveTabs[0];
+        if (!best) return null;
+        let bestUpdatedAt = Number.isFinite(best.link?.updatedAt) ? best.link.updatedAt : -Infinity;
+        let bestLastAccessed = Number.isFinite(best.tab?.lastAccessed) ? best.tab.lastAccessed : -Infinity;
+        for (const entry of liveTabs) {
+            const updatedAt = Number.isFinite(entry.link?.updatedAt) ? entry.link.updatedAt : -Infinity;
+            const lastAccessed = Number.isFinite(entry.tab?.lastAccessed) ? entry.tab.lastAccessed : -Infinity;
+            if (updatedAt > bestUpdatedAt || (updatedAt === bestUpdatedAt && lastAccessed > bestLastAccessed)) {
+                best = entry;
+                bestUpdatedAt = updatedAt;
+                bestLastAccessed = lastAccessed;
+            }
+        }
+        return best;
     }
 
     #placementCreateArgs(placement) {
@@ -990,6 +1058,7 @@ export class LiveTabSync {
      * This uses two small journal entries and zero bookmark API calls.
      */
     async #createLogicalTabForNative(tab, sessionId) {
+        this.#rememberNativeSnapshot(tab);
         const windowId = tab.windowId;
         if (Number.isInteger(tab.groupId) && tab.groupId !== -1) {
             await this.#ensureLogicalGroupForNative(windowId, tab.groupId, sessionId, {
@@ -1012,12 +1081,13 @@ export class LiveTabSync {
         });
         if (createReceipt?.materialized) await createReceipt.materialized;
         const logicalId = createReceipt.value.logicalId;
-        let latest = null;
-        try { latest = await this.chrome.tabs.get(tab.id); } catch { latest = null; }
+        const locatedLatest = await this.#locateNativeTab(tab.id);
+        const latest = locatedLatest.exists === true ? locatedLatest.tab : null;
         if (!latest) {
             // The native tab disappeared mid-import; keep the just-created saved logical node unmounted instead of writing a stale live link.
             return logicalId;
         }
+        this.#rememberNativeSnapshot(latest);
         // Second small journal write set attaches the native live link; still zero bookmark calls.
         const attachReceipt = await this.repository.attachLive(this.#nativeSnapshot(latest), logicalId);
         if (attachReceipt?.materialized) await attachReceipt.materialized;
@@ -1029,6 +1099,7 @@ export class LiveTabSync {
         const located = await this.#locateNativeTab(tabId);
         if (!located.tab) return;
         const current = located.tab;
+        this.#rememberNativeSnapshot(current);
         if (this.#isInternalTab(current)) return;
         if (this.repository.liveByNativeTabId.get(tabId)) return;
 
@@ -1048,6 +1119,7 @@ export class LiveTabSync {
         const locatedLatest = await this.#locateNativeTab(tabId);
         if (!locatedLatest.tab) return;
         const latest = locatedLatest.tab;
+        this.#rememberNativeSnapshot(latest);
         if (this.#isInternalTab(latest)) return;
         if (this.repository.liveByNativeTabId.get(tabId)) return;
         const lateToken = await this.#resolveMountTokenForCreatedTab(latest);
@@ -1064,6 +1136,7 @@ export class LiveTabSync {
         if (!tab || tab.id === undefined || tab.id === null) return;
         if (tab.windowId === undefined || tab.windowId === null) return;
         if (this.#isInternalTab(tab)) return;
+        this.#rememberNativeSnapshot(tab);
         // Synchronously enter the per-tab queue before any await so a concurrent syncWindowToSession cannot create a second logical node for this native id.
         this.#enqueueTabQueue(tab.id, () => this.#importCreatedTab(tab));
     }
@@ -1072,6 +1145,10 @@ export class LiveTabSync {
         if (tabId === undefined || tabId === null) return;
         if (this.protectedTabIds.has(tabId)) return;
         if (tab && this.#isInternalTab(tab)) return;
+        // Remember latest native URL/title synchronously at receipt so a later unexpected close can checkpoint it even
+        // when this update carried no url/title changeInfo (for example favicon/status or group-only updates).
+        const snapshotSource = tab && typeof tab === 'object' ? { ...tab, id: tabId } : { id: tabId };
+        this.#rememberNativeSnapshot(snapshotSource, { url: changeInfo.url, title: changeInfo.title });
         // Ownership must be sampled synchronously at event receipt, before any await or queued callback runs.
         const closingAtReceipt = this.closingTabIds.has(tabId);
         const ownedForGroupAtReceipt = changeInfo.groupId !== undefined ? this.ownership.has(tabId) : false;
@@ -1177,6 +1254,7 @@ export class LiveTabSync {
         const located = await this.#locateNativeTab(tabId);
         if (!located.tab) return;
         const current = located.tab;
+        this.#rememberNativeSnapshot(current);
         if (this.closingTabIds.has(tabId) || this.ownership.has(tabId)) return;
         if (this.#isInternalTab(current)) return;
         // Ignore stale event snapshots: the tab's current native group must still match the event payload.
@@ -1252,6 +1330,7 @@ export class LiveTabSync {
         const located = await this.#locateNativeTab(tabId);
         if (!located.tab) return;
         const current = located.tab;
+        this.#rememberNativeSnapshot(current);
         if (this.ownership.has(tabId) || this.closingTabIds.has(tabId)) return;
         if (this.#isInternalTab(current)) return;
         const destinationWindowId = Number.isInteger(current.windowId) ? current.windowId : windowId;
@@ -1292,13 +1371,36 @@ export class LiveTabSync {
     #handleTabRemoved(tabId, removeInfo) {
         if (tabId === undefined || tabId === null) return;
         this.#cancelUngroupTimer(tabId);
+        // A close owned by unmountLogicalIds is already checkpointed/detached by the unmount path itself; ignore its
+        // native removal feedback so the strict checkpoint is not duplicated or raced.
+        if (this.closingTabIds.has(tabId)) return;
         const mappedLogicalId = this.repository.liveByNativeTabId.get(tabId);
-        if (!mappedLogicalId) return;
+        if (!mappedLogicalId) {
+            this.lastNativeSnapshots.delete(tabId);
+            return;
+        }
+        const lastSnapshot = this.lastNativeSnapshots.get(tabId) ?? null;
         void (async () => {
             try {
                 if (!(await this.#confirmTabGone(tabId, removeInfo.windowId))) return;
+                // Unexpected native close: commit the last-known snapshot metadata checkpoint before detaching the
+                // live link so the logical record keeps the most recent observed URL/title (still no bookmark calls).
+                if (lastSnapshot) {
+                    const metadata = {};
+                    if (typeof lastSnapshot.url === 'string' && lastSnapshot.url.length > 0) metadata.url = lastSnapshot.url;
+                    if (typeof lastSnapshot.title === 'string') metadata.title = lastSnapshot.title;
+                    if (Object.keys(metadata).length > 0) {
+                        try {
+                            const metadataReceipt = await this.repository.updateTabMetadata(mappedLogicalId, metadata);
+                            await this.#awaitReceiptDurable(metadataReceipt);
+                        } catch (error) {
+                            console.warn('[LiveTabSync] failed to commit last snapshot metadata for closed native tab', tabId, error);
+                        }
+                    }
+                }
                 const receipt = await this.repository.detachLive(tabId, { expectedLogicalId: mappedLogicalId });
                 if (receipt?.materialized) await receipt.materialized;
+                this.lastNativeSnapshots.delete(tabId);
             } catch (error) {
                 console.warn('[LiveTabSync] failed to detach closed native tab', tabId, error);
             }
@@ -1306,21 +1408,10 @@ export class LiveTabSync {
     }
 
     async #confirmTabGone(tabId, windowId = undefined) {
-        try {
-            const tab = await this.chrome.tabs.get(tabId);
-            if (!tab) return true;
-        } catch {
-            return true;
-        }
-        if (Number.isInteger(windowId)) {
-            try {
-                const tabs = await this.chrome.tabs.query({ windowId });
-                if (Array.isArray(tabs) && !tabs.some(tab => tab.id === tabId)) return true;
-            } catch {
-                // Confirmation by query is best effort; the still-existing direct get keeps the link attached.
-            }
-        }
-        return false;
+        // Use the shared locate helper so a transient tabs.get rejection falls back to chrome.tabs.query({}) before
+        // closure is confirmed; uncertain liveness keeps the live link attached rather than detaching it.
+        const located = await this.#locateNativeTab(tabId);
+        return located.exists === false;
     }
 
     #handleTabActivated(activeInfo) {
@@ -1333,6 +1424,22 @@ export class LiveTabSync {
                 const sessionId = await this.#getWindowSession(windowId);
                 if (!sessionId) return;
                 await this.repository.setLastActiveLogical(sessionId, logicalId);
+                // Visit tracking hooks run only after lastActiveLogical has been updated so MRU/session consumers see
+                // consistent active state. Both optional hooks are isolated so one failure cannot break the other.
+                if (this.onTabVisited) {
+                    try {
+                        await this.onTabVisited(logicalId, windowId);
+                    } catch (error) {
+                        console.warn('[LiveTabSync] onTabVisited callback failed', error);
+                    }
+                }
+                if (this.mru) {
+                    try {
+                        await this.mru.observeLogicalVisit(logicalId, windowId);
+                    } catch (error) {
+                        console.warn('[LiveTabSync] mru.observeLogicalVisit failed', error);
+                    }
+                }
             } catch (error) {
                 console.warn('[LiveTabSync] failed to update last active logical tab', error);
             }
@@ -1433,22 +1540,24 @@ export class LiveTabSync {
             const liveTabs = [];
             const skippedInternalIds = new Set();
             for (const link of orderedLinks) {
-                let tab = null;
-                try { tab = await this.chrome.tabs.get(link.nativeTabId); } catch { tab = null; }
+                const located = await this.#locateNativeTab(link.nativeTabId);
+                const tab = located.exists === true ? located.tab : null;
                 if (!tab) continue;
                 // Treat an internal-URL attachment like a protected bridge: skip it rather than closing or detaching it.
                 if (this.#isInternalTab(tab)) {
                     skippedInternalIds.add(link.nativeTabId);
                     continue;
                 }
+                this.#rememberNativeSnapshot(tab);
                 liveTabs.push({ link, tab });
             }
             if (liveTabs.length === 0 && [...orderedLinks].every(link => skippedInternalIds.has(link.nativeTabId))) {
                 return 'skipped';
             }
             if (liveTabs.length > 0) {
-                // Re-read native facts to capture the latest URL/title before closing any native tab.
-                const primary = liveTabs[0];
+                // Re-read native facts to capture the latest URL/title before closing any native tab. Prefer the active
+                // attachment when present, otherwise the most recently updated live attachment.
+                const primary = this.#selectPrimaryLiveAttachment(liveTabs);
                 const url = getTabUrl(primary.tab) || node?.url || primary.link.lastKnownUrl || '';
                 const title = typeof primary.tab.title === 'string' && primary.tab.title.length > 0
                     ? primary.tab.title
@@ -1664,9 +1773,10 @@ export class LiveTabSync {
     }
 
     async #importNativeTabDuringSync({ tabId, windowId, sessionId, consumedCandidateIds, candidatesByUrl, includeBridge, excludedNativeTabIds = null }) {
-        let current = null;
-        try { current = await this.chrome.tabs.get(tabId); } catch { return 'skipped'; }
-        if (!current) return 'skipped';
+        const located = await this.#locateNativeTab(tabId);
+        if (located.exists !== true || !located.tab) return 'skipped';
+        const current = located.tab;
+        this.#rememberNativeSnapshot(current);
         if (excludedNativeTabIds && excludedNativeTabIds.has(current.id)) return 'skipped';
         if (current.windowId !== windowId) return 'skipped';
         if (this.#isInternalTab(current, { includeBridge })) return 'skipped';
@@ -1703,9 +1813,10 @@ export class LiveTabSync {
                     }
                 }
                 await this.#ensureSyncGroupMappingForMatchedTab(current, sessionId, node);
-                let latest = null;
-                try { latest = await this.chrome.tabs.get(tabId); } catch { latest = null; }
+                const locatedLatest = await this.#locateNativeTab(tabId);
+                const latest = locatedLatest.exists === true ? locatedLatest.tab : null;
                 if (!latest) return 'skipped';
+                this.#rememberNativeSnapshot(latest);
                 const attachReceipt = await this.repository.attachLive(this.#nativeSnapshot(latest), logicalId);
                 if (attachReceipt?.materialized) await attachReceipt.materialized;
                 return 'attached';
@@ -1852,6 +1963,7 @@ export class LiveTabSync {
                 skipped += 1;
                 continue;
             }
+            this.#rememberNativeSnapshot(tab);
             let outcome = 'skipped';
             try {
                 outcome = await this.#enqueueTabQueue(tab.id, () => this.#importNativeTabDuringSync({

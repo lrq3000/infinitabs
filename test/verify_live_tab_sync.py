@@ -163,6 +163,7 @@ async ({ baseUrl, databaseName }) => {
             // Chrome API namespaces may reject property replacement; tree equality still proves no bookmark mutations happened.
         }
     }
+    assert(bookmarkSpyInstalled, 'bookmark write spy must be installed for verification');
     const bookmarkTreeJson = async () => JSON.stringify(await chrome.bookmarks.getTree());
     const bookmarksBefore = await bookmarkTreeJson();
 
@@ -395,7 +396,63 @@ async ({ baseUrl, databaseName }) => {
         && JSON.stringify(groupChildren.map(item => item.logicalId).sort()) === JSON.stringify([seedLogicalId, savedLogicalId].sort()),
         `unexpected logical group children: ${JSON.stringify(groupChildren)}`);
 
-    // 8) Bookmark invariants: tree unchanged and zero bookmark write API calls.
+    // 8) Real two-window cross-window protection: syncing window 1 must never steal or detach a live link whose
+    // native tab still exists in window 2, even when both native tabs share the same URL.
+    const sharedUrl = `${baseUrl}/shared?title=Shared%20CrossWindow`;
+    const secondWindow = await chrome.windows.create({ url: sharedUrl, focused: false });
+    assert(secondWindow && Number.isInteger(secondWindow.id), 'second browser window must be created');
+    const secondWindowId = secondWindow.id;
+    const sharedTab = await waitFor(async () => {
+        const tabs = await chrome.tabs.query({ windowId: secondWindowId });
+        const candidate = tabs.find(tab => tab.url === sharedUrl || tab.pendingUrl === sharedUrl);
+        if (!candidate) return null;
+        try {
+            const loaded = await chrome.tabs.get(candidate.id);
+            return loaded.title === 'Shared CrossWindow' && loaded.url === sharedUrl ? loaded : null;
+        } catch {
+            return null;
+        }
+    }, 'second window shared URL tab loaded');
+    const sharedReceipt = await repository.createTab({
+        sessionId,
+        containerId: sessionId,
+        url: sharedUrl,
+        title: 'Shared CrossWindow'
+    });
+    await sharedReceipt.materialized;
+    const l2LogicalId = sharedReceipt.value.logicalId;
+    const sharedLinkReceipt = await repository.attachLive({
+        nativeTabId: sharedTab.id,
+        windowId: secondWindowId,
+        nativeGroupId: -1,
+        lastKnownIndex: sharedTab.index ?? 0,
+        lastKnownUrl: sharedUrl,
+        lastKnownTitle: 'Shared CrossWindow'
+    }, l2LogicalId);
+    await sharedLinkReceipt.materialized;
+    // Pause native listeners so the same-URL tab seeded in window 1 reaches syncWindowToSession without an earlier onCreated import.
+    liveTabSync.stop();
+    const window1SharedTab = await chrome.tabs.create({ windowId, url: sharedUrl, active: false });
+    await waitFor(async () => {
+        try {
+            const tab = await chrome.tabs.get(window1SharedTab.id);
+            return tab.title === 'Shared CrossWindow' && tab.url === sharedUrl ? tab : null;
+        } catch {
+            return null;
+        }
+    }, 'window 1 shared URL tab loaded');
+    const crossWindowSyncResult = await liveTabSync.syncWindowToSession(windowId, sessionId);
+    const persistedAfterCrossWindow = await persistedLinks();
+    const sharedLinkRow = persistedAfterCrossWindow.find(link => link.nativeTabId === sharedTab.id) ?? null;
+    assert(sharedLinkRow && sharedLinkRow.logicalId === l2LogicalId && sharedLinkRow.windowId === secondWindowId,
+        `window 2 live link must remain attached to l2 in window 2: ${JSON.stringify(sharedLinkRow)}`);
+    const window1SharedLogicalId = repository.liveByNativeTabId.get(window1SharedTab.id);
+    assert(window1SharedLogicalId && window1SharedLogicalId !== l2LogicalId,
+        'window 1 same-URL tab must receive its own logical record instead of stealing l2');
+    assert(repository.liveByNativeTabId.get(sharedTab.id) === l2LogicalId,
+        'window 2 native tab must remain mapped to its original logical id');
+
+    // 9) Bookmark invariants: tree unchanged and zero bookmark write API calls.
     const finalBookmarkTree = await bookmarkTreeJson();
     assert(finalBookmarkTree === bookmarksBefore, 'bookmark tree changed during LiveTabSync verification');
     assert(bookmarkWriteCalls.length === 0, `bookmark write methods were called: ${JSON.stringify(bookmarkWriteCalls)}`);
@@ -429,6 +486,15 @@ async ({ baseUrl, databaseName }) => {
             rootKinds: rootItemsAfterGroup.map(item => ({ logicalId: item.logicalId, kind: item.kind, name: item.name ?? null })),
             childLogicalIds: groupChildren.map(item => item.logicalId)
         },
+        crossWindow: {
+            secondWindowId,
+            sharedNativeTabId: sharedTab.id,
+            l2LogicalId,
+            window1SharedTabId: window1SharedTab.id,
+            window1SharedLogicalId,
+            sharedLinkRow,
+            syncResult: crossWindowSyncResult
+        },
         bookmarks: {
             spyInstalled: bookmarkSpyInstalled,
             writeCalls: bookmarkWriteCalls.length,
@@ -449,6 +515,7 @@ async ({ baseUrl, databaseName }) => {
 
 
 def verify_result(result):
+    assert result["bookmarks"]["spyInstalled"] is True, result["bookmarks"]
     assert result["bookmarks"]["writeCalls"] == 0, result["bookmarks"]
     assert result["bookmarks"]["treeUnchanged"] is True, result["bookmarks"]
     assert result["syncResult"] == {"attached": 0, "created": 1, "skipped": 1}, result["syncResult"]
@@ -471,8 +538,14 @@ def verify_result(result):
     assert len(result["group"]["childLogicalIds"]) == 2, result["group"]
     assert any(item["logicalId"] == result["group"]["groupLogicalId"] and item["kind"] == "group"
                for item in result["group"]["rootKinds"]), result["group"]
-    assert result["counts"]["nodes"] == 5, result["counts"]
-    assert result["counts"]["liveLinks"] == 3, result["counts"]
+    cross = result["crossWindow"]
+    assert cross["sharedLinkRow"] is not None, cross
+    assert cross["sharedLinkRow"]["logicalId"] == cross["l2LogicalId"], cross
+    assert cross["sharedLinkRow"]["windowId"] == cross["secondWindowId"], cross
+    assert cross["window1SharedLogicalId"] not in (None, cross["l2LogicalId"]), cross
+    assert cross["syncResult"]["created"] >= 1, cross
+    assert result["counts"]["nodes"] == 7, result["counts"]
+    assert result["counts"]["liveLinks"] == 5, result["counts"]
 
 
 def prepare_extension_copy(temp_root):
