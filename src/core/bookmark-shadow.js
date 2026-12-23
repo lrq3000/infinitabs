@@ -1336,6 +1336,9 @@ export class BookmarkShadowCoordinator {
             // Container IDs (dirty item containers plus ancestor groups/sessions) whose folder verification must bypass
             // the cross-pass TTL cache so a vanished folder is detected and repaired in this pass.
             dirtyContainers: new Set(),
+            // True when this pass has dirty outbox/container work or is an explicit repair pass: _getRootFolder then
+            // bypasses the cross-pass TTL shortcut and live-verifies the root before any folder is resolved or written.
+            forceVerifyRoot: false,
             preloadedNodes: null,
             mirrorRebuilt: false,
             startReorderGeneration: this._reorderGeneration,
@@ -1505,15 +1508,23 @@ export class BookmarkShadowCoordinator {
         return String(rawName);
     }
 
-    async _getRootFolder(ctx) {
+    /**
+     * Resolves the InfiniTabs root folder ID for this pass. Clean flushes may reuse the cross-pass TTL snapshot
+     * (shape-validated as an ok folder directly under bookmarks bar '1') so unchanged immediate flushes perform zero
+     * gateway.get calls. Dirty export/repair passes set ctx.forceVerifyRoot or pass forceVerify so the root is
+     * live-verified before mirroring/export: an externally deleted or moved root is then replaced under the bar in
+     * the same pass instead of accepting stale session-folder parent checks that would write into the dead/moved tree.
+     */
+    async _getRootFolder(ctx, { forceVerify = false } = {}) {
         if (ctx.rootFolderId) return ctx.rootFolderId;
+        const mustVerifyLive = forceVerify || ctx.forceVerifyRoot === true;
         if (this._rootFolderId) {
-            // Reuse the verified root snapshot within the TTL (checking url/parentId in memory) so clean immediate
-            // flushes perform zero gateway.get calls while a moved/deleted root is still re-verified after TTL/disable.
+            // Reuse the verified root snapshot within the TTL only for clean passes; checking url/parentId in memory
+            // keeps clean immediate flushes at zero gateway.get calls while dirty passes always re-query the live root.
             const cached = this._verifiedFolderCache.get(this._rootFolderId);
             const cachedRoot = this._folderSnapshotFromCache(cached);
-            if (cachedRoot && cachedRoot.id === this._rootFolderId && cachedRoot.parentId === '1'
-                && (this._clock() - cached.verifiedAt) < VERIFIED_FOLDER_TTL_MS) {
+            if (!mustVerifyLive && cachedRoot && cachedRoot.id === this._rootFolderId && cachedRoot.url == null
+                && cachedRoot.parentId === '1' && (this._clock() - cached.verifiedAt) < VERIFIED_FOLDER_TTL_MS) {
                 ctx.rootFolderId = this._rootFolderId;
                 return ctx.rootFolderId;
             }
@@ -1525,6 +1536,9 @@ export class BookmarkShadowCoordinator {
                     return ctx.rootFolderId;
                 }
             } catch { /* stale cached root; rediscover below */ }
+            // Externally deleted or moved out of the bookmarks bar: invalidate every cached snapshot of the old root
+            // before discovering/creating a replacement so no lookup later in this pass can revive the stale ID.
+            this._invalidateVerifiedFolder(this._rootFolderId, ctx);
             this._rootFolderId = null;
         }
         const barChildren = await this._gateway.getChildren('1');
@@ -1560,14 +1574,18 @@ export class BookmarkShadowCoordinator {
         const mappedBookmarkIds = new Set(containers.map(container => container.bookmarkContainerId).filter(Boolean));
         let rootFolderId = null;
         let rootChildren = null;
+        let rootChildrenRootId = null;
+        // Always delegate to _getRootFolder: it is O(1) once ctx.rootFolderId is resolved, and a repair rebuild later
+        // in this loop can replace the root mid-pass, so a locally memoized stale root ID must never be reused.
         const ensureRootFolder = async () => {
-            if (!rootFolderId) rootFolderId = await this._getRootFolder(ctx);
+            rootFolderId = await this._getRootFolder(ctx);
             return rootFolderId;
         };
         const ensureRootChildren = async () => {
-            if (rootChildren === null) {
-                const rootId = await ensureRootFolder();
+            const rootId = await ensureRootFolder();
+            if (rootChildren === null || rootChildrenRootId !== rootId) {
                 rootChildren = [...await this._gateway.getChildren(rootId)];
+                rootChildrenRootId = rootId;
                 ctx.assertActive();
             }
             return rootChildren;
@@ -2822,6 +2840,10 @@ export class BookmarkShadowCoordinator {
             const preloadedNodes = new Map();
             ctx.dirtyContainers = await this._collectDirtyExportContainers(preMirrorRows, preloadedNodes);
             ctx.preloadedNodes = preloadedNodes;
+            // Dirty outbox work (including delete-only rows, which do not contribute dirtyContainers) or dirty container
+            // work can write below the root, so live-verify the root at pass start before mirror/export resolves
+            // session folders. Clean immediate flushes keep the TTL shortcut and perform zero gateway.get root checks.
+            ctx.forceVerifyRoot = ctx.dirtyContainers.size > 0 || preMirrorRows.length > 0;
             ctx.mirrorRebuilt = false;
             // Mirror every persisted session (including brand-new empty sessions) before reading outbox rows so a fresh
             // session always has its subfolder even when it has zero tabs and zero outbox work.
@@ -3760,8 +3782,9 @@ export class BookmarkShadowCoordinator {
         }
         // 2. Reuse a validated root session folder or create a fresh one; persist the root shadowContainers mapping
         // immediately after the create and before assertActive so cancellation cannot orphan a new root folder.
+        // A mirror rebuild is a repair path: live-verify the root so a deleted/moved root is replaced in this pass.
         const session = await this._shadowStore.read('sessions', sessionId);
-        const rootFolderId = await this._getRootFolder(ctx);
+        const rootFolderId = await this._getRootFolder(ctx, { forceVerify: true });
         ctx.assertActive();
         let reusableRoot = reusableContainers.get(sessionId) ?? null;
         if (reusableRoot && reusableRoot.bookmark.parentId !== rootFolderId) reusableRoot = null;
@@ -4064,6 +4087,9 @@ export class BookmarkShadowCoordinator {
                 const ctx = this._makeContext({ label: 'restore-bookmark' });
                 try {
                     ctx.assertActive();
+                    // Explicit restore is a repair path: live-verify the root so a moved/deleted root folder is
+                    // replaced under the bookmarks bar instead of restoring into the external tree.
+                    ctx.forceVerifyRoot = true;
                     const folderId = await this._ensureContainerFolder(node.containerId, ctx);
                     if (!folderId) throw makeServiceError('Container folder is unavailable for restore', 'CONTAINER_NOT_FOUND');
                     const oldLink = await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', node.logicalId);

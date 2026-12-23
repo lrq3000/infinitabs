@@ -226,6 +226,38 @@ async () => {
         url: node.url,
         children: Array.isArray(node.children) ? node.children.map(bookmarkTreeShape) : undefined
     });
+    const collectBookmarkSubtreeIds = async rootId => {
+        const [root] = await chrome.bookmarks.getSubTree(rootId);
+        const ids = new Set();
+        const visit = node => {
+            ids.add(node.id);
+            for (const child of node.children || []) visit(child);
+        };
+        visit(root);
+        return ids;
+    };
+    // Temporarily records gateway write method targets/destinations so a scenario can assert no-write zones.
+    const spyGatewayWrites = () => {
+        const calls = [];
+        const originals = {};
+        for (const method of ['create', 'update', 'move', 'remove']) {
+            originals[method] = gateway[method];
+            const original = originals[method].bind(gateway);
+            gateway[method] = async (...args) => {
+                const first = args[0];
+                const targetId = typeof first === 'string' ? first : (first && first.id) || null;
+                const details = typeof first === 'string' ? (args[1] || null) : first;
+                calls.push({ method, targetId, parentId: details ? details.parentId || null : null });
+                return original(...args);
+            };
+        }
+        return {
+            calls,
+            restore() {
+                for (const method of Object.keys(originals)) gateway[method] = originals[method];
+            }
+        };
+    };
 
     const createEnv = async prefix => {
         const databaseName = `infinitabs-repo-shadow-${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -1005,6 +1037,179 @@ async () => {
                     && (await store.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length === 0);
             });
         }
+    });
+
+    await scenario('14-external-root-move-and-delete-repair-real-chromium', async () => {
+        // Part A: externally moved root folder under another bar folder + dirty tab update.
+        await withEnv('root-moved', async env => {
+            const { repo, store, coordinator } = env;
+            const session = await createSession(repo, 'MovedRoot');
+            const tab = await createTab(repo, session.sessionId, session.sessionId, 'https://moved-root-original.example/', 'MovedRoot tab');
+            const group = await createGroup(repo, session.sessionId, session.sessionId, 'Nested', 'blue');
+            const groupTab = await createTab(repo, session.sessionId, group.logicalId, 'https://nested-original.example/', 'Nested tab');
+            await coordinator.init();
+            const cleanStatus = await coordinator.flushNow();
+            check('moved-root baseline flush clean', cleanStatus.lastError === null && cleanStatus.pendingOutboxCount === 0, cleanStatus);
+            const oldRoot = await findRoot();
+            check('moved-root baseline root under bookmarks bar', Boolean(oldRoot) && (await chrome.bookmarks.get(oldRoot.id))[0].parentId === '1', oldRoot);
+            const oldContainers = await store.readAll('shadowContainers');
+            const oldSessionFolderId = oldContainers.find(container => container.containerId === session.sessionId).bookmarkContainerId;
+            const oldGroupFolderId = oldContainers.find(container => container.containerId === group.logicalId).bookmarkContainerId;
+            const oldLinks = await store.readAll('shadowLinks');
+            const oldSubtreeIds = await collectBookmarkSubtreeIds(oldRoot.id);
+            // Real Chromium external move under an unrelated bookmarks-bar folder.
+            const other = await chrome.bookmarks.create({ parentId: '1', title: 'Other destination' });
+            await chrome.bookmarks.move(oldRoot.id, { parentId: other.id, index: 0 });
+            await waitForInbox(store, row => row.key === `node:${oldRoot.id}` && row.latestEventType === 'moved', 'moved root inbox row');
+            await coordinator._inboxQueue;
+            check('moved-root externally relocated before flush', (await chrome.bookmarks.get(oldRoot.id))[0].parentId === other.id);
+            const oldTreeBefore = JSON.stringify(await chrome.bookmarks.getSubTree(oldRoot.id));
+            const spy = spyGatewayWrites();
+            try {
+                const edit = await repo.updateTabMetadata(tab.logicalId, { title: 'MovedRoot edited', url: 'https://moved-root-edited.example/' });
+                await edit.materialized;
+                const status = await coordinator.flushNow();
+                check('moved-root one dirty flushNow converges cleanly', status.lastError === null && status.pendingOutboxCount === 0, status);
+            } finally {
+                spy.restore();
+            }
+            const newRoot = await findRoot();
+            check('moved-root fresh root folder created directly under bookmarks bar',
+                Boolean(newRoot) && newRoot.id !== oldRoot.id && (await chrome.bookmarks.get(newRoot.id))[0].parentId === '1', newRoot);
+            const oldRootAfter = (await chrome.bookmarks.get(oldRoot.id))[0];
+            check('moved-root old root stays at external parent with untouched subtree',
+                oldRootAfter.parentId === other.id && oldRootAfter.title === 'InfiniTabs Sessions'
+                && JSON.stringify(await chrome.bookmarks.getSubTree(oldRoot.id)) === oldTreeBefore, oldRootAfter);
+            check('moved-root zero bookmark writes target old moved subtree or other folder',
+                !spy.calls.some(call => call.targetId && oldSubtreeIds.has(call.targetId))
+                && !spy.calls.some(call => call.parentId && (oldSubtreeIds.has(call.parentId) || call.parentId === other.id)), spy.calls);
+            const newContainers = await store.readAll('shadowContainers');
+            const newSessionContainer = newContainers.find(container => container.containerId === session.sessionId);
+            const newGroupContainer = newContainers.find(container => container.containerId === group.logicalId);
+            check('moved-root session and group containers remapped to fresh folders',
+                Boolean(newSessionContainer) && newSessionContainer.status === 'ok' && newSessionContainer.bookmarkContainerId !== oldSessionFolderId
+                && Boolean(newGroupContainer) && newGroupContainer.status === 'ok' && newGroupContainer.bookmarkContainerId !== oldGroupFolderId,
+                { newSessionContainer, newGroupContainer });
+            const newSessionFolder = (await chrome.bookmarks.get(newSessionContainer.bookmarkContainerId))[0];
+            const newGroupFolder = (await chrome.bookmarks.get(newGroupContainer.bookmarkContainerId))[0];
+            check('moved-root fresh session folder direct child of fresh root and group inside it',
+                newSessionFolder.parentId === newRoot.id && newSessionFolder.title === 'MovedRoot'
+                && newGroupFolder.parentId === newSessionFolder.id && newGroupFolder.title === 'Nested [blue]',
+                { newSessionFolder, newGroupFolder });
+            const newLinks = await store.readAll('shadowLinks');
+            const newSubtreeIds = await collectBookmarkSubtreeIds(newRoot.id);
+            let allLinksUnderNewRoot = newLinks.length === 3;
+            for (const link of newLinks) {
+                if (oldSubtreeIds.has(link.bookmarkId) || !newSubtreeIds.has(link.bookmarkId)) allLinksUnderNewRoot = false;
+                const liveBookmark = (await chrome.bookmarks.get(link.bookmarkId))[0];
+                if (liveBookmark.parentId !== link.baseParentBookmarkId) allLinksUnderNewRoot = false;
+            }
+            check('moved-root all shadowLinks remapped under new root with zero old-subtree references', allLinksUnderNewRoot, newLinks);
+            const newTabLink = newLinks.find(link => link.logicalId === tab.logicalId);
+            const newGroupTabLink = newLinks.find(link => link.logicalId === groupTab.logicalId);
+            const newTabBookmark = (await chrome.bookmarks.get(newTabLink.bookmarkId))[0];
+            const newGroupTabBookmark = (await chrome.bookmarks.get(newGroupTabLink.bookmarkId))[0];
+            check('moved-root dirty tab and group tab exported into fresh tree',
+                newTabBookmark.parentId === newSessionFolder.id && newTabBookmark.title === 'MovedRoot edited'
+                && newTabBookmark.url === 'https://moved-root-edited.example/'
+                && newGroupTabBookmark.parentId === newGroupFolder.id && newGroupTabBookmark.title === 'Nested tab',
+                { newTabBookmark, newGroupTabBookmark });
+            check('moved-root outbox and pending conflicts clean after flush',
+                (await store.readAll('exportOutbox')).length === 0
+                && (await store.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length === 0
+                && (await chrome.bookmarks.getChildren(newRoot.id)).length === 1);
+        });
+        // Part B: externally deleted root tree with every queued inbox row cleared (missed deletion event).
+        await cleanupAllBookmarks();
+        await withEnv('root-deleted', async env => {
+            const { repo, store, coordinator } = env;
+            const session = await createSession(repo, 'DeletedRoot');
+            const tab = await createTab(repo, session.sessionId, session.sessionId, 'https://deleted-root-original.example/', 'DeletedRoot tab');
+            const group = await createGroup(repo, session.sessionId, session.sessionId, 'Bucket', 'green');
+            const groupTab = await createTab(repo, session.sessionId, group.logicalId, 'https://bucket-original.example/', 'Bucket tab');
+            await coordinator.init();
+            const cleanStatus = await coordinator.flushNow();
+            check('deleted-root baseline flush clean', cleanStatus.lastError === null && cleanStatus.pendingOutboxCount === 0, cleanStatus);
+            const oldRoot = await findRoot();
+            check('deleted-root baseline root under bookmarks bar', Boolean(oldRoot) && (await chrome.bookmarks.get(oldRoot.id))[0].parentId === '1', oldRoot);
+            const oldContainers = await store.readAll('shadowContainers');
+            const oldSessionFolderId = oldContainers.find(container => container.containerId === session.sessionId).bookmarkContainerId;
+            const oldGroupFolderId = oldContainers.find(container => container.containerId === group.logicalId).bookmarkContainerId;
+            const oldSubtreeIds = await collectBookmarkSubtreeIds(oldRoot.id);
+            await chrome.bookmarks.removeTree(oldRoot.id);
+            check('deleted-root old root tree externally gone', !(await bookmarkExists(oldRoot.id)));
+            // Drain Chrome bookmark event persistence, then clear every inbox row so reconcile never sees the deletion.
+            for (let attempt = 0; attempt < 6; attempt++) {
+                await sleep(70);
+                await coordinator._inboxQueue;
+                const rows = await store.readAll('bookmarkInbox');
+                if (rows.length === 0 && attempt > 0) break;
+                if (rows.length > 0) {
+                    await store.runTransaction(['bookmarkInbox'], 'readwrite', tx => {
+                        for (const row of rows) tx.delete('bookmarkInbox', row.key);
+                    });
+                }
+            }
+            await sleep(100);
+            await coordinator._inboxQueue;
+            const lateRows = await store.readAll('bookmarkInbox');
+            if (lateRows.length > 0) {
+                await store.runTransaction(['bookmarkInbox'], 'readwrite', tx => {
+                    for (const row of lateRows) tx.delete('bookmarkInbox', row.key);
+                });
+            }
+            check('deleted-root bookmarkInbox cleared before dirty flush', (await store.readAll('bookmarkInbox')).length === 0);
+            const spy = spyGatewayWrites();
+            try {
+                const edit = await repo.updateTabMetadata(tab.logicalId, { title: 'DeletedRoot edited', url: 'https://deleted-root-edited.example/' });
+                await edit.materialized;
+                const status = await coordinator.flushNow();
+                check('deleted-root one dirty flushNow converges cleanly', status.lastError === null && status.pendingOutboxCount === 0, status);
+            } finally {
+                spy.restore();
+            }
+            const newRoot = await findRoot();
+            check('deleted-root fresh root folder created directly under bookmarks bar',
+                Boolean(newRoot) && newRoot.id !== oldRoot.id && (await chrome.bookmarks.get(newRoot.id))[0].parentId === '1', newRoot);
+            check('deleted-root zero bookmark writes target old deleted subtree',
+                !spy.calls.some(call => call.targetId && oldSubtreeIds.has(call.targetId))
+                && !spy.calls.some(call => call.parentId && oldSubtreeIds.has(call.parentId)), spy.calls);
+            const newContainers = await store.readAll('shadowContainers');
+            const newSessionContainer = newContainers.find(container => container.containerId === session.sessionId);
+            const newGroupContainer = newContainers.find(container => container.containerId === group.logicalId);
+            check('deleted-root session and group containers remapped to fresh folders',
+                Boolean(newSessionContainer) && newSessionContainer.status === 'ok' && newSessionContainer.bookmarkContainerId !== oldSessionFolderId
+                && Boolean(newGroupContainer) && newGroupContainer.status === 'ok' && newGroupContainer.bookmarkContainerId !== oldGroupFolderId,
+                { newSessionContainer, newGroupContainer });
+            const newSessionFolder = (await chrome.bookmarks.get(newSessionContainer.bookmarkContainerId))[0];
+            const newGroupFolder = (await chrome.bookmarks.get(newGroupContainer.bookmarkContainerId))[0];
+            check('deleted-root fresh session folder direct child of fresh root and group inside it',
+                newSessionFolder.parentId === newRoot.id && newSessionFolder.title === 'DeletedRoot'
+                && newGroupFolder.parentId === newSessionFolder.id && newGroupFolder.title === 'Bucket [green]',
+                { newSessionFolder, newGroupFolder });
+            const newLinks = await store.readAll('shadowLinks');
+            const newSubtreeIds = await collectBookmarkSubtreeIds(newRoot.id);
+            let allLinksUnderNewRoot = newLinks.length === 3;
+            for (const link of newLinks) {
+                if (oldSubtreeIds.has(link.bookmarkId) || !newSubtreeIds.has(link.bookmarkId)) allLinksUnderNewRoot = false;
+                const liveBookmark = (await chrome.bookmarks.get(link.bookmarkId))[0];
+                if (liveBookmark.parentId !== link.baseParentBookmarkId) allLinksUnderNewRoot = false;
+            }
+            check('deleted-root all shadowLinks remapped under new root with zero old deleted references', allLinksUnderNewRoot, newLinks);
+            const newTabLink = newLinks.find(link => link.logicalId === tab.logicalId);
+            const newGroupTabLink = newLinks.find(link => link.logicalId === groupTab.logicalId);
+            const newTabBookmark = (await chrome.bookmarks.get(newTabLink.bookmarkId))[0];
+            const newGroupTabBookmark = (await chrome.bookmarks.get(newGroupTabLink.bookmarkId))[0];
+            check('deleted-root dirty tab and group tab exported into fresh tree',
+                newTabBookmark.parentId === newSessionFolder.id && newTabBookmark.title === 'DeletedRoot edited'
+                && newTabBookmark.url === 'https://deleted-root-edited.example/'
+                && newGroupTabBookmark.parentId === newGroupFolder.id && newGroupTabBookmark.title === 'Bucket tab',
+                { newTabBookmark, newGroupTabBookmark });
+            check('deleted-root outbox and pending conflicts clean after flush',
+                (await store.readAll('exportOutbox')).length === 0
+                && (await store.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length === 0
+                && (await chrome.bookmarks.getChildren(newRoot.id)).length === 1);
+        });
     });
 
     evidence.createdAt = new Date().toISOString();

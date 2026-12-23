@@ -172,6 +172,34 @@ async function findFolderByTitle(gateway, parentId, title) {
     return children.find(child => child.url == null && child.title === title) ?? null;
 }
 
+/** Wraps every BookmarkGateway write method to record target ids and destination parents for no-write-zone assertions. */
+function spyOnGatewayWrites(gateway) {
+    const calls = [];
+    for (const method of ['create', 'update', 'move', 'remove']) {
+        const original = gateway[method].bind(gateway);
+        gateway[method] = async (...args) => {
+            const first = args[0];
+            const targetId = typeof first === 'string' ? first : (first?.id ?? null);
+            const details = typeof first === 'string' ? (args[1] ?? null) : first;
+            calls.push({ method, targetId, parentId: details?.parentId ?? null });
+            return original(...args);
+        };
+    }
+    return calls;
+}
+
+/** Collects every bookmark ID in the subtree rooted at rootId (root included) through the real gateway. */
+async function collectSubtreeIds(gateway, rootId) {
+    const root = await gateway.getSubTree(rootId);
+    const ids = new Set();
+    const visit = node => {
+        ids.add(node.id);
+        for (const child of node.children ?? []) visit(child);
+    };
+    visit(root);
+    return ids;
+}
+
 async function shadowLinks(driver) {
     return driver.readAll('shadowLinks');
 }
@@ -1359,6 +1387,185 @@ test('integration 19: externally moved session folder is repaired into InfiniTab
         assert.equal(newTabBookmark.title, 'MoveRoot edited');
         assert.equal(newTabBookmark.url, 'https://move-root-edited.example/');
         assert.equal(await driver.read('shadowLinks', oldBookmarkId), undefined, 'stale moved-folder shadow link removed');
+        assert.equal((await outboxRows(driver)).length, 0);
+        assert.equal((await driver.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length, 0);
+        await coordinator.dispose();
+        await harness.pipeline.close();
+    }
+});
+
+test('integration 20 (witness A): externally deleted root with missed inbox event is recreated on one dirty flush and all containers/links rebuild under the new root', async () => {
+    const harness = await createHarness({ uuidPrefix: 'root-deleted' });
+    const { repo, driver, gateway, simulator, coordinator } = harness;
+    const session = await createSession(repo, 'DeletedRoot');
+    const tabA = await createTab(repo, session.sessionId, session.sessionId, 'https://a.example/', 'A');
+    const group = await createGroup(repo, session.sessionId, session.sessionId, 'Bucket', 'green');
+    const tabG = await createTab(repo, session.sessionId, group.logicalId, 'https://g.example/', 'G');
+    await coordinator.init();
+    const cleanStatus = await coordinator.flushNow();
+    assert.equal(cleanStatus.lastError, null);
+    const oldRoot = await findRoot(gateway);
+    assert.ok(oldRoot);
+    assert.equal(oldRoot.parentId, '1');
+    const oldContainers = await shadowContainers(driver);
+    const oldSessionFolderId = oldContainers.find(container => container.containerId === session.sessionId).bookmarkContainerId;
+    const oldGroupFolderId = oldContainers.find(container => container.containerId === group.logicalId).bookmarkContainerId;
+    const oldLinks = await shadowLinks(driver);
+    assert.equal(oldLinks.length, 3);
+    const oldSubtreeIds = await collectSubtreeIds(gateway, oldRoot.id);
+    assert.ok(oldSubtreeIds.has(oldSessionFolderId) && oldSubtreeIds.has(oldGroupFolderId));
+    // External deletion through the raw simulator while subscribed; drain queued inbox persistence and wipe every
+    // bookmarkInbox row so inbox reconciliation can never observe the deletion (simulating a missed removal event).
+    await simulator.removeTree(oldRoot.id);
+    await coordinator._inboxQueue;
+    const pendingInboxRows = await driver.readAll('bookmarkInbox');
+    assert.ok(pendingInboxRows.length > 0, 'simulator removal emitted events before we simulate the missed inbox');
+    await driver.runTransaction(['bookmarkInbox'], 'readwrite', tx => {
+        for (const row of pendingInboxRows) tx.delete('bookmarkInbox', row.key);
+    });
+    assert.equal((await driver.readAll('bookmarkInbox')).length, 0);
+    assert.equal(await simulator.get(oldRoot.id).then(() => true, () => false), false);
+    const writeCalls = spyOnGatewayWrites(gateway);
+    // Dirty tab metadata materializes an outbox row; ONE flushNow must verify/recreate the root before mirror/export.
+    const edit = await repo.updateTabMetadata(tabA.logicalId, { title: 'A after root delete', url: 'https://a-new.example/' });
+    await edit.materialized;
+    const status = await coordinator.flushNow();
+    assert.equal(status.lastError, null);
+    assert.equal(status.pendingOutboxCount, 0);
+    assert.equal(status.pendingInboxCount, 0);
+    // The deleted root was replaced directly under the bookmarks bar and no write tried to use any dead old ID.
+    const newRoot = await findRoot(gateway);
+    assert.ok(newRoot, 'root folder recreated under bookmarks bar');
+    assert.notEqual(newRoot.id, oldRoot.id);
+    assert.equal(newRoot.parentId, '1');
+    assert.equal(writeCalls.some(call => call.targetId && oldSubtreeIds.has(call.targetId)), false, `no write targets old deleted subtree: ${JSON.stringify(writeCalls)}`);
+    assert.equal(writeCalls.some(call => call.parentId && oldSubtreeIds.has(call.parentId)), false, `no create/move uses old deleted folder as parent: ${JSON.stringify(writeCalls)}`);
+    // Session and nested group containers point at fresh folders inside the new live root tree.
+    const newContainers = await shadowContainers(driver);
+    const newSessionContainer = newContainers.find(container => container.containerId === session.sessionId);
+    const newGroupContainer = newContainers.find(container => container.containerId === group.logicalId);
+    assert.ok(newSessionContainer && newSessionContainer.status === 'ok');
+    assert.ok(newGroupContainer && newGroupContainer.status === 'ok');
+    assert.notEqual(newSessionContainer.bookmarkContainerId, oldSessionFolderId);
+    assert.notEqual(newGroupContainer.bookmarkContainerId, oldGroupFolderId);
+    const newSessionFolder = await gateway.get(newSessionContainer.bookmarkContainerId);
+    assert.equal(newSessionFolder.parentId, newRoot.id);
+    assert.equal(newSessionFolder.title, 'DeletedRoot');
+    const newGroupFolder = await gateway.get(newGroupContainer.bookmarkContainerId);
+    assert.equal(newGroupFolder.parentId, newSessionFolder.id);
+    assert.equal(newGroupFolder.title, 'Bucket [green]');
+    // Every shadowLinks row references a live bookmark under the new root tree with a matching actual parent.
+    const newLinks = await shadowLinks(driver);
+    assert.equal(newLinks.length, 3);
+    assert.equal(newLinks.some(link => oldSubtreeIds.has(link.bookmarkId)), false, 'zero stale shadowLinks rows point at old deleted bookmark IDs');
+    const newSubtreeIds = await collectSubtreeIds(gateway, newRoot.id);
+    for (const link of newLinks) {
+        assert.ok(newSubtreeIds.has(link.bookmarkId), `link ${link.logicalId} bookmark lives under new root`);
+        const liveBookmark = await gateway.get(link.bookmarkId);
+        assert.equal(link.baseParentBookmarkId, liveBookmark.parentId, `link ${link.logicalId} base parent matches live parent`);
+    }
+    const linkA = newLinks.find(link => link.logicalId === tabA.logicalId);
+    const linkG = newLinks.find(link => link.logicalId === tabG.logicalId);
+    const linkGroup = newLinks.find(link => link.logicalId === group.logicalId);
+    assert.equal(linkA.baseParentBookmarkId, newSessionFolder.id);
+    assert.equal(linkG.baseParentBookmarkId, newGroupFolder.id);
+    assert.equal(linkGroup.baseParentBookmarkId, newSessionFolder.id);
+    const bookmarkA = await gateway.get(linkA.bookmarkId);
+    assert.equal(bookmarkA.parentId, newSessionFolder.id);
+    assert.equal(bookmarkA.title, 'A after root delete');
+    assert.equal(bookmarkA.url, 'https://a-new.example/');
+    const bookmarkG = await gateway.get(linkG.bookmarkId);
+    assert.equal(bookmarkG.parentId, newGroupFolder.id);
+    assert.equal(bookmarkG.title, 'G');
+    assert.equal(bookmarkG.url, 'https://g.example/');
+    assert.equal((await outboxRows(driver)).length, 0);
+    assert.equal((await driver.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length, 0);
+    await coordinator.dispose();
+    await harness.pipeline.close();
+});
+
+test('integration 21 (witness B): externally moved root is replaced under bookmarks bar on a dirty flush without touching the moved subtree, with and without prior inbox reconcile', async () => {
+    for (const reconcileBeforeFlush of [false, true]) {
+        const harness = await createHarness({ uuidPrefix: `root-moved-${reconcileBeforeFlush}` });
+        const { repo, driver, gateway, simulator, coordinator } = harness;
+        const session = await createSession(repo, 'MovedRoot');
+        const tab = await createTab(repo, session.sessionId, session.sessionId, 'https://moved-root-original.example/', 'MovedRoot tab');
+        const group = await createGroup(repo, session.sessionId, session.sessionId, 'Nested', 'blue');
+        const groupTab = await createTab(repo, session.sessionId, group.logicalId, 'https://nested-original.example/', 'Nested tab');
+        await coordinator.init();
+        const cleanStatus = await coordinator.flushNow();
+        assert.equal(cleanStatus.lastError, null);
+        const oldRoot = await findRoot(gateway);
+        assert.ok(oldRoot);
+        assert.equal(oldRoot.parentId, '1');
+        const oldContainers = await shadowContainers(driver);
+        const oldSessionFolderId = oldContainers.find(container => container.containerId === session.sessionId).bookmarkContainerId;
+        const oldGroupFolderId = oldContainers.find(container => container.containerId === group.logicalId).bookmarkContainerId;
+        const oldLinks = await shadowLinks(driver);
+        assert.equal(oldLinks.length, 3);
+        const oldSubtreeIds = await collectSubtreeIds(gateway, oldRoot.id);
+        // Externally create an unrelated bar folder and move our root folder under it through the raw simulator.
+        const other = await simulator.create({ parentId: '1', title: 'Other destination' });
+        await simulator.move(oldRoot.id, { parentId: other.id, index: 0 });
+        await coordinator._inboxQueue;
+        const movedRoot = await gateway.get(oldRoot.id);
+        assert.equal(movedRoot.parentId, other.id);
+        if (reconcileBeforeFlush) await coordinator.reconcileInboxNow();
+        // Snapshot the externally moved tree after move/reconcile so the flush must leave every byte untouched.
+        const oldTreeBefore = JSON.stringify(await gateway.getSubTree(oldRoot.id));
+        const writeCalls = spyOnGatewayWrites(gateway);
+        // Dirty tab content update; ONE flushNow must notice the moved root, create a fresh root under bar '1', and
+        // rebuild every session/group/tab mapping under it without writing into the externally moved old tree.
+        const edit = await repo.updateTabMetadata(tab.logicalId, { title: 'MovedRoot edited', url: 'https://moved-root-edited.example/' });
+        await edit.materialized;
+        const status = await coordinator.flushNow();
+        assert.equal(status.lastError, null);
+        assert.equal(status.pendingOutboxCount, 0);
+        // Fresh root created directly under bookmarks bar; old root stays externally moved with its subtree untouched.
+        const newRoot = await findRoot(gateway);
+        assert.ok(newRoot, `reconcile=${reconcileBeforeFlush}: fresh InfiniTabs root under bar`);
+        assert.notEqual(newRoot.id, oldRoot.id);
+        assert.equal(newRoot.parentId, '1');
+        const oldRootAfter = await gateway.get(oldRoot.id);
+        assert.equal(oldRootAfter.parentId, other.id, `reconcile=${reconcileBeforeFlush}: moved external root stays at external parent`);
+        assert.equal(oldRootAfter.title, 'InfiniTabs Sessions');
+        assert.equal(JSON.stringify(await gateway.getSubTree(oldRoot.id)), oldTreeBefore, `reconcile=${reconcileBeforeFlush}: moved old root subtree bytes untouched`);
+        // Spy assertions: zero writes target old subtree IDs or use other/old root as destination parent.
+        assert.equal(writeCalls.some(call => call.targetId && oldSubtreeIds.has(call.targetId)), false, `reconcile=${reconcileBeforeFlush}: no write targets old moved subtree: ${JSON.stringify(writeCalls)}`);
+        assert.equal(writeCalls.some(call => call.parentId && (oldSubtreeIds.has(call.parentId) || call.parentId === other.id)), false, `reconcile=${reconcileBeforeFlush}: no create/move writes into other or old moved tree: ${JSON.stringify(writeCalls)}`);
+        // Containers remapped under the fresh root; nested group under the fresh session folder.
+        const newContainers = await shadowContainers(driver);
+        const newSessionContainer = newContainers.find(container => container.containerId === session.sessionId);
+        const newGroupContainer = newContainers.find(container => container.containerId === group.logicalId);
+        assert.ok(newSessionContainer && newSessionContainer.status === 'ok');
+        assert.ok(newGroupContainer && newGroupContainer.status === 'ok');
+        assert.notEqual(newSessionContainer.bookmarkContainerId, oldSessionFolderId);
+        assert.notEqual(newGroupContainer.bookmarkContainerId, oldGroupFolderId);
+        const newSessionFolder = await gateway.get(newSessionContainer.bookmarkContainerId);
+        assert.equal(newSessionFolder.parentId, newRoot.id, `reconcile=${reconcileBeforeFlush}: session folder direct child of new root`);
+        assert.equal(newSessionFolder.title, 'MovedRoot');
+        const newGroupFolder = await gateway.get(newGroupContainer.bookmarkContainerId);
+        assert.equal(newGroupFolder.parentId, newSessionFolder.id);
+        assert.equal(newGroupFolder.title, 'Nested [blue]');
+        // Every shadowLinks row references a live bookmark under the new root tree, zero rows point into old subtree.
+        const newLinks = await shadowLinks(driver);
+        assert.equal(newLinks.length, 3);
+        assert.equal(newLinks.some(link => oldSubtreeIds.has(link.bookmarkId)), false, `reconcile=${reconcileBeforeFlush}: zero shadowLinks rows reference moved old subtree bookmark IDs`);
+        const newSubtreeIds = await collectSubtreeIds(gateway, newRoot.id);
+        for (const link of newLinks) {
+            assert.ok(newSubtreeIds.has(link.bookmarkId), `reconcile=${reconcileBeforeFlush}: link ${link.logicalId} bookmark under new root`);
+            const liveBookmark = await gateway.get(link.bookmarkId);
+            assert.equal(link.baseParentBookmarkId, liveBookmark.parentId, `reconcile=${reconcileBeforeFlush}: link ${link.logicalId} base parent matches live parent`);
+        }
+        const newTabLink = newLinks.find(link => link.logicalId === tab.logicalId);
+        const newGroupTabLink = newLinks.find(link => link.logicalId === groupTab.logicalId);
+        const newTabBookmark = await gateway.get(newTabLink.bookmarkId);
+        assert.equal(newTabBookmark.parentId, newSessionFolder.id);
+        assert.equal(newTabBookmark.title, 'MovedRoot edited');
+        assert.equal(newTabBookmark.url, 'https://moved-root-edited.example/');
+        const newGroupTabBookmark = await gateway.get(newGroupTabLink.bookmarkId);
+        assert.equal(newGroupTabBookmark.parentId, newGroupFolder.id);
+        assert.equal(newGroupTabBookmark.title, 'Nested tab');
         assert.equal((await outboxRows(driver)).length, 0);
         assert.equal((await driver.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length, 0);
         await coordinator.dispose();
