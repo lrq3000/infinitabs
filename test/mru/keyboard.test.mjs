@@ -21,7 +21,7 @@ async function fixture(shortcut = 'Ctrl+Down', manual = false, deferBindings = f
         const result = { items: rows.slice(message.offset, message.offset + message.limit), total: rows.length };
         return this.delay ? new Promise(resolve => pending.push(() => resolve(result))) : Promise.resolve(result);
     } };
-    const controller = new MruController({ client, context: { currentBookmarkId: 'a' } });
+    const controller = new MruController({ client, context: { currentLogicalId: 'a' } });
     let dismissed = 0;
     const gesture = { id: 'test-gesture', shortcut, sequence: 0 };
     const barrier = { call: async () => null };

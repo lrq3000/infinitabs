@@ -27,7 +27,7 @@ export class MruController {
     get canNavigate() { return !this.loading && !this.queryFailed && !this.busy; }
 
     // Current is derived from the authoritative source snapshot, not copied into a second selection model.
-    get currentKey() { return this.context.currentBookmarkId ? `tab:${this.context.currentBookmarkId}` : null; }
+    get currentKey() { return this.context.currentLogicalId ? `tab:${this.context.currentLogicalId}` : null; }
 
     refresh() {
         this.pendingRefresh = this.refreshNow();
