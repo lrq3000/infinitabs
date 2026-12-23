@@ -615,6 +615,76 @@ test('saveTabsBeforeUnloading materializes latest URL/title, maps native ids thr
     assert.equal(chromeMock.getBookmarkAccessCount(), 0);
 });
 
+test('saveTabsBeforeUnloading and switchSession classify workspace bridge URLs as internal even when liveSync and protection do not', async () => {
+    const harness = await createHarness({
+        liveSyncOptions: {
+            importUnmapped: false,
+            isInternalTab: () => false
+        }
+    });
+    const { chromeMock, service, repo, liveSync, driver } = harness;
+    const sessionA = await createSession(harness, 'Internal Bridge Source');
+    const sessionB = await createSession(harness, 'Internal Bridge Target');
+    const win = chromeMock.addWindow({ tabs: [{ id: 41, url: 'https://bridge-source.test/', title: 'Bridge Source' }] });
+    const [sourceNode] = await createTabs(repo, sessionA.sessionId, [{ url: 'https://bridge-source.test/', title: 'Bridge Source' }]);
+    const attachSource = await repo.attachLive({
+        nativeTabId: 41,
+        windowId: win.id,
+        nativeGroupId: -1,
+        lastKnownIndex: 0,
+        lastKnownUrl: 'https://bridge-source.test/',
+        lastKnownTitle: 'Bridge Source'
+    }, sourceNode.logicalId);
+    await attachSource.materialized;
+    await service.bindWindowToSession(win.id, sessionA.sessionId, { syncLive: false });
+    const [targetNode] = await createTabs(repo, sessionB.sessionId, [{ url: 'https://bridge-target.test/', title: 'Bridge Target' }]);
+    const bridgeUrl = chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace');
+    const witnessTab = chromeMock.addTab(win.id, { id: 42, url: bridgeUrl, title: 'Workspace Bridge' });
+    assert.equal(service.protectedBridgeTabIds.has(witnessTab.id), false);
+    assert.equal(liveSync.protectedTabIds.has(witnessTab.id), false);
+    assert.equal(liveSync.isInternalTab(witnessTab), false);
+
+    // Reviewer witness: the bridge-looking tab is not protected and liveSync does not classify it as internal.
+    await service.saveTabsBeforeUnloading(win.id, sessionA.sessionId);
+    assert.equal(liveSync.calls.sync.length, 0, 'saveTabsBeforeUnloading must skip the workspace bridge URL without triggering import');
+    assert.ok(!(await driver.readAll('nodes')).some(node => node.url === bridgeUrl));
+    assert.ok(!(await driver.readAll('liveLinks')).some(link => link.nativeTabId === witnessTab.id));
+
+    // Path/query variants and the fallback regex must also be excluded from logical state.
+    const variantWin = chromeMock.addWindow({
+        tabs: [
+            { url: 'about:blank', pendingUrl: `${bridgeUrl}#panel` },
+            { url: `${bridgeUrl}&source=popup` }
+        ]
+    });
+    await service.saveTabsBeforeUnloading(variantWin.id, sessionA.sessionId, chromeMock.getTabs(variantWin.id));
+    assert.ok(!(await driver.readAll('nodes')).some(node => node.url.includes('bridge=workspace')));
+
+    const originalGetUrl = chromeMock.api.runtime.getURL;
+    chromeMock.api.runtime.getURL = undefined;
+    try {
+        const fallbackWin = chromeMock.addWindow({
+            tabs: [{ url: 'chrome-extension://fallback/mru/popup.html?foo=1&bridge=workspace#panel' }]
+        });
+        await service.saveTabsBeforeUnloading(fallbackWin.id, sessionA.sessionId, chromeMock.getTabs(fallbackWin.id));
+    } finally {
+        chromeMock.api.runtime.getURL = originalGetUrl;
+    }
+
+    // The same URL must be excluded from switchSession source filtering and never imported or saved.
+    const result = await service.switchSession(win.id, sessionB.sessionId);
+    assert.equal(result.sessionId, sessionB.sessionId);
+    assert.deepEqual(result.unmountedLogicalIds, [sourceNode.logicalId]);
+    assert.equal(result.mountedLogicalId, targetNode.logicalId);
+    assert.equal(liveSync.calls.unmount.length, 1);
+    assert.deepEqual(liveSync.calls.unmount[0], [sourceNode.logicalId]);
+    assert.equal(liveSync.calls.sync.length, 0, 'switchSession must not import the workspace bridge URL');
+    assert.ok(!(await driver.readAll('nodes')).some(node => node.url === bridgeUrl));
+    assert.ok(!(await driver.readAll('nodes')).some(node => node.url.includes('bridge=workspace')));
+    assert.ok(!(await driver.readAll('liveLinks')).some(link => link.nativeTabId === witnessTab.id));
+    assert.equal(chromeMock.getBookmarkAccessCount(), 0);
+});
+
 test('switchSession serializes per-window switches, protects a bridge tab, mounts lastActive/first-group item, and binds target', async () => {
     let releaseUnmount;
     const unmountGate = new Promise(resolve => { releaseUnmount = resolve; });

@@ -931,9 +931,30 @@ export class SessionService {
         return null;
     }
 
+    #isWorkspaceBridgeUrl(url) {
+        if (typeof url !== 'string' || url.length === 0) return false;
+        let expected = null;
+        try {
+            const candidate = this.chrome?.runtime?.getURL?.('mru/popup.html?bridge=workspace');
+            if (typeof candidate === 'string' && candidate.length > 0) expected = candidate;
+        } catch (error) {
+            console.warn('[SessionService] Failed to resolve internal bridge URL for classification', error);
+        }
+        if (expected) {
+            if (url === expected) return true;
+            // A bridge URL can acquire extra query parameters or a hash while remaining the same workspace bridge page.
+            if (url.startsWith(`${expected}&`) || url.startsWith(`${expected}#`)) return true;
+        }
+        // Regex fallback covers runtimes without chrome.runtime.getURL and non-canonical query parameter ordering.
+        return /\/mru\/popup\.html\?[^#]*\bbridge=workspace\b/.test(url);
+    }
+
     #isInternalOrProtectedTab(tab) {
         if (!tab || typeof tab !== 'object') return true;
         if (this.protectedBridgeTabIds.has(tab.id)) return true;
+        // Workspace bridge URLs are an intrinsic SessionService detail: classify them as internal even when liveSync
+        // reports otherwise or when a stale bridge id is not in protectedBridgeTabIds (for example after a restart).
+        if (this.#isWorkspaceBridgeUrl(tab.url) || this.#isWorkspaceBridgeUrl(tab.pendingUrl)) return true;
         if (tab.internal === true || tab.isInternal === true || tab.ignored === true) return true;
         if (this.liveSync && typeof this.liveSync.isInternalTab === 'function') {
             try {
