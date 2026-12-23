@@ -253,6 +253,10 @@ export class BackgroundRuntime {
     #storageChangeHandler;
     #moveQueue = Promise.resolve();
     #windowBindingQueue = new Map();
+    // CREATE_EMPTY_SESSION handoff: while the source window is being unloaded and rebound to
+    // the fresh destination session, native tab events in that window route to the destination
+    // session instead of importing a late user tab into the previous source session.
+    #pendingSessionTargets = new Map();
 
     get initialized() {
         return this.#initialized;
@@ -378,7 +382,7 @@ export class BackgroundRuntime {
                 this.liveSync = new LiveTabSync({
                     chrome: this.chrome,
                     repository: this.repository,
-                    getWindowSession: windowId => this.sessionService.getWindowSession(windowId),
+                    getWindowSession: windowId => this.#getLiveWindowSession(windowId),
                     sessionService: this.sessionService,
                     mru: mruHookForwarder
                 });
@@ -617,6 +621,13 @@ export class BackgroundRuntime {
         }
     }
 
+    #getLiveWindowSession(windowId) {
+        const numeric = Number(windowId);
+        const pending = Number.isSafeInteger(numeric) ? this.#pendingSessionTargets.get(numeric) : undefined;
+        if (pending) return pending;
+        return this.sessionService.getWindowSession(windowId);
+    }
+
     generateSessionName() {
         if (!this.preferences.nameSessionsWithWords) return this.clock().toString();
         if (!Array.isArray(WORD_LIST) || WORD_LIST.length === 0) return this.clock().toString();
@@ -747,7 +758,7 @@ export class BackgroundRuntime {
     }
 
     handleBoundsChanged(window) {
-        if (!window || this.mru.isInternalWindowId?.(Number(window.id))) return;
+        if (!window || this.mru?.isInternalWindowId?.(Number(window.id))) return;
         this.sessionService?.scheduleWorkspaceUpdate?.();
     }
 
@@ -773,8 +784,10 @@ export class BackgroundRuntime {
 
     async handleTabCreated(tab) {
         if (!tab || tab.id === undefined || tab.id === null) return;
-        if (this.mru.isInternalTab?.(tab)) return;
+        if (this.mru?.isInternalTab?.(tab)) return;
         if (!this.#initialized) await this.init();
+        // Re-check after init: the MRU adapter is constructed during initialization.
+        if (this.mru?.isInternalTab?.(tab)) return;
         // A user-created ordinary tab in a bridge-only window replaces the temporary workspace
         // bridge. This is background-specific lifecycle cleanup outside LiveTabSync ownership.
         if (this.switchingWindows?.has?.(Number(tab.windowId))) return;
@@ -1049,6 +1062,8 @@ export class BackgroundRuntime {
             throw makeCodedError('TABS_CHANGED', 'The browser tabs changed while saving. Try again.');
         }
         const session = await this.sessionService.createSession({ name: this.generateSessionName() });
+        const numericWindowId = Number(windowId);
+        this.#pendingSessionTargets.set(numericWindowId, session.sessionId);
         try {
             await this.sessionService.switchSession(windowId, session.sessionId);
         } catch (error) {
@@ -1057,6 +1072,10 @@ export class BackgroundRuntime {
             await this.repository.deleteSession(session.sessionId).catch(() => {});
             await this.eventBridge.notifySessionListChanged().catch(() => {});
             throw error;
+        } finally {
+            if (this.#pendingSessionTargets.get(numericWindowId) === session.sessionId) {
+                this.#pendingSessionTargets.delete(numericWindowId);
+            }
         }
         return { success: true, sessionId: session.sessionId, session: clone(session) };
     }
@@ -1486,7 +1505,11 @@ export class BackgroundRuntime {
             for (const [containerId, tabIds] of byDestinationContainer) {
                 if (tabIds.length === 0) continue;
                 if (containerId === sessionIdForGroup) {
-                    await this.chrome.tabs.ungroup?.(tabIds).catch(error => this.logger.warn('[InfiniTabs] Failed to ungroup moved tabs', error));
+                    try {
+                        if (typeof this.chrome.tabs.ungroup === 'function') await this.chrome.tabs.ungroup(tabIds);
+                    } catch (error) {
+                        this.logger.warn('[InfiniTabs] Failed to ungroup moved tabs', tabIds, error);
+                    }
                     continue;
                 }
                 const containerNode = await this.repository.getNode(containerId);
@@ -1497,15 +1520,23 @@ export class BackgroundRuntime {
                     if (!exists) nativeGroupId = null;
                 }
                 if (nativeGroupId !== null) {
-                    await this.chrome.tabs.group?.({ tabIds, groupId: nativeGroupId }).catch(error => this.logger.warn('[InfiniTabs] Failed to group moved tabs', error));
+                    try {
+                        if (typeof this.chrome.tabs.group === 'function') await this.chrome.tabs.group({ tabIds, groupId: nativeGroupId });
+                    } catch (error) {
+                        this.logger.warn('[InfiniTabs] Failed to group moved tabs', tabIds, error);
+                    }
                 } else {
-                    const result = await this.chrome.tabs.group?.({ tabIds }).catch(error => {
-                        this.logger.warn('[InfiniTabs] Failed to create native group for moved tabs', error);
-                        return null;
-                    });
+                    let result = null;
+                    try {
+                        if (typeof this.chrome.tabs.group === 'function') result = await this.chrome.tabs.group({ tabIds });
+                    } catch (error) {
+                        this.logger.warn('[InfiniTabs] Failed to create native group for moved tabs', tabIds, error);
+                    }
                     if (Number.isInteger(result)) {
                         nativeGroupId = result;
-                        await this.chrome.tabGroups?.update?.(nativeGroupId, { title: containerNode.name, color: containerNode.color }).catch(() => {});
+                        try {
+                            await this.chrome.tabGroups?.update?.(nativeGroupId, { title: containerNode.name, color: containerNode.color });
+                        } catch { /* Group appearance update is best effort. */ }
                         groupNativeByLogical.set(containerId, nativeGroupId);
                         const linkReceipt = await this.repository.upsertNativeGroupLink({
                             windowId,
