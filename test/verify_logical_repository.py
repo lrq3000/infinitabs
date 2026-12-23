@@ -543,6 +543,331 @@ def verify_large_container_flow(result):
     assert result["appendedIsLastBeforeMoves"], result
 
 
+def run_external_import_failure_flow(page, database_name):
+    return page.evaluate(
+        """async ({ databaseName }) => {
+            const { LogicalStore } = await import('/src/core/logical-store.js');
+            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
+            const { LogicalRepository } = await import('/src/core/logical-repository.js');
+            const store = new LogicalStore({ databaseName });
+            const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
+            let counter = 0;
+            const repo = new LogicalRepository({
+                store,
+                pipeline,
+                createUuid: () => `extfail-${++counter}`,
+                clock: () => 1700000030000 + counter
+            });
+            await repo.init();
+            const sessionReceipt = await repo.createSession({ name: 'External Failure Session' });
+            await sessionReceipt.materialized;
+            const tabReceipt = await repo.createTab({
+                sessionId: sessionReceipt.value.sessionId,
+                containerId: sessionReceipt.value.sessionId,
+                url: 'https://old.test/',
+                title: 'Old'
+            });
+            await tabReceipt.materialized;
+            await repo.materializePending();
+            const events = [];
+            repo.onDomainEvent(event => events.push(event));
+            let unhandledRejections = 0;
+            const onUnhandled = () => { unhandledRejections += 1; };
+            window.addEventListener('unhandledrejection', onUnhandled);
+            const originalRunTransaction = store.runTransaction.bind(store);
+            let failNextJournal = true;
+            store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
+                const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+                // Journal writes target opJournal/meta only; materialization includes nodes, so this injects a real journal transaction failure.
+                if (failNextJournal && mode === 'readwrite' && names.includes('opJournal') && !names.includes('nodes')) {
+                    failNextJournal = false;
+                    throw new Error('injected real IndexedDB journal failure');
+                }
+                return originalRunTransaction(storeNames, mode, scopeFn, options);
+            };
+            let rejectionMessage = null;
+            try {
+                await repo.applyExternalTabMetadata(tabReceipt.value.logicalId, {
+                    title: 'New',
+                    url: 'https://new.test/'
+                });
+            } catch (error) {
+                rejectionMessage = String((error && error.message) || error);
+            }
+            store.runTransaction = originalRunTransaction;
+            const immediateNode = await repo.getNode(tabReceipt.value.logicalId);
+            const storedNode = await store.read('nodes', tabReceipt.value.logicalId);
+            await new Promise(resolve => setTimeout(resolve, 30));
+            window.removeEventListener('unhandledrejection', onUnhandled);
+            const correctiveSeen = events.some(event => event.type === 'node-upsert'
+                && event.logicalId === tabReceipt.value.logicalId
+                && event.durabilityState === 'committed'
+                && event.node
+                && event.node.title === 'Old');
+            await pipeline.close();
+            store.close();
+            return {
+                rejectionMessage,
+                immediateTitle: immediateNode ? immediateNode.title : null,
+                immediateUrl: immediateNode ? immediateNode.url : null,
+                storedTitle: storedNode ? storedNode.title : null,
+                unhandledRejections,
+                correctiveSeen
+            };
+        }""",
+        {"databaseName": database_name},
+    )
+
+
+def verify_external_import_failure_flow(result):
+    assert "injected real IndexedDB journal failure" in (result["rejectionMessage"] or ""), result
+    assert result["immediateTitle"] == "Old", result
+    assert result["immediateUrl"] == "https://old.test/", result
+    assert result["storedTitle"] == "Old", result
+    assert result["unhandledRejections"] == 0, result
+    assert result["correctiveSeen"] is True, result
+
+
+def run_import_outbox_replacement_flow(page, database_name):
+    return page.evaluate(
+        """async ({ databaseName }) => {
+            const { LogicalStore } = await import('/src/core/logical-store.js');
+            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
+            const { LogicalRepository } = await import('/src/core/logical-repository.js');
+            const { buildSessionImportPlan } = await import('/src/core/bookmark-importer.js');
+            const store = new LogicalStore({ databaseName });
+            const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
+            let repoCounter = 0;
+            const repo = new LogicalRepository({
+                store,
+                pipeline,
+                createUuid: () => `importflow-repo-${++repoCounter}`,
+                clock: () => 1700000040000 + repoCounter
+            });
+            await repo.init();
+            const targetSessionId = 'target-session';
+            let nodeCounter = 0;
+            const makePlan = (prefix, count) => buildSessionImportPlan({
+                id: `root-${prefix}`,
+                title: `Session ${prefix}`,
+                children: Array.from({ length: count }, (_, index) => ({
+                    id: `bm-${prefix}-${index}`,
+                    title: `${prefix} ${index}`,
+                    url: `https://${prefix}.test/${index}`
+                }))
+            }, {
+                createUuid: (() => {
+                    let sessionAllocated = false;
+                    return () => {
+                        if (!sessionAllocated) {
+                            sessionAllocated = true;
+                            return targetSessionId;
+                        }
+                        return `${prefix}-node-${++nodeCounter}`;
+                    };
+                })()
+            });
+            const oldPlan = makePlan('old', 3);
+            await repo.importBookmarkPlan(oldPlan);
+            // Create two real pending outbox rows for the target session: one for an old imported node and one for a newly created tab.
+            await repo.updateTabMetadata(oldPlan.tabNodes[0].logicalId, {
+                title: 'Old 0 updated',
+                url: 'https://old.test/updated-0'
+            });
+            const pendingTabReceipt = await repo.createTab({
+                sessionId: targetSessionId,
+                containerId: targetSessionId,
+                url: 'https://pending.test/',
+                title: 'Pending tab'
+            });
+            await pendingTabReceipt.materialized;
+            await repo.materializePending();
+            const outboxBefore = await store.readAll('exportOutbox');
+            const pendingTabId = pendingTabReceipt.value.logicalId;
+            const newPlan = makePlan('new', 4);
+            const replacement = await repo.importBookmarkPlan(newPlan);
+            const outboxAfter = await store.readAll('exportOutbox');
+            const replacedSet = new Set(replacement.replacedLogicalIds);
+            const staleOutboxRemaining = outboxAfter.filter(row => replacedSet.has(row.logicalId)).length;
+            const storedNodes = await store.readAll('nodes');
+            const targetNodes = storedNodes.filter(node => node.sessionId === targetSessionId);
+            const oldIds = new Set(oldPlan.tabNodes.map(node => node.logicalId));
+            const oldNodesRemaining = targetNodes.filter(node => oldIds.has(node.logicalId)).length;
+            const session = await repo.getSession(targetSessionId);
+            await pipeline.close();
+            store.close();
+            return {
+                outboxBeforeCount: outboxBefore.length,
+                outboxBeforeContainsPendingTab: outboxBefore.some(row => row.logicalId === pendingTabId),
+                outboxAfterCount: outboxAfter.length,
+                staleOutboxRemaining,
+                replacedContainsPendingTab: replacedSet.has(pendingTabId),
+                replacedCount: replacement.replacedLogicalIds.length,
+                oldNodesRemaining,
+                targetNodeCount: targetNodes.length,
+                nodeCount: replacement.nodeCount,
+                sessionName: session ? session.name : null
+            };
+        }""",
+        {"databaseName": database_name},
+    )
+
+
+def verify_import_outbox_replacement_flow(result):
+    assert result["outboxBeforeCount"] >= 2, result
+    assert result["outboxBeforeContainsPendingTab"] is True, result
+    assert result["outboxAfterCount"] == 0, result
+    assert result["staleOutboxRemaining"] == 0, result
+    assert result["replacedContainsPendingTab"] is True, result
+    assert result["oldNodesRemaining"] == 0, result
+    assert result["targetNodeCount"] == 4, result
+    assert result["nodeCount"] == 4, result
+    assert result["sessionName"] == "Session new", result
+
+
+def run_large_group_move_flow(page, database_name):
+    return page.evaluate(
+        """async ({ databaseName }) => {
+            const { LogicalStore } = await import('/src/core/logical-store.js');
+            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
+            const { LogicalRepository } = await import('/src/core/logical-repository.js');
+            const store = new LogicalStore({ databaseName });
+            const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
+            let counter = 0;
+            const repo = new LogicalRepository({
+                store,
+                pipeline,
+                createUuid: () => `moveflow-${++counter}`,
+                clock: () => 1700000050000 + counter
+            });
+            await repo.init();
+            const sessionOneReceipt = await repo.createSession({ name: 'Move One' });
+            await sessionOneReceipt.materialized;
+            const sessionTwoReceipt = await repo.createSession({ name: 'Move Two' });
+            await sessionTwoReceipt.materialized;
+            const sessionOneId = sessionOneReceipt.value.sessionId;
+            const sessionTwoId = sessionTwoReceipt.value.sessionId;
+            const groupReceipt = await repo.createGroup({
+                sessionId: sessionOneId,
+                containerId: sessionOneId,
+                name: 'Large Group',
+                color: 'blue'
+            });
+            await groupReceipt.materialized;
+            const groupId = groupReceipt.value.logicalId;
+            const childCount = 150;
+            for (let offset = 0; offset < childCount; offset += 50) {
+                await store.runTransaction(['nodes'], 'readwrite', tx => {
+                    for (let index = offset; index < Math.min(childCount, offset + 50); index += 1) {
+                        tx.put('nodes', {
+                            logicalId: `move-child-${String(index).padStart(3, '0')}`,
+                            sessionId: sessionOneId,
+                            kind: 'tab',
+                            containerId: groupId,
+                            label: (index + 1) * 1048576,
+                            revision: 2,
+                            url: `https://moved.test/${index}`,
+                            title: `Moved ${index}`,
+                            createdAt: 1,
+                            updatedAt: 1
+                        });
+                    }
+                });
+            }
+            await store.runTransaction(['nodes', 'sessions'], 'readwrite', tx => {
+                tx.put('nodes', {
+                    ...groupReceipt.value,
+                    childCount,
+                    logicalTabCount: childCount
+                });
+                tx.put('sessions', {
+                    ...sessionOneReceipt.value,
+                    rootItemCount: 1,
+                    logicalTabCount: childCount
+                });
+            });
+            await store.runTransaction(['exportOutbox'], 'readwrite', tx => {
+                tx.clear('exportOutbox');
+            });
+            await repo.reloadCacheFromStore();
+
+            const originalRunTransaction = store.runTransaction.bind(store);
+            let blockMaterialization = false;
+            let releaseBlock;
+            let resolveBlocked;
+            const gate = new Promise(resolve => { releaseBlock = resolve; });
+            const blockedPromise = new Promise(resolve => { resolveBlocked = resolve; });
+            store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
+                const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+                // Materialization folds the chunk write sets into one transaction touching nodes, opJournal and meta; pause there to inspect the committed opJournal rows.
+                if (blockMaterialization && mode === 'readwrite' && names.includes('nodes') && names.includes('opJournal') && names.includes('meta')) {
+                    blockMaterialization = false;
+                    resolveBlocked();
+                    await gate;
+                }
+                return originalRunTransaction(storeNames, mode, scopeFn, options);
+            };
+            blockMaterialization = true;
+            const movePromise = repo.moveNodes([groupId], sessionTwoId, { endOfContainer: true });
+            await blockedPromise;
+            const journalRows = await store.readAll('opJournal');
+            const journalWritesLengths = journalRows.map(row => row.writes.length);
+            const maxJournalWrites = journalWritesLengths.length > 0 ? Math.max(...journalWritesLengths) : 0;
+            const firstRowHasGroupMove = journalRows.length > 0
+                && journalRows[0].writes.some(write => write.store === 'nodes' && write.key === groupId);
+            releaseBlock();
+            store.runTransaction = originalRunTransaction;
+            const moveReceipt = await movePromise;
+            await moveReceipt.materialized;
+
+            const storedNodes = await store.readAll('nodes');
+            const childNodes = storedNodes.filter(node => node.containerId === groupId);
+            const allChildrenMoved = childNodes.length === childCount && childNodes.every(node => node.sessionId === sessionTwoId);
+            const outboxAfter = await store.readAll('exportOutbox');
+            const childOutboxRows = outboxAfter.filter(row => row.logicalId !== groupId);
+            const groupOutbox = outboxAfter.find(row => row.logicalId === groupId) || null;
+            const groupNode = storedNodes.find(node => node.logicalId === groupId) || null;
+            const sessionOne = await repo.getSession(sessionOneId);
+            const sessionTwo = await repo.getSession(sessionTwoId);
+            await pipeline.close();
+            store.close();
+            return {
+                journalRowCount: journalRows.length,
+                journalWritesLengths,
+                maxJournalWrites,
+                firstRowHasGroupMove,
+                childCount,
+                childNodesSeen: childNodes.length,
+                allChildrenMoved,
+                childOutboxRowCount: childOutboxRows.length,
+                groupOutboxDirtyPosition: groupOutbox ? groupOutbox.dirtyPosition : null,
+                groupSessionId: groupNode ? groupNode.sessionId : null,
+                sessionTwoId,
+                sessionOneRootItemCount: sessionOne ? sessionOne.rootItemCount : null,
+                sessionOneLogicalTabCount: sessionOne ? sessionOne.logicalTabCount : null,
+                sessionTwoRootItemCount: sessionTwo ? sessionTwo.rootItemCount : null,
+                sessionTwoLogicalTabCount: sessionTwo ? sessionTwo.logicalTabCount : null
+            };
+        }""",
+        {"databaseName": database_name},
+    )
+
+
+def verify_large_group_move_flow(result):
+    assert result["journalRowCount"] >= 2, result
+    assert result["maxJournalWrites"] <= 100, result
+    assert result["firstRowHasGroupMove"] is True, result
+    assert result["childNodesSeen"] == 150, result
+    assert result["allChildrenMoved"] is True, result
+    assert result["childOutboxRowCount"] == 0, result
+    assert result["groupOutboxDirtyPosition"] is True, result
+    assert result["groupSessionId"] == result["sessionTwoId"], result
+    assert result["sessionOneRootItemCount"] == 0, result
+    assert result["sessionOneLogicalTabCount"] == 0, result
+    assert result["sessionTwoRootItemCount"] == 1, result
+    assert result["sessionTwoLogicalTabCount"] == 150, result
+
+
 def write_evidence(artifacts_dir, evidence):
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     path = artifacts_dir / "verify_logical_repository.json"
@@ -566,6 +891,9 @@ def main():
         "concurrent": f"it-logical-concurrent-{database_suffix}",
         "worker": f"it-logical-worker-{database_suffix}",
         "large": f"it-logical-large-{database_suffix}",
+        "externalFailure": f"it-logical-external-failure-{database_suffix}",
+        "importReplace": f"it-logical-import-replace-{database_suffix}",
+        "largeGroupMove": f"it-logical-large-group-move-{database_suffix}",
     }
     executable = find_chromium_executable(args.browser_executable)
     evidence = {
@@ -623,6 +951,39 @@ def main():
                     "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
                     "result": large_result,
                 }
+
+                log_start = len(page_logs)
+                flow_started = time.monotonic()
+                external_failure_result = run_external_import_failure_flow(page, database_names["externalFailure"])
+                verify_external_import_failure_flow(external_failure_result)
+                new_page_errors = [entry for entry in page_logs[log_start:] if entry.get("type") == "pageerror"]
+                assert not new_page_errors, f"Unexpected pageerror during external import failure recovery: {new_page_errors}"
+                evidence["flows"]["externalImportJournalFailureRecovery"] = {
+                    "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
+                    "result": external_failure_result,
+                }
+
+                log_start = len(page_logs)
+                flow_started = time.monotonic()
+                import_replace_result = run_import_outbox_replacement_flow(page, database_names["importReplace"])
+                verify_import_outbox_replacement_flow(import_replace_result)
+                new_page_errors = [entry for entry in page_logs[log_start:] if entry.get("type") == "pageerror"]
+                assert not new_page_errors, f"Unexpected pageerror during import outbox replacement: {new_page_errors}"
+                evidence["flows"]["importBookmarkPlanOutboxReplacement"] = {
+                    "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
+                    "result": import_replace_result,
+                }
+
+                log_start = len(page_logs)
+                flow_started = time.monotonic()
+                group_move_result = run_large_group_move_flow(page, database_names["largeGroupMove"])
+                verify_large_group_move_flow(group_move_result)
+                new_page_errors = [entry for entry in page_logs[log_start:] if entry.get("type") == "pageerror"]
+                assert not new_page_errors, f"Unexpected pageerror during large group move: {new_page_errors}"
+                evidence["flows"]["largeCrossSessionGroupMove"] = {
+                    "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
+                    "result": group_move_result,
+                }
             finally:
                 context.close()
     except Exception:
@@ -647,7 +1008,7 @@ def main():
     evidence["durationMs"] = round((time.monotonic() - started) * 1000, 2)
     evidence["status"] = "passed"
     artifact_path = write_evidence(artifacts_dir, evidence)
-    print("PASS: real Chromium LogicalRepository concurrent labels, strict journal worker termination replay, large-container bounded queries")
+    print("PASS: real Chromium LogicalRepository concurrent labels, strict journal worker termination replay, large-container bounded queries, external-import failure recovery, import outbox replacement, and chunked large group move")
     print(f"Evidence: {artifact_path}")
     print(f"Profile: {profile_dir} (cleaned={profile_cleaned}, kept={args.keep_profile})")
 

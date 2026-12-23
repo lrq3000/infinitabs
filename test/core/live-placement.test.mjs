@@ -261,6 +261,34 @@ test('unknown native group mapping falls back to session root endOfContainer wit
     assert.deepEqual(placement, { containerId: 's1', anchorLogicalId: null, relation: 'after', endOfContainer: true });
 });
 
+test('grouped target right fallback filters by same native group and target container while preserving a saved prefix', async () => {
+    const nodes = new Map([
+        ['S', { logicalId: 'S', sessionId: 's1', kind: 'tab', containerId: 'group-7', label: 10 }],
+        ['B', { logicalId: 'B', sessionId: 's1', kind: 'tab', containerId: 'group-7', label: 30 }],
+        ['stale', { logicalId: 'stale', sessionId: 's1', kind: 'tab', containerId: 's1', label: 10 }],
+        ['C', { logicalId: 'C', sessionId: 's1', kind: 'tab', containerId: 'group-8', label: 10 }]
+    ]);
+    const groups = new Map(nodes);
+    groups.set('group-7', { logicalId: 'group-7', sessionId: 's1', kind: 'group', containerId: 's1', label: 10 });
+    groups.set('group-8', { logicalId: 'group-8', sessionId: 's1', kind: 'group', containerId: 's1', label: 20 });
+    const placement = await resolveNativePlacement({
+        nativeTab: { id: 3, index: 0, groupId: 7, windowId: 1 },
+        windowTabs: [
+            { id: 3, index: 0, groupId: 7, windowId: 1 },
+            { id: 2, index: 1, groupId: 7, windowId: 1 },
+            { id: 4, index: 2, groupId: 8, windowId: 1 },
+            { id: 5, index: 3, groupId: 7, windowId: 1 }
+        ],
+        sessionId: 's1',
+        // id 2 is same-group but points at a node outside group-7; id 4 is inside group-8; only id 5 is eligible on the right.
+        liveByNativeTabId: new Map([[2, 'stale'], [4, 'C'], [5, 'B']]),
+        liveGroupLinks: new Map([['1:7', 'group-7'], ['1:8', 'group-8']]),
+        ...makeLookups(nodes, groups)
+    });
+    // Right fallback anchors before B so the saved prefix S stays before placed items inside group-7.
+    assert.deepEqual(placement, { containerId: 'group-7', anchorLogicalId: 'B', relation: 'before' });
+});
+
 test('liveGroupLinks lookup accepts object maps and nested window maps in addition to composite string keys', async () => {
     const nodes = new Map([
         ['A', { logicalId: 'A', sessionId: 's1', kind: 'tab', containerId: 'group-1', label: 10 }]

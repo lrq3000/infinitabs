@@ -73,6 +73,35 @@ const waitFor = async (condition, timeoutMs = 2000) => {
     }
 };
 
+const armTransactionGate = (driver, predicate) => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let signalEntered;
+    const entered = new Promise(resolve => { signalEntered = resolve; });
+    let triggered = false;
+    const previous = driver.beforeTransaction;
+    driver.beforeTransaction = async info => {
+        if (previous) await previous(info);
+        if (!triggered && predicate(info)) {
+            triggered = true;
+            signalEntered(info);
+            await gate;
+        }
+    };
+    return {
+        entered,
+        release,
+        get triggered() { return triggered; },
+        clear() { driver.beforeTransaction = previous; }
+    };
+};
+
+const flushMicrotasks = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+};
+
 test('CRUD keeps stable logicalId, counters, revision updates and active/session metadata', async () => {
     const events = [];
     const { repo, driver } = await createHarness();
@@ -703,8 +732,14 @@ test('importBookmarkPlan writes exact plan records in bounded batches, is restar
     assert.equal((await allOutbox(repo)).length, 0, 'import does not create outbox rows');
     assert.equal((await driver.readAll('shadowLinks')).length, 0, 'repository import never writes shadow tables');
 
+    assert.deepEqual(result.replacedLogicalIds, [], 'first import replaces no prior session nodes');
     const secondImport = await repo.importBookmarkPlan(plan);
-    assert.deepEqual(secondImport, result);
+    assert.equal(secondImport.sessionId, result.sessionId);
+    assert.equal(secondImport.nodeCount, result.nodeCount);
+    assert.deepEqual(
+        [...secondImport.replacedLogicalIds].sort(),
+        [...plan.groupNodes, ...plan.tabNodes].map(node => node.logicalId).sort()
+    );
     assert.equal((await driver.readAll('nodes')).filter(node => node.sessionId === result.sessionId).length, 6);
 
     // Large plan with a simulated partial failure between 200-record write batches; retry cleans partial rows and converges.
@@ -1003,4 +1038,685 @@ test('native placement examples integrate with repository ordering semantics', a
     assert.ok(rootOrder.indexOf(boundaryX.value.logicalId) < rootOrder.indexOf(laterSaved.value.logicalId));
     assert.equal((await repo.getNode(boundaryX.value.logicalId)).containerId, prefixSession.sessionId);
     assert.deepEqual(await orderedIds(repo, boundaryGroup.value.logicalId), [member.value.logicalId]);
+});
+
+test('C1 upsert-to-delete tombstone keeps parentBookmarkId and upserts adopt existing shadowLink bookmarkId', async () => {
+    const { repo, driver } = await createHarness({ createUuid: createUuidFactory('c1') });
+    const session = await createSessionAndFlush(repo, 'C1');
+    const tab = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://c1.test', title: 'Tab C1' });
+    await tab.materialized;
+    await driver.runTransaction(['shadowLinks', 'exportOutbox'], 'readwrite', tx => {
+        tx.put('shadowLinks', {
+            bookmarkId: 'bm-tab',
+            logicalId: tab.value.logicalId,
+            kind: 'tab',
+            baseTitle: 'Tab C1',
+            baseUrl: 'https://c1.test',
+            baseParentBookmarkId: 'bm-session',
+            lastExportedRevision: 1,
+            updatedAt: 1
+        });
+        tx.put('exportOutbox', {
+            logicalId: tab.value.logicalId,
+            seq: 5,
+            operation: 'upsert',
+            nodeKind: 'tab',
+            bookmarkId: 'bm-tab',
+            dirtyContent: true,
+            dirtyPosition: true,
+            dirtyGroupMeta: false,
+            anchorLogicalId: null,
+            positionRelation: null,
+            tombstone: null,
+            revision: 1
+        });
+    });
+    const deletion = await repo.deleteNodes([tab.value.logicalId]);
+    await deletion.materialized;
+    const tombstoneRow = await driver.read('exportOutbox', tab.value.logicalId);
+    assert.equal(tombstoneRow.operation, 'delete');
+    assert.equal(tombstoneRow.bookmarkId, 'bm-tab');
+    assert.equal(tombstoneRow.tombstone.parentBookmarkId, 'bm-session');
+    assert.equal(tombstoneRow.tombstone.title, 'Tab C1');
+    assert.equal(tombstoneRow.tombstone.url, 'https://c1.test');
+
+    const secondTab = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://c1b.test', title: 'Tab C1b' });
+    await secondTab.materialized;
+    await driver.runTransaction(['shadowLinks', 'exportOutbox'], 'readwrite', tx => {
+        tx.put('shadowLinks', {
+            bookmarkId: 'bm-tab-2',
+            logicalId: secondTab.value.logicalId,
+            kind: 'tab',
+            baseTitle: 'Tab C1b',
+            baseUrl: 'https://c1b.test',
+            baseParentBookmarkId: 'bm-session',
+            lastExportedRevision: 1,
+            updatedAt: 1
+        });
+        tx.put('exportOutbox', {
+            logicalId: secondTab.value.logicalId,
+            seq: 6,
+            operation: 'upsert',
+            nodeKind: 'tab',
+            bookmarkId: null,
+            dirtyContent: false,
+            dirtyPosition: true,
+            dirtyGroupMeta: false,
+            anchorLogicalId: null,
+            positionRelation: null,
+            tombstone: null,
+            revision: 1
+        });
+    });
+    const update = await repo.updateTabMetadata(secondTab.value.logicalId, { title: 'Tab C1b updated', url: 'https://c1b.test/new' });
+    await update.materialized;
+    const upsertRow = await driver.read('exportOutbox', secondTab.value.logicalId);
+    assert.equal(upsertRow.bookmarkId, 'bm-tab-2', 'upsert rows adopt bookmarkId from existing shadowLinks');
+});
+
+test('C2 external journal failure recovers committed cache before rejection without unhandled rejections', async () => {
+    const { repo, driver } = await createHarness({ createUuid: createUuidFactory('c2') });
+    const session = await createSessionAndFlush(repo, 'C2');
+    const tab = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://old.test', title: 'Old' });
+    await tab.materialized;
+    await repo.attachLive({ nativeTabId: 71, windowId: 1, url: 'https://old.test', title: 'Old', index: 0 }, tab.value.logicalId);
+    await flush(repo);
+    const events = [];
+    repo.onDomainEvent(event => events.push(event));
+    const unhandled = [];
+    const handler = reason => unhandled.push(reason);
+    process.on('unhandledRejection', handler);
+    try {
+        driver.failNextTransaction('injected journal failure', info => info.mode === 'readwrite' && info.storeNames.includes('opJournal'));
+        await assert.rejects(
+            () => repo.applyExternalTabMetadata(tab.value.logicalId, { title: 'New', url: 'https://new.test' }),
+            /injected journal failure/
+        );
+        const immediateNode = await repo.getNode(tab.value.logicalId);
+        assert.equal(immediateNode.title, 'Old', 'cache is recovered before the rejection reaches the caller');
+        assert.equal(immediateNode.url, 'https://old.test');
+        assert.equal((await driver.read('nodes', tab.value.logicalId)).title, 'Old');
+        assert.equal((await driver.read('liveLinks', 71)).lastPersistedTitle, 'Old');
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(unhandled.length, 0, 'unused durable barrier must never produce unhandledRejection');
+        const corrective = events.find(event => event.type === 'node-upsert'
+            && event.logicalId === tab.value.logicalId
+            && event.durabilityState === 'committed');
+        assert.ok(corrective, 'a committed corrective node-upsert event must be emitted after recovery');
+        assert.equal(corrective.revision, 1);
+        assert.equal(corrective.node.title, 'Old');
+        assert.equal(corrective.corrective, true);
+    } finally {
+        process.off('unhandledRejection', handler);
+    }
+});
+
+test('C2 multi-chunk journal failure plus later queued write reject only after recovery with no unhandled rejections', async () => {
+    const seededNodes = Array.from({ length: 120 }, (_, index) => ({
+        logicalId: `multi-node-${String(index).padStart(3, '0')}`,
+        sessionId: 'multi-session',
+        kind: 'tab',
+        containerId: 'multi-session',
+        label: (index + 1) * 1048576,
+        revision: 3,
+        url: `https://multi.test/${index}`,
+        title: `Multi ${index}`
+    }));
+    const { repo, driver } = await createHarness({
+        createUuid: createUuidFactory('multi-new'),
+        beforeInit: async d => {
+            await seedRawSession(d, {
+                sessionId: 'multi-session', name: 'Multi', createdAt: 1, updatedAt: 1, lastActiveLogicalId: null,
+                lastBoundWindowId: null, logicalTabCount: 120, rootItemCount: 120, revision: 1
+            });
+            await seedRawNodes(d, seededNodes);
+        }
+    });
+    const events = [];
+    repo.onDomainEvent(event => events.push(event));
+    const unhandled = [];
+    const handler = reason => unhandled.push(reason);
+    process.on('unhandledRejection', handler);
+    try {
+        driver.failNextTransaction('multi chunk journal failure', info => info.mode === 'readwrite' && info.storeNames.includes('opJournal'));
+        const deletionPromise = repo.deleteSession('multi-session');
+        const laterPromise = repo.createTab({
+            sessionId: 'multi-session',
+            containerId: 'multi-session',
+            url: 'https://later.test',
+            title: 'Later'
+        });
+        const [deletionError, laterError] = await Promise.all([
+            deletionPromise.then(() => null, error => error),
+            laterPromise.then(() => null, error => error)
+        ]);
+        assert.ok(deletionError instanceof Error);
+        assert.match(deletionError.message, /multi chunk journal failure/);
+        assert.ok(laterError instanceof Error, 'later queued operation must reject after terminal journal failure');
+        // Recovery has completed before either rejection surfaced.
+        assert.equal((await repo.getSession('multi-session')).name, 'Multi');
+        assert.equal((await repo.getNode(seededNodes[0].logicalId)).title, 'Multi 0');
+        assert.equal((await driver.readAll('nodes')).length, 120);
+        await flushMicrotasks();
+        assert.equal(unhandled.length, 0);
+        assert.ok(events.some(event => event.type === 'node-upsert'
+            && event.logicalId === seededNodes[0].logicalId
+            && event.durabilityState === 'committed'
+            && event.revision === 3));
+        assert.ok(events.some(event => event.type === 'session-meta'
+            && event.sessionId === 'multi-session'
+            && event.durabilityState === 'committed'));
+    } finally {
+        process.off('unhandledRejection', handler);
+    }
+});
+
+test('I1 reloadCacheFromStore waits for pending journal materialization so concurrent labels stay unique', async () => {
+    const { repo, driver } = await createHarness({ createUuid: createUuidFactory('reload') });
+    const session = await createSessionAndFlush(repo, 'Reload');
+    const gate = armTransactionGate(driver, info => info.mode === 'readwrite' && info.storeNames.includes('opJournal'));
+    try {
+        const r1 = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://r1.test', title: 'R1' });
+        await gate.entered;
+        let reloadResolved = false;
+        const reloadPromise = repo.reloadCacheFromStore().then(() => { reloadResolved = true; });
+        await new Promise(resolve => setTimeout(resolve, 10));
+        assert.equal(reloadResolved, false, 'reload must wait until pending journal writes materialize');
+        assert.equal((await repo.getNode(r1.value.logicalId)).label, r1.value.label, 'optimistic cache label remains visible while reload waits');
+        gate.release();
+        gate.clear();
+        await reloadPromise;
+        await r1.materialized;
+        const r2 = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://r2.test', title: 'R2' });
+        await r2.materialized;
+        assert.notEqual(r1.value.label, r2.value.label, 'second label must not collide with the materialized first label');
+        const stored = await driver.readAll('nodes');
+        assert.equal(stored.length, 2);
+        assert.equal(new Set(stored.map(node => node.label)).size, 2);
+    } finally {
+        gate.clear();
+    }
+});
+
+test('I2 importBookmarkPlan cleanup failure reloads committed caches for nodes and liveLinks batches', async () => {
+    const { repo, driver } = await createHarness({ createUuid: createUuidFactory('i2') });
+    const children = Array.from({ length: 250 }, (_, index) => ({
+        id: `i2-bm-${index}`,
+        title: `Imported ${index}`,
+        url: `https://imported.test/${index}`
+    }));
+    const plan = buildSessionImportPlan({ id: 'i2-root', title: 'Imported Large', children }, {
+        createUuid: createUuidFactory('replaced')
+    });
+    const sessionId = plan.sessionPlan.sessionId;
+    const firstId = plan.tabNodes[0].logicalId;
+    const lastId = plan.tabNodes[249].logicalId;
+    const unhandled = [];
+    const handler = reason => unhandled.push(reason);
+    process.on('unhandledRejection', handler);
+    try {
+        const firstImport = await repo.importBookmarkPlan(plan);
+        assert.equal(firstImport.nodeCount, 250);
+        assert.equal((await repo.getNode(firstId)).title, 'Imported 0', 'caches a node from the successful import');
+        assert.equal((await repo.getNode(lastId)).title, 'Imported 249');
+
+        driver.failNextTransaction('nodes cleanup second batch failed', info => {
+            if (info.mode !== 'readwrite' || info.storeNames.length !== 1 || info.storeNames[0] !== 'nodes') return false;
+            return info.operations.filter(operation => operation.store === 'nodes' && operation.op === 'delete').length === 50;
+        });
+        await assert.rejects(() => repo.importBookmarkPlan(plan), /nodes cleanup second batch failed/);
+        assert.equal(await repo.getSession(sessionId), null, 'session delete committed before the failed batch must be reflected after rejection');
+        assert.equal(await repo.getNode(firstId), null, 'cached node deleted in the first cleanup batch must not remain stale');
+        const remaining = (await driver.readAll('nodes')).filter(node => node.sessionId === sessionId);
+        assert.equal(remaining.length, 50);
+        const reloadedRemaining = await repo.getNode(remaining[0].logicalId);
+        assert.equal(reloadedRemaining.logicalId, remaining[0].logicalId, 'non-deleted nodes reload from committed store');
+        assert.equal(reloadedRemaining.title, remaining[0].title);
+        await flushMicrotasks();
+        assert.equal(unhandled.length, 0);
+
+        const retry = await repo.importBookmarkPlan(plan);
+        assert.equal(retry.nodeCount, 250);
+        assert.equal(retry.replacedLogicalIds.length, 50);
+
+        const liveRows = plan.tabNodes.map((node, index) => ({
+            nativeTabId: 5000 + index,
+            logicalId: node.logicalId,
+            sessionId,
+            windowId: 1,
+            nativeGroupId: -1,
+            lastKnownUrl: node.url,
+            lastKnownTitle: node.title,
+            lastKnownIndex: index,
+            lastPersistedUrl: node.url,
+            lastPersistedTitle: node.title,
+            unmountPending: false,
+            updatedAt: 1
+        }));
+        await driver.runTransaction(['liveLinks'], 'readwrite', tx => {
+            for (const link of liveRows) tx.put('liveLinks', link);
+        });
+        await repo.reloadCacheFromStore();
+        assert.equal((await repo.getNode(firstId)).title, 'Imported 0');
+        assert.equal((await repo.getLiveLinksForLogical(firstId)).length, 1);
+        assert.equal((await repo.getLiveLinksForLogical(lastId)).length, 1);
+
+        driver.failNextTransaction('liveLinks cleanup second batch failed', info => {
+            if (info.mode !== 'readwrite' || info.storeNames.length !== 1 || info.storeNames[0] !== 'liveLinks') return false;
+            return info.operations.filter(operation => operation.store === 'liveLinks' && operation.op === 'delete').length === 50;
+        });
+        await assert.rejects(() => repo.importBookmarkPlan(plan), /liveLinks cleanup second batch failed/);
+        assert.equal(await repo.getSession(sessionId), null);
+        assert.equal(await repo.getNode(firstId), null, 'all nodes deleted before liveLinks failure must not stay cached');
+        assert.deepEqual(await repo.getLiveLinksForLogical(firstId), [], 'deleted live link removed from live maps');
+        assert.equal((await repo.getLiveLinksForLogical(lastId)).length, 1, 'remaining liveLinks reloaded from committed store');
+        await flushMicrotasks();
+        assert.equal(unhandled.length, 0);
+
+        const finalRetry = await repo.importBookmarkPlan(plan);
+        assert.equal(finalRetry.nodeCount, 250);
+        assert.equal((await driver.readAll('liveLinks')).filter(link => link.sessionId === sessionId).length, 0);
+        assert.equal((await repo.getLiveLinksForLogical(lastId)).length, 0);
+    } finally {
+        process.off('unhandledRejection', handler);
+    }
+});
+
+test('I3 cold detachLive and replaceLiveLinks emit live-change with captured revision and sessionId', async () => {
+    const session = {
+        sessionId: 'cold-session', name: 'Cold', createdAt: 1, updatedAt: 1, lastActiveLogicalId: null,
+        lastBoundWindowId: null, logicalTabCount: 1, rootItemCount: 1, revision: 1
+    };
+    const coldNode = {
+        logicalId: 'cold-node', sessionId: 'cold-session', kind: 'tab', containerId: 'cold-session',
+        label: 10, revision: 7, url: 'https://cold.test', title: 'Cold node', createdAt: 1, updatedAt: 1
+    };
+    const coldLink = {
+        nativeTabId: 55,
+        logicalId: 'cold-node',
+        sessionId: 'cold-session',
+        windowId: 1,
+        nativeGroupId: -1,
+        lastKnownUrl: 'https://cold.test',
+        lastKnownTitle: 'Cold node',
+        lastKnownIndex: 0,
+        lastPersistedUrl: 'https://cold.test',
+        lastPersistedTitle: 'Cold node',
+        unmountPending: false,
+        updatedAt: 1
+    };
+    const { repo, driver } = await createHarness({
+        beforeInit: async d => {
+            await seedRawSession(d, session);
+            await seedRawNodes(d, [coldNode]);
+            await d.runTransaction(['liveLinks'], 'readwrite', tx => {
+                tx.put('liveLinks', coldLink);
+            });
+        }
+    });
+    const events = [];
+    repo.onDomainEvent(event => events.push(event));
+    // Node is intentionally uncached after init: only sessions and liveLinks are loaded eagerly.
+    const detach = await repo.detachLive(55, { expectedLogicalId: 'cold-node' });
+    await detach.materialized;
+    const detachEvent = events.find(event => event.type === 'live-change' && event.logicalId === 'cold-node');
+    assert.ok(detachEvent);
+    assert.equal(detachEvent.revision, 7);
+    assert.equal(detachEvent.sessionId, 'cold-session');
+    assert.deepEqual(detachEvent.liveTabIds, []);
+
+    await driver.runTransaction(['liveLinks'], 'readwrite', tx => {
+        tx.put('liveLinks', { ...coldLink, nativeTabId: 66 });
+    });
+    await repo.reloadCacheFromStore();
+    events.length = 0;
+    const replace = await repo.replaceLiveLinks([]);
+    await replace.materialized;
+    const replaceEvent = events.find(event => event.type === 'live-change' && event.logicalId === 'cold-node');
+    assert.ok(replaceEvent);
+    assert.equal(replaceEvent.revision, 7);
+    assert.equal(replaceEvent.sessionId, 'cold-session');
+    assert.deepEqual(replaceEvent.liveTabIds, []);
+});
+
+test('I4 cross-session group move chunks journal writes below the bound and leaves child outbox clean', async () => {
+    const childCount = 250;
+    const sessionOne = {
+        sessionId: 'move-s1', name: 'Move S1', createdAt: 1, updatedAt: 1, lastActiveLogicalId: null,
+        lastBoundWindowId: null, logicalTabCount: childCount, rootItemCount: 1, revision: 1
+    };
+    const sessionTwo = {
+        sessionId: 'move-s2', name: 'Move S2', createdAt: 1, updatedAt: 1, lastActiveLogicalId: null,
+        lastBoundWindowId: null, logicalTabCount: 0, rootItemCount: 0, revision: 1
+    };
+    const groupNode = {
+        logicalId: 'move-group', sessionId: 'move-s1', kind: 'group', containerId: 'move-s1',
+        label: 1048576, revision: 1, name: 'Move Group', color: 'blue',
+        childCount, logicalTabCount: childCount
+    };
+    const children = Array.from({ length: childCount }, (_, index) => ({
+        logicalId: `move-child-${String(index).padStart(3, '0')}`,
+        sessionId: 'move-s1',
+        kind: 'tab',
+        containerId: 'move-group',
+        label: (index + 1) * 1048576,
+        revision: 3,
+        url: `https://move.test/${index}`,
+        title: `Move child ${index}`,
+        createdAt: 1,
+        updatedAt: 1
+    }));
+    const { repo, driver } = await createHarness({
+        beforeInit: async d => {
+            await seedRawSession(d, sessionOne);
+            await seedRawSession(d, sessionTwo);
+            await seedRawNodes(d, [groupNode, ...children]);
+        }
+    });
+    const gate = armTransactionGate(driver, info =>
+        info.mode === 'readwrite'
+        && info.storeNames.includes('nodes')
+        && info.storeNames.includes('opJournal')
+        && info.storeNames.includes('meta'));
+    try {
+        const movePromise = repo.moveNodes(['move-group'], 'move-s2', { endOfContainer: true });
+        await gate.entered;
+        const journalRows = await driver.readAll('opJournal');
+        assert.ok(journalRows.length > 1, 'large descendant update must be split into multiple ordered journal rows');
+        const maxWrites = Math.max(...journalRows.map(row => row.writes.length));
+        assert.ok(maxWrites <= 100, `each journal entry must stay within the 100-write chunk bound, got ${maxWrites}`);
+        assert.ok(journalRows[0].writes.some(write => write.store === 'nodes' && write.key === 'move-group'), 'moved group write is in the first chunk');
+        const childOutboxWrites = journalRows.flatMap(row => row.writes)
+            .filter(write => write.store === 'exportOutbox' && write.key !== 'move-group');
+        assert.deepEqual(childOutboxWrites, [], 'descendant sessionId-only updates must not emit child outbox flags');
+        gate.release();
+        gate.clear();
+        const receipt = await movePromise;
+        await receipt.materialized;
+    } finally {
+        gate.clear();
+    }
+    const storedNodes = await driver.readAll('nodes');
+    const storedGroup = storedNodes.find(node => node.logicalId === 'move-group');
+    assert.equal(storedGroup.sessionId, 'move-s2');
+    assert.equal(storedGroup.revision, 2);
+    assert.equal(storedGroup.childCount, childCount);
+    for (const child of children) {
+        const stored = storedNodes.find(node => node.logicalId === child.logicalId);
+        assert.equal(stored.sessionId, 'move-s2');
+        assert.equal(stored.revision, 3, 'descendant internal session update keeps its domain revision');
+    }
+    assert.equal((await repo.getNode('move-child-249')).sessionId, 'move-s2');
+    const outbox = await driver.readAll('exportOutbox');
+    assert.deepEqual(outbox.map(row => row.logicalId), ['move-group']);
+    assert.equal(outbox[0].dirtyPosition, true);
+    const movedFrom = await repo.getSession('move-s1');
+    const movedTo = await repo.getSession('move-s2');
+    assert.equal(movedFrom.rootItemCount, 0);
+    assert.equal(movedFrom.logicalTabCount, 0);
+    assert.equal(movedTo.rootItemCount, 1);
+    assert.equal(movedTo.logicalTabCount, childCount);
+});
+
+test('M1 UUID collision guard retries existing IDs and fails explicitly after ten collisions without writing', async () => {
+    const seededSession = {
+        sessionId: 'fixed-session', name: 'Seed', createdAt: 1, updatedAt: 1, lastActiveLogicalId: null,
+        lastBoundWindowId: null, logicalTabCount: 1, rootItemCount: 1, revision: 1
+    };
+    const seededNode = {
+        logicalId: 'fixed-node', sessionId: 'fixed-session', kind: 'tab', containerId: 'fixed-session',
+        label: 1048576, revision: 1, url: 'https://fixed.test', title: 'Original fixed title', createdAt: 1, updatedAt: 1
+    };
+    const seed = async d => {
+        await seedRawSession(d, seededSession);
+        await seedRawNodes(d, [seededNode]);
+    };
+    const queue = ['fixed-node', 'fresh-node'];
+    const { repo } = await createHarness({
+        createUuid: () => (queue.length > 0 ? queue.shift() : 'unexpected-extra-id'),
+        beforeInit: seed
+    });
+    const created = await repo.createTab({
+        sessionId: 'fixed-session',
+        containerId: 'fixed-session',
+        url: 'https://fresh.test',
+        title: 'Fresh tab'
+    });
+    await created.materialized;
+    assert.equal(created.value.logicalId, 'fresh-node', 'colliding UUID must be retried before creating');
+    const original = await repo.getNode('fixed-node');
+    assert.equal(original.title, 'Original fixed title');
+    assert.equal(original.revision, 1);
+    assert.equal((await repo.getNode('fresh-node')).title, 'Fresh tab');
+
+    const sessionQueue = ['fixed-session', 'fresh-session'];
+    const { repo: sessionRepo } = await createHarness({
+        createUuid: () => (sessionQueue.length > 0 ? sessionQueue.shift() : 'unexpected-extra-session'),
+        beforeInit: seed
+    });
+    const createdSession = await sessionRepo.createSession({ name: 'Fresh session' });
+    await createdSession.materialized;
+    assert.equal(createdSession.value.sessionId, 'fresh-session');
+    assert.equal((await sessionRepo.getSession('fixed-session')).name, 'Seed');
+
+    let collisionAttempts = 0;
+    const { repo: stuckRepo, driver: stuckDriver, pipeline: stuckPipeline } = await createHarness({
+        createUuid: () => {
+            collisionAttempts += 1;
+            return 'fixed-node';
+        },
+        beforeInit: seed
+    });
+    await assert.rejects(
+        () => stuckRepo.createTab({
+            sessionId: 'fixed-session',
+            containerId: 'fixed-session',
+            url: 'https://never.test',
+            title: 'Never written'
+        }),
+        /collision/i
+    );
+    assert.equal(collisionAttempts, 10, 'UUID generation retries must be bounded to ten attempts');
+    assert.equal((await stuckDriver.readAll('nodes')).length, 1);
+    assert.equal((await stuckDriver.read('nodes', 'fixed-node')).title, 'Original fixed title');
+    assert.equal(await stuckDriver.read('exportOutbox', 'fixed-node'), undefined);
+    assert.equal(stuckPipeline.getPendingCount(), 0);
+    assert.equal(stuckPipeline.getHealth().terminalError, null);
+});
+
+test('M2 live map getters expose dynamic read-only views that reject mutation and feed live placement', async () => {
+    const { repo } = await createHarness({ createUuid: createUuidFactory('m2') });
+    const session = await createSessionAndFlush(repo, 'LiveViews');
+    const tabA = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://m2a.test', title: 'A' });
+    await tabA.materialized;
+    const tabB = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://m2b.test', title: 'B' });
+    await tabB.materialized;
+
+    const nativeView = repo.liveByNativeTabId;
+    const logicalView = repo.liveByLogicalId;
+    assert.ok(nativeView instanceof Map, 'live native view remains usable by live placement Map detection');
+    assert.throws(() => nativeView.set(5, 'hijack'), TypeError);
+    assert.throws(() => nativeView.delete(5), TypeError);
+    assert.throws(() => nativeView.clear(), TypeError);
+    assert.throws(() => logicalView.set('hijack', new Set()), TypeError);
+    assert.throws(() => logicalView.delete(tabA.value.logicalId), TypeError);
+    assert.throws(() => logicalView.clear(), TypeError);
+
+    const attachA = await repo.attachLive({ nativeTabId: 5, windowId: 1, url: 'https://m2a.test', title: 'A', index: 0 }, tabA.value.logicalId);
+    await attachA.materialized;
+    assert.equal(nativeView.get(5), tabA.value.logicalId, 'previously captured view reflects later internal mutations');
+    assert.equal(nativeView.size, 1);
+    assert.deepEqual([...nativeView.keys()], [5]);
+    assert.deepEqual([...nativeView.values()], [tabA.value.logicalId]);
+    assert.deepEqual([...nativeView.entries()], [[5, tabA.value.logicalId]]);
+    assert.deepEqual([...nativeView], [[5, tabA.value.logicalId]]);
+    const forEachRows = [];
+    nativeView.forEach((value, key, map) => forEachRows.push([key, value, map === nativeView]));
+    assert.deepEqual(forEachRows, [[5, tabA.value.logicalId, true]]);
+    assert.equal(nativeView.has(5), true);
+    const logicalSet = logicalView.get(tabA.value.logicalId);
+    assert.ok(logicalSet instanceof Set);
+    assert.equal(logicalSet.has(5), true);
+    assert.equal(logicalSet.size, 1);
+    assert.throws(() => logicalSet.add(99), TypeError);
+    assert.throws(() => logicalSet.delete(5), TypeError);
+    assert.throws(() => logicalSet.clear(), TypeError);
+    assert.equal(logicalView.has(tabA.value.logicalId), true);
+
+    const attachB = await repo.attachLive({ nativeTabId: 6, windowId: 1, url: 'https://m2b.test', title: 'B', index: 1 }, tabB.value.logicalId);
+    await attachB.materialized;
+    const placement = await resolveNativePlacement({
+        nativeTab: { id: 7, index: 2, groupId: -1, windowId: 1 },
+        windowTabs: [
+            { id: 6, index: 1, groupId: -1, windowId: 1 },
+            { id: 7, index: 2, groupId: -1, windowId: 1 }
+        ],
+        sessionId: session.sessionId,
+        getNode: id => repo.getNode(id),
+        getGroupNode: id => repo.getNode(id),
+        liveByNativeTabId: repo.liveByNativeTabId,
+        liveGroupLinks: new Map()
+    });
+    assert.deepEqual(placement, { containerId: session.sessionId, anchorLogicalId: tabB.value.logicalId, relation: 'after' });
+
+    const detachB = await repo.detachLive(6);
+    await detachB.materialized;
+    assert.equal(nativeView.has(6), false, 'dynamic view drops removed live mappings');
+    assert.equal(logicalView.has(tabB.value.logicalId), false);
+});
+
+test('native group link convenience upserts, reads and deletes through pipeline write sets', async () => {
+    const { repo, driver } = await createHarness({ createUuid: createUuidFactory('ngl') });
+    const first = await repo.upsertNativeGroupLink({
+        windowId: 1,
+        nativeGroupId: 7,
+        sessionId: 'session-a',
+        logicalGroupId: 'group-a',
+        updatedAt: 111
+    });
+    assert.ok(first.seq > 0);
+    await first.materialized;
+    await repo.upsertNativeGroupLink({
+        windowId: 1,
+        nativeGroupId: 3,
+        sessionId: 'session-a',
+        logicalGroupId: 'group-b',
+        updatedAt: 222
+    });
+    await repo.upsertNativeGroupLink({
+        windowId: 2,
+        nativeGroupId: 9,
+        sessionId: 'session-b',
+        logicalGroupId: 'group-c',
+        updatedAt: 333
+    });
+    const windowOneLinks = await repo.getNativeGroupLinks(1);
+    assert.deepEqual(windowOneLinks.map(link => link.nativeGroupId), [3, 7]);
+    assert.equal(windowOneLinks[1].logicalGroupId, 'group-a');
+    assert.equal((await repo.getNativeGroupLinks(2)).length, 1);
+    assert.equal((await driver.read('nativeGroupLinks', [1, 7])).logicalGroupId, 'group-a');
+
+    const deletion = await repo.deleteNativeGroupLink(1, 7);
+    await deletion.materialized;
+    assert.equal(await driver.read('nativeGroupLinks', [1, 7]), undefined);
+    assert.deepEqual((await repo.getNativeGroupLinks(1)).map(link => link.nativeGroupId), [3]);
+    const missingDeletion = await repo.deleteNativeGroupLink(1, 7);
+    await missingDeletion.materialized;
+    assert.equal(missingDeletion.seq, 0);
+});
+
+test('LogicalRepository.runExclusive drains prior writes, pauses materialization, and serializes later mutations', async () => {
+    const { repo, driver, pipeline } = await createHarness({ createUuid: createUuidFactory('ex') });
+    const session = await createSessionAndFlush(repo, 'Exclusive');
+    const tab = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://old-ex.test', title: 'OldEx' });
+    await tab.materialized;
+    const pendingUpdate = await repo.updateTabMetadata(tab.value.logicalId, {
+        url: 'https://pending-ex.test',
+        title: 'PendingEx'
+    });
+    let releaseFn;
+    const fnGate = new Promise(resolve => { releaseFn = resolve; });
+    let enteredFn;
+    const entered = new Promise(resolve => { enteredFn = resolve; });
+    let observed = null;
+    const exclusivePromise = repo.runExclusive(async () => {
+        const committed = await repo.store.read('nodes', tab.value.logicalId);
+        const outbox = await repo.store.read('exportOutbox', tab.value.logicalId);
+        observed = { title: committed.title, outboxSeq: outbox.seq };
+        enteredFn();
+        await fnGate;
+        return 'exclusive-repo-done';
+    });
+    await entered;
+    assert.equal(observed.title, 'PendingEx', 'prior accepted journal write materializes before the exclusive callback starts');
+    assert.ok(observed.outboxSeq > 0);
+    let laterResolved = false;
+    const laterPromise = repo.createTab({
+        sessionId: session.sessionId,
+        containerId: session.sessionId,
+        url: 'https://later-ex.test',
+        title: 'LaterEx'
+    }).then(receipt => {
+        laterResolved = true;
+        return receipt;
+    });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(laterResolved, false, 'later repository mutation waits while the exclusive callback runs');
+    assert.equal((await driver.readAll('nodes')).length, 1, 'no repository journal/materialization interleaves during the exclusive callback');
+    releaseFn();
+    assert.equal(await exclusivePromise, 'exclusive-repo-done');
+    const later = await laterPromise;
+    await later.materialized;
+    await pendingUpdate.materialized;
+    assert.equal((await repo.getNode(later.value.logicalId)).title, 'LaterEx');
+    assert.equal((await repo.getNode(tab.value.logicalId)).title, 'PendingEx');
+
+    await assert.rejects(
+        () => repo.runExclusive(async () => { throw new Error('repo exclusive failure'); }),
+        /repo exclusive failure/
+    );
+    assert.equal(pipeline.getHealth().terminalError, null);
+    const afterFailure = await repo.createTab({
+        sessionId: session.sessionId,
+        containerId: session.sessionId,
+        url: 'https://after-ex.test',
+        title: 'AfterEx'
+    });
+    await afterFailure.materialized;
+    assert.equal((await repo.getNode(afterFailure.value.logicalId)).title, 'AfterEx');
+});
+
+test('getNodesByIds enforces the 500-id bound, omits missing ids and preserves duplicates in input order', async () => {
+    const { repo } = await createHarness({ createUuid: createUuidFactory('many') });
+    const session = await createSessionAndFlush(repo, 'ManyIds');
+    const tabA = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://a.test', title: 'A' });
+    await tabA.materialized;
+    const tabB = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://b.test', title: 'B' });
+    await tabB.materialized;
+    const tabC = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://c.test', title: 'C' });
+    await tabC.materialized;
+    await assert.rejects(
+        () => repo.getNodesByIds(Array.from({ length: 501 }, (_, index) => `over-${index}`)),
+        RangeError
+    );
+    const result = await repo.getNodesByIds([
+        tabC.value.logicalId,
+        'missing-id',
+        tabA.value.logicalId,
+        tabC.value.logicalId,
+        tabB.value.logicalId,
+        tabA.value.logicalId
+    ]);
+    assert.deepEqual(result.map(node => node.logicalId), [
+        tabC.value.logicalId,
+        tabA.value.logicalId,
+        tabC.value.logicalId,
+        tabB.value.logicalId,
+        tabA.value.logicalId
+    ]);
+    const exactBound = Array.from({ length: 500 }, (_, index) => `missing-${index}`);
+    exactBound[499] = tabB.value.logicalId;
+    assert.deepEqual((await repo.getNodesByIds(exactBound)).map(node => node.logicalId), [tabB.value.logicalId]);
+    await assert.rejects(() => repo.getNodesByIds('not-an-array'), TypeError);
+    await assert.rejects(() => repo.getNodesByIds(['']), TypeError);
 });
