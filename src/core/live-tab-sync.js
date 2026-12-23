@@ -12,6 +12,10 @@ const extensionInternalUrlPattern = /^chrome-extension:\/\/[^/]+\/(?:mru|bridge)
 // unresolved past the short mountTokenTimeoutMs wait. Reaching the cap treats the tab as an ordinary user tab.
 const deferredMountHardCapMs = 30000;
 
+// Upper bound on the number of native tab ids passed to repository.clearUnmountPending in one mutation
+// transaction. Large startup recoveries issue sequential bounded chunks instead of one unbounded write set.
+const clearUnmountPendingBatchSize = 500;
+
 const getTabUrl = tab => {
     if (tab && typeof tab.pendingUrl === 'string' && tab.pendingUrl.length > 0) return tab.pendingUrl;
     if (tab && typeof tab.url === 'string') return tab.url;
@@ -1042,14 +1046,18 @@ export class LiveTabSync {
                 // Open or uncertain native tab: keep the live link attached.
                 return { ok: false, reason: located.exists === true ? 'native-open' : 'uncertain', nativeTabId, logicalId: expectedLogicalId };
             }
-            // Re-check ownership after the await so a replacement mount/link is never detached.
-            const mappedAfter = this.repository.liveByNativeTabId.get(nativeTabId);
-            if (mappedAfter === undefined) {
-                return { ok: true, detached: false, reason: 'no-link', nativeTabId, logicalId: expectedLogicalId };
-            }
-            if (expectedLogicalId !== null && mappedAfter !== expectedLogicalId) {
-                return { ok: false, reason: 'not-owner', nativeTabId, logicalId: expectedLogicalId, mappedLogicalId: mappedAfter };
-            }
+        }
+        // Enforce exact ownership immediately before every detach, regardless of requireNativeAbsent: an optional
+        // absence await may have allowed another logical record to attach to this same native id, and an onRemoved
+        // caller passes requireNativeAbsent:false (Chrome's removal event is authoritative), so the ownership check
+        // must never be conditional on the liveness branch. detachLive repeats the check atomically under the
+        // repository mutation lock for real repositories.
+        const mappedBeforeDetach = this.repository.liveByNativeTabId.get(nativeTabId);
+        if (mappedBeforeDetach === undefined) {
+            return { ok: true, detached: false, reason: 'no-link', nativeTabId, logicalId: expectedLogicalId };
+        }
+        if (expectedLogicalId !== null && mappedBeforeDetach !== expectedLogicalId) {
+            return { ok: false, reason: 'not-owner', nativeTabId, logicalId: expectedLogicalId, mappedLogicalId: mappedBeforeDetach };
         }
         try {
             const detachReceipt = expectedLogicalId !== null
@@ -1925,7 +1933,10 @@ export class LiveTabSync {
         const lastSnapshot = this.lastNativeSnapshots.get(tabId) ?? null;
         void (async () => {
             try {
-                if (!(await this.#confirmTabGone(tabId, removeInfo.windowId))) return;
+                // tabs.onRemoved(tabId) is Chrome's authoritative removal notification for this native tab (W4b).
+                // Do not gate the detach on a fresh tabs.get/query confirmation: those reads can transiently still
+                // report the tab while the removal event is being delivered, which would otherwise leave a dangling
+                // live link forever. Programmatic unmount closes were already skipped above through closingTabIds.
                 // Unexpected native close: commit the last-known snapshot metadata checkpoint before detaching the
                 // live link so the logical record keeps the most recent observed URL/title (still no bookmark calls).
                 if (lastSnapshot) {
@@ -1941,8 +1952,14 @@ export class LiveTabSync {
                         }
                     }
                 }
-                // Guarded detach re-confirms native absence and exact logical ownership before detaching.
-                const detachResult = await this.#guardedDetachLive(tabId, { expectedLogicalId: mappedLogicalId });
+                // Guarded detach with requireNativeAbsent:false trusts the authoritative onRemoved event, while its
+                // exact expectedLogicalId ownership check (and detachLive's atomic expectedLogicalId check) ensures
+                // that if another logical record has replaced the mapping during the metadata await above, that new
+                // link is never detached by this stale close handler.
+                const detachResult = await this.#guardedDetachLive(tabId, {
+                    expectedLogicalId: mappedLogicalId,
+                    requireNativeAbsent: false
+                });
                 if (!detachResult.ok && detachResult.reason === 'error') {
                     console.warn('[LiveTabSync] failed to detach closed native tab', tabId, detachResult.error);
                 }
@@ -2261,34 +2278,97 @@ export class LiveTabSync {
     }
 
     /**
+     * Resolves the current owner logical id of a live link for one native tab id without reusing any table-wide
+     * pre-await snapshot. The repository's small liveByNativeTabId map view is O(1) and authoritative when present;
+     * otherwise a fresh single-row store read immediately before this row's write is used. Returns null when no live
+     * link currently exists (or a single-row read fails) so callers skip rather than recreate a detached link.
+     */
+    async #resolveCurrentLiveLinkOwner(nativeTabId) {
+        const mapView = this.repository.liveByNativeTabId;
+        if (mapView && typeof mapView.get === 'function') {
+            const mapped = mapView.get(nativeTabId);
+            return typeof mapped === 'string' && mapped.length > 0 ? mapped : null;
+        }
+        const store = this.repository.store;
+        if (store && typeof store.read === 'function') {
+            try {
+                const row = await store.read('liveLinks', nativeTabId);
+                const record = Array.isArray(row) ? row[0] : row;
+                return typeof record?.logicalId === 'string' && record.logicalId.length > 0 ? record.logicalId : null;
+            } catch {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Clears the replayable unmountPending flag for explicit open native tab ids. Prefers
-     * repository.clearUnmountPending(nativeTabIds: number[]): Promise<MutationReceipt> (resolves after materialized)
-     * when provided; otherwise falls back to replaceLiveLinks while preserving every unrelated live link field.
-     * Only rows currently marked unmountPending:true are rewritten in the fallback to avoid needless writes.
+     * repository.clearUnmountPending(nativeTabIds: number[]): Promise<MutationReceipt> (runs inside the repository
+     * mutation lock, reads each row's current state and only flips unmountPending on matching existing rows) when
+     * provided, issuing sequential bounded chunks of at most clearUnmountPendingBatchSize ids. Otherwise it falls
+     * back to per-row updates through attachLive on freshly re-resolved owner rows. It NEVER rewrites the whole
+     * liveLinks table (no replaceLiveLinks): W8 showed that a pre-await replaceLiveLinks snapshot resurrects a
+     * concurrently closed tab's link and drops a concurrently attached open tab's link, creating duplicate logical
+     * nodes on the next sync. The fallback also skips rows whose owner vanished, whose native tab is no longer
+     * confirmed alive, or whose mapping is actively closing, so clearing never resurrects a closed tab's link.
      */
     async #clearUnmountPendingFlags(nativeTabIds, context = 'live tabs') {
         if (!Array.isArray(nativeTabIds) || nativeTabIds.length === 0) return;
-        try {
-            if (typeof this.repository.clearUnmountPending === 'function') {
-                const receipt = await this.repository.clearUnmountPending(nativeTabIds);
-                if (receipt?.materialized) await receipt.materialized;
-                return;
+        // Deduplicate and validate target ids once so every chunk or per-row update addresses each row at most once.
+        const targetIds = [];
+        const seen = new Set();
+        for (const nativeTabId of nativeTabIds) {
+            if (!Number.isInteger(nativeTabId) || seen.has(nativeTabId)) continue;
+            seen.add(nativeTabId);
+            targetIds.push(nativeTabId);
+        }
+        if (targetIds.length === 0) return;
+        if (typeof this.repository.clearUnmountPending === 'function') {
+            for (let offset = 0; offset < targetIds.length; offset += clearUnmountPendingBatchSize) {
+                const chunk = targetIds.slice(offset, offset + clearUnmountPendingBatchSize);
+                try {
+                    const receipt = await this.repository.clearUnmountPending(chunk);
+                    // The integration repository returns a MutationReceipt object (never a bare promise), possibly with
+                    // both durable and materialized promises; awaiting materialized via the optional guard handles both
+                    // the receipt shape and mocks that return undefined.
+                    if (receipt?.materialized) await receipt.materialized;
+                } catch (error) {
+                    // Isolate per-chunk failures so one failed chunk cannot prevent clearing the remaining chunks.
+                    console.warn(`[LiveTabSync] failed to clear unmountPending for ${context}`, error);
+                }
             }
-            if (typeof this.repository.replaceLiveLinks === 'function' && typeof this.repository.store?.readAll === 'function') {
-                const rows = await this.repository.store.readAll('liveLinks');
-                const target = new Set(nativeTabIds);
-                let changed = false;
-                const updated = (Array.isArray(rows) ? rows : []).map(row => {
-                    if (!target.has(row.nativeTabId) || row.unmountPending !== true) return row;
-                    changed = true;
-                    return { ...row, unmountPending: false };
+            return;
+        }
+        if (typeof this.repository.attachLive !== 'function') return;
+        // Fallback for repositories lacking clearUnmountPending: strictly per-row, never a whole-table write. Each
+        // iteration resolves its owner and native tab alive state immediately before that row's attachLive, so all
+        // await pauses between rows observe concurrent detachLive/attachLive commits made meanwhile.
+        for (const nativeTabId of targetIds) {
+            try {
+                const logicalId = await this.#resolveCurrentLiveLinkOwner(nativeTabId);
+                if (!logicalId) continue;
+                // Never clear the replayable flag while an unmountLogicalIds call is actively closing/unmounting.
+                if (this.#isMappingClosing(nativeTabId, [logicalId])) continue;
+                // Only an open native tab may have its surviving-link flag cleared; confirmed absence must not be
+                // written back through attachLive (that would resurrect a link for a closed tab).
+                const located = await this.#locateNativeTab(nativeTabId);
+                if (located.exists !== true || !located.tab) continue;
+                // Re-check lifecycle and ownership after the liveness await immediately before the per-row write.
+                if (this.#isMappingClosing(nativeTabId, [logicalId])) continue;
+                const currentOwner = await this.#resolveCurrentLiveLinkOwner(nativeTabId);
+                if (currentOwner !== logicalId) continue;
+                // attachLive rewrites only this single nativeTabId row (third options argument requests
+                // unmountPending:false on the integration repository; legacy two-argument implementations already
+                // write unmountPending:false for this row and harmlessly ignore the extra argument).
+                const attachReceipt = await this.repository.attachLive(this.#nativeSnapshot(located.tab), logicalId, {
+                    unmountPending: false
                 });
-                if (!changed) return;
-                const receipt = await this.repository.replaceLiveLinks(updated);
-                if (receipt?.materialized) await receipt.materialized;
+                if (attachReceipt?.materialized) await attachReceipt.materialized;
+            } catch (error) {
+                // Per-row error isolation: one failed row must not abort clearing the remaining target rows.
+                console.warn(`[LiveTabSync] failed to clear unmountPending for ${context}`, error);
             }
-        } catch (error) {
-            console.warn(`[LiveTabSync] failed to clear unmountPending for ${context}`, error);
         }
     }
 
