@@ -105,7 +105,6 @@ export class LiveTabSync {
         this.repository = repository;
         this.getWindowSession = getWindowSession;
         this.customInternalTabPredicate = typeof isInternalTab === 'function' && isInternalTab !== defaultIsInternalTab ? isInternalTab : null;
-        this.isInternalTab = this.customInternalTabPredicate ?? (tab => defaultIsInternalTab(tab, chrome));
         this.liveGroupLinks = liveGroupLinks instanceof Map ? liveGroupLinks : new Map(Object.entries(liveGroupLinks ?? {}));
         this.clock = typeof clock === 'function' ? clock : () => Date.now();
         this.sessionService = sessionService;
@@ -148,6 +147,30 @@ export class LiveTabSync {
 
     setSessionService(sessionService) {
         this.sessionService = sessionService ?? null;
+    }
+
+    /**
+     * Public internal-tab classifier delegating to the same private logic used by every listener and sync path,
+     * including protected native tab IDs (checked before includeBridge/exclude predicates) and the configured
+     * custom predicate. Exposed as a prototype method so no constructor property shadows this shared logic.
+     */
+    isInternalTab(tab, options = {}) {
+        return this.#isInternalTab(tab, options);
+    }
+
+    /**
+     * Awaits the journal durability barrier when present (the handoff contract for strict checkpoints), falling back
+     * to materialization only for legacy receipt shapes that do not expose durable.
+     */
+    async #awaitReceiptDurable(receipt) {
+        if (!receipt) return;
+        if (receipt.durable && typeof receipt.durable.then === 'function') {
+            await receipt.durable;
+            return;
+        }
+        if (receipt.materialized && typeof receipt.materialized.then === 'function') {
+            await receipt.materialized;
+        }
     }
 
     getOwnership() {
@@ -1430,10 +1453,31 @@ export class LiveTabSync {
                 const title = typeof primary.tab.title === 'string' && primary.tab.title.length > 0
                     ? primary.tab.title
                     : (node?.title ?? primary.link.lastKnownTitle ?? '');
-                // Durable pre-unmount barrier: awaiting full materialization (stronger than journal-only durable)
-                // guarantees the logical node's final URL/title are committed before tabs.remove runs; no bookmark API is called.
-                const metadataReceipt = await this.repository.updateTabMetadata(logicalId, { url, title });
-                if (metadataReceipt?.materialized) await metadataReceipt.materialized;
+                const metadata = { url, title };
+                const linksForLogical = orderedLinks.map(link => ({ nativeTabId: link.nativeTabId, logicalId }));
+                // Strict journal-first unmount checkpoint (handoff Section 9): a strict journal commit makes the latest
+                // metadata and unmountPending:true on liveLinks replayable on crash if the worker dies before
+                // materialization or after tabs.remove, so awaiting receipt.durable (not receipt.materialized) is the
+                // correct pre-unmount barrier. No bookmark API is called here.
+                if (typeof this.repository.commitLiveMetadataCheckpoint === 'function') {
+                    // Repository contract (integration lane):
+                    // commitLiveMetadataCheckpoint(links: Array<{nativeTabId:number, logicalId:string}>, {url, title}):
+                    // Promise<MutationReceipt> resolving durable after one strict journal write set containing the node,
+                    // coalesced outbox update, and unmountPending:true on each supplied liveLinks row.
+                    const checkpointReceipt = await this.repository.commitLiveMetadataCheckpoint(linksForLogical, metadata);
+                    await this.#awaitReceiptDurable(checkpointReceipt);
+                } else if (this.repository.supportsStrictUnmountCheckpoint === true) {
+                    // Boolean capability flag documented for the integration lane: when true, updateTabMetadata accepts
+                    // an optional third options object { strict: true, unmountPending: true } and commits one strict
+                    // journal write set whose receipt.durable resolves after the strict journal commit.
+                    const metadataReceipt = await this.repository.updateTabMetadata(logicalId, metadata, { strict: true, unmountPending: true });
+                    await this.#awaitReceiptDurable(metadataReceipt);
+                } else {
+                    // Fallback for repositories without the strict checkpoint extension yet: still await journal durable
+                    // rather than full materialization when the receipt exposes it.
+                    const metadataReceipt = await this.repository.updateTabMetadata(logicalId, metadata);
+                    await this.#awaitReceiptDurable(metadataReceipt);
+                }
             }
             const removedTabIds = [];
             let removeFailed = false;
@@ -1517,6 +1561,45 @@ export class LiveTabSync {
             }
         }
         return { unmountedIds, failedIds };
+    }
+
+    /**
+     * Clears unmountPending flags for persisted live links whose native tab survived an interrupted unmount.
+     * Prefers repository.clearUnmountPending(nativeTabIds: number[]): Promise<MutationReceipt> (resolves after
+     * materialized) when provided by the repository; otherwise falls back to replaceLiveLinks while preserving every
+     * unrelated live link field.
+     */
+    async #clearUnmountPendingForSurvivingTabs(links, openNativeIds) {
+        const pendingNativeIds = new Set();
+        for (const link of links) {
+            if (!link || link.unmountPending !== true || !Number.isInteger(link.nativeTabId)) continue;
+            if (openNativeIds) {
+                if (openNativeIds.has(link.nativeTabId)) pendingNativeIds.add(link.nativeTabId);
+            } else {
+                const located = await this.#locateNativeTab(link.nativeTabId);
+                if (located.exists === true) pendingNativeIds.add(link.nativeTabId);
+            }
+        }
+        if (pendingNativeIds.size === 0) return;
+        const nativeTabIds = [...pendingNativeIds];
+        try {
+            if (typeof this.repository.clearUnmountPending === 'function') {
+                const receipt = await this.repository.clearUnmountPending(nativeTabIds);
+                if (receipt?.materialized) await receipt.materialized;
+                return;
+            }
+            if (typeof this.repository.replaceLiveLinks === 'function' && typeof this.repository.store?.readAll === 'function') {
+                const rows = await this.repository.store.readAll('liveLinks');
+                const target = new Set(nativeTabIds);
+                const updated = (Array.isArray(rows) ? rows : []).map(row => (
+                    target.has(row.nativeTabId) ? { ...row, unmountPending: false } : row
+                ));
+                const receipt = await this.repository.replaceLiveLinks(updated);
+                if (receipt?.materialized) await receipt.materialized;
+            }
+        } catch (error) {
+            console.warn('[LiveTabSync] failed to clear unmountPending for surviving live tabs', error);
+        }
     }
 
     async #ensureSyncGroupMappingForMatchedTab(tab, sessionId, node) {
@@ -1725,6 +1808,9 @@ export class LiveTabSync {
         for (const link of Array.isArray(windowLinks) ? windowLinks : []) {
             if (link && Number.isInteger(link.nativeTabId)) sessionLinkMap.set(link.nativeTabId, link);
         }
+        // Startup/restart reconciliation: an interrupted unmount leaves unmountPending:true on live links whose
+        // native tab may still exist; clear the flag and keep the link attached instead of dropping the logical record.
+        await this.#clearUnmountPendingForSurvivingTabs([...sessionLinkMap.values()], allOpenNativeIds);
         const currentNativeIds = new Set(orderedTabs.map(tab => tab.id));
         const candidateLinks = [];
         for (const link of sessionLinkMap.values()) {

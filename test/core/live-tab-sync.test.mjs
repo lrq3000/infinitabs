@@ -653,9 +653,9 @@ test('double concurrent focusOrMountLogicalTab mounts one native tab, focuses ex
     assert.equal((await repository.getNode(saved.logicalId)).url, 'https://saved.test/page');
 });
 
-test('unmountLogicalIds materializes latest URL/title before tabs.remove, keeps the logical node, and detaches live link after close', async () => {
+test('unmountLogicalIds awaits journal durable before tabs.remove, keeps the logical node, and detaches live link after close', async () => {
     const harness = await createSyncHarness();
-    const { mock, liveTabSync, repository, sessionId } = harness;
+    const { mock, liveTabSync, repository } = harness;
     liveTabSync.start();
     const tab = mock.seedTab({ windowId: 1, url: 'https://initial.test/', title: 'Initial' });
     mock.emitCreated(tab.id);
@@ -670,8 +670,8 @@ test('unmountLogicalIds materializes latest URL/title before tabs.remove, keeps 
     const originalUpdate = repository.updateTabMetadata.bind(repository);
     repository.updateTabMetadata = async (targetLogicalId, patch) => {
         const receipt = await originalUpdate(targetLogicalId, patch);
-        const materialized = receipt.materialized.then(() => { order.push('metadata-materialized'); });
-        return { ...receipt, materialized };
+        const durable = receipt.durable.then(() => { order.push('metadata-durable'); });
+        return { ...receipt, durable };
     };
     const originalRemove = mock.tabs.remove;
     mock.tabs.remove = async ids => {
@@ -681,9 +681,9 @@ test('unmountLogicalIds materializes latest URL/title before tabs.remove, keeps 
 
     const result = await liveTabSync.unmountLogicalIds([logicalId]);
     assert.deepEqual(result, { unmountedIds: [logicalId], failedIds: [] });
-    assert.ok(order.includes('metadata-materialized'));
+    assert.ok(order.includes('metadata-durable'));
     assert.ok(order.includes('tabs.remove'));
-    assert.ok(order.indexOf('metadata-materialized') < order.indexOf('tabs.remove'), `expected materialization before remove, got ${order.join(' -> ')}`);
+    assert.ok(order.indexOf('metadata-durable') < order.indexOf('tabs.remove'), `expected journal durable before remove, got ${order.join(' -> ')}`);
     const nodes = await harness.readNodes();
     const links = await harness.readLiveLinks();
     assert.equal(nodes.length, 1, 'logical node must remain after unmount');
@@ -693,6 +693,203 @@ test('unmountLogicalIds materializes latest URL/title before tabs.remove, keeps 
     assert.equal((await repository.getNode(logicalId)).url, 'https://final.test/page');
     assert.equal(links.length, 0, 'live link must be detached after confirmed native close');
     assert.equal((await mock.tabs.query({ windowId: 1 })).length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Review finding I3: strict unmount checkpoint, unmountPending, startup clearing
+// ---------------------------------------------------------------------------
+
+test('unmount uses commitLiveMetadataCheckpoint strict durable with unmountPending before closing native tabs', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, url: 'https://strict-initial.test/', title: 'Strict initial' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'tab imported before strict unmount');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    mock.setTabSilently(tab.id, { url: 'https://strict-final.test/page', title: 'Strict final' });
+
+    const order = [];
+    const checkpointCalls = [];
+    let releaseMaterialized;
+    const materializedGate = new Promise(resolve => { releaseMaterialized = resolve; });
+    repository.commitLiveMetadataCheckpoint = async (links, metadata) => {
+        checkpointCalls.push({ links, metadata });
+        order.push('checkpoint-called');
+        const nodeReceipt = await repository.updateTabMetadata(logicalId, metadata);
+        // Simulate the repository helper marking liveLinks unmountPending:true in the same strict write set.
+        const rows = await repository.store.readAll('liveLinks');
+        const marked = rows.map(row => row.nativeTabId === tab.id ? { ...row, unmountPending: true } : row);
+        const flagReceipt = await repository.replaceLiveLinks(marked);
+        await flagReceipt.materialized;
+        return {
+            seq: nodeReceipt.seq,
+            value: undefined,
+            durable: Promise.all([nodeReceipt.durable, flagReceipt.durable]).then(() => { order.push('checkpoint-durable'); }),
+            materialized: materializedGate
+        };
+    };
+    const originalRemove = mock.tabs.remove;
+    mock.tabs.remove = async ids => {
+        order.push('tabs.remove');
+        const rows = await repository.store.readAll('liveLinks');
+        const row = rows.find(entry => entry.nativeTabId === tab.id);
+        assert.equal(row?.unmountPending, true, 'unmountPending:true checkpoint must be committed on liveLinks before tabs.remove');
+        releaseMaterialized();
+        return originalRemove.call(mock.tabs, ids);
+    };
+    const result = await Promise.race([
+        liveTabSync.unmountLogicalIds([logicalId]),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('unmount awaited materialized instead of durable')), 1000))
+    ]);
+    assert.deepEqual(result, { unmountedIds: [logicalId], failedIds: [] });
+    assert.equal(checkpointCalls.length, 1);
+    assert.deepEqual(checkpointCalls[0].links, [{ nativeTabId: tab.id, logicalId }]);
+    assert.deepEqual(checkpointCalls[0].metadata, { url: 'https://strict-final.test/page', title: 'Strict final' });
+    assert.ok(order.includes('checkpoint-durable'));
+    assert.ok(order.indexOf('checkpoint-called') < order.indexOf('checkpoint-durable'));
+    assert.ok(order.indexOf('checkpoint-durable') < order.indexOf('tabs.remove'), `expected durable before remove, got ${order.join(' -> ')}`);
+    const nodes = await harness.readNodes();
+    assert.equal(nodes[0].url, 'https://strict-final.test/page');
+    assert.equal(nodes[0].title, 'Strict final');
+    await waitFor(async () => (await harness.readLiveLinks()).length === 0, 'link detached after strict strict unmount');
+});
+
+test('unmount passes strict unmountPending options when repository supports strict unmount checkpoints', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, url: 'https://flag-initial.test/', title: 'Flag initial' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'tab imported before flagged checkpoint');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    mock.setTabSilently(tab.id, { url: 'https://flag-final.test/page', title: 'Flag final' });
+    repository.supportsStrictUnmountCheckpoint = true;
+    const calls = [];
+    let releaseMaterialized;
+    const materializedGate = new Promise(resolve => { releaseMaterialized = resolve; });
+    const originalUpdate = repository.updateTabMetadata.bind(repository);
+    repository.updateTabMetadata = async (targetLogicalId, patch, options) => {
+        calls.push({ targetLogicalId, patch, options });
+        const receipt = await originalUpdate(targetLogicalId, patch);
+        return { ...receipt, materialized: materializedGate };
+    };
+    const originalRemove = mock.tabs.remove;
+    mock.tabs.remove = async ids => {
+        releaseMaterialized();
+        return originalRemove.call(mock.tabs, ids);
+    };
+    const result = await Promise.race([
+        liveTabSync.unmountLogicalIds([logicalId]),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('unmount awaited materialized instead of durable')), 1000))
+    ]);
+    assert.deepEqual(result, { unmountedIds: [logicalId], failedIds: [] });
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].options, { strict: true, unmountPending: true });
+    assert.deepEqual(calls[0].patch, { url: 'https://flag-final.test/page', title: 'Flag final' });
+    await waitFor(async () => (await harness.readLiveLinks()).length === 0, 'link detached after strict flagged unmount');
+});
+
+test('unmount fallback awaits updateTabMetadata durable without waiting for materialized', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, url: 'https://fallback-initial.test/', title: 'Fallback initial' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'tab imported before fallback unmount');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    mock.setTabSilently(tab.id, { url: 'https://fallback-final.test/page', title: 'Fallback final' });
+    const calls = [];
+    let releaseMaterialized;
+    const materializedGate = new Promise(resolve => { releaseMaterialized = resolve; });
+    const originalUpdate = repository.updateTabMetadata.bind(repository);
+    repository.updateTabMetadata = async (...args) => {
+        calls.push(args);
+        const receipt = await originalUpdate(...args);
+        return { ...receipt, materialized: materializedGate };
+    };
+    const originalRemove = mock.tabs.remove;
+    mock.tabs.remove = async ids => {
+        releaseMaterialized();
+        return originalRemove.call(mock.tabs, ids);
+    };
+    const result = await Promise.race([
+        liveTabSync.unmountLogicalIds([logicalId]),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('fallback unmount awaited materialized instead of durable')), 1000))
+    ]);
+    assert.deepEqual(result, { unmountedIds: [logicalId], failedIds: [] });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].length, 2, 'fallback without strict support calls updateTabMetadata with the plain two-argument contract');
+    await waitFor(async () => (await harness.readLiveLinks()).length === 0, 'link detached after fallback unmount');
+});
+
+test('startup reconciliation clears unmountPending for surviving native tabs using clearUnmountPending then replaceLiveLinks fallback', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, url: 'https://startup-clear.test/', title: 'Startup clear' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'tab imported before startup reconciliation');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    const markPending = async () => {
+        const rows = await repository.store.readAll('liveLinks');
+        const marked = rows.map(row => row.nativeTabId === tab.id ? { ...row, unmountPending: true } : row);
+        const receipt = await repository.replaceLiveLinks(marked);
+        await receipt.materialized;
+        const stored = await harness.readLiveLinks();
+        assert.equal(stored.find(row => row.nativeTabId === tab.id).unmountPending, true);
+    };
+    await markPending();
+    const clearCalls = [];
+    repository.clearUnmountPending = async nativeTabIds => {
+        clearCalls.push([...nativeTabIds]);
+        const rows = await repository.store.readAll('liveLinks');
+        const target = new Set(nativeTabIds);
+        const updated = rows.map(row => target.has(row.nativeTabId) ? { ...row, unmountPending: false } : row);
+        return repository.replaceLiveLinks(updated);
+    };
+    const firstResult = await liveTabSync.syncWindowToSession(1, sessionId);
+    assert.deepEqual(clearCalls, [[tab.id]]);
+    assert.equal(firstResult.attached, 1);
+    assert.equal(firstResult.created, 0);
+    let links = await harness.readLiveLinks();
+    assert.equal(links.length, 1);
+    assert.equal(links[0].nativeTabId, tab.id);
+    assert.equal(links[0].logicalId, logicalId);
+    assert.equal(links[0].unmountPending, false);
+    assert.equal((await harness.readNodes()).length, 1);
+
+    // Fallback path when clearUnmountPending is not implemented yet: replaceLiveLinks clears only the flag.
+    await markPending();
+    delete repository.clearUnmountPending;
+    const previousLink = (await harness.readLiveLinks()).find(row => row.nativeTabId === tab.id);
+    const secondResult = await liveTabSync.syncWindowToSession(1, sessionId);
+    assert.equal(secondResult.attached, 1);
+    links = await harness.readLiveLinks();
+    const cleared = links.find(row => row.nativeTabId === tab.id);
+    assert.equal(cleared.unmountPending, false);
+    assert.equal(cleared.logicalId, previousLink.logicalId);
+    assert.equal(cleared.windowId, previousLink.windowId);
+    assert.equal(cleared.lastKnownUrl, previousLink.lastKnownUrl);
+    assert.equal(cleared.lastKnownTitle, previousLink.lastKnownTitle);
+});
+
+// ---------------------------------------------------------------------------
+// Review finding I4: public isInternalTab includes protected IDs
+// ---------------------------------------------------------------------------
+
+test('public isInternalTab delegates to protected ID tracking and configured predicate', async () => {
+    const harness = await createSyncHarness();
+    const { liveTabSync } = harness;
+    assert.equal(liveTabSync.isInternalTab({ id: 777, url: 'about:blank' }), false);
+    liveTabSync.addProtectedTabId(777);
+    assert.equal(liveTabSync.isInternalTab({ id: 777, url: 'about:blank' }), true);
+    liveTabSync.removeProtectedTabId(777);
+    assert.equal(liveTabSync.isInternalTab({ id: 777, url: 'about:blank' }), false);
+    assert.equal(liveTabSync.isInternalTab({ id: 778, url: 'chrome-extension://test-extension/mru/popup.html' }), true);
+    const custom = await createSyncHarness({ isInternalTab: tab => tab?.url === 'https://custom-internal.example/' });
+    assert.equal(custom.liveTabSync.isInternalTab({ id: 5, url: 'https://custom-internal.example/' }), true);
+    assert.equal(custom.liveTabSync.isInternalTab({ id: 5, url: 'https://normal.example/' }), false);
 });
 
 test('user native close detaches live link but keeps the logical node', async () => {
