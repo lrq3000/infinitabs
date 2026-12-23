@@ -1310,3 +1310,58 @@ test('integration 18: verified ok folder cache avoids repeat gateway.get on imme
     assert.equal(getCalls.length, 0, 'clean flush after dirty pass uses cached verification again');
     await coordinator.dispose();
 });
+
+test('integration 19: externally moved session folder is repaired into InfiniTabs root on dirty child flush before or after inbox reconcile', async () => {
+    for (const reconcileBeforeFlush of [false, true]) {
+        const harness = await createHarness({ uuidPrefix: `move-root-${reconcileBeforeFlush}` });
+        const { repo, driver, gateway, simulator, coordinator } = harness;
+        const session = await createSession(repo, 'MoveRoot');
+        const tab = await createTab(repo, session.sessionId, session.sessionId, 'https://move-root-original.example/', 'MoveRoot tab');
+        await coordinator.init();
+        await coordinator.flushNow();
+        const root = await findRoot(gateway);
+        assert.ok(root);
+        const oldContainer = (await shadowContainers(driver)).find(container => container.containerId === session.sessionId);
+        const oldFolderId = oldContainer.bookmarkContainerId;
+        const oldLink = (await shadowLinks(driver)).find(link => link.logicalId === tab.logicalId);
+        const oldBookmarkId = oldLink.bookmarkId;
+        assert.equal((await gateway.get(oldFolderId)).parentId, root.id);
+        // Reviewer witness: move the session subfolder externally under an unrelated bookmarks-bar folder.
+        const otherFolder = await gateway.create({ parentId: '1', title: 'Other destination' });
+        await simulator.move(oldFolderId, { parentId: otherFolder.id, index: 0 });
+        await coordinator._inboxQueue;
+        if (reconcileBeforeFlush) await coordinator.reconcileInboxNow();
+        // Dirty child flush WITHOUT relying on the cross-pass TTL cache to notice the external move.
+        const edit = await repo.updateTabMetadata(tab.logicalId, { title: 'MoveRoot edited', url: 'https://move-root-edited.example/' });
+        await edit.materialized;
+        const status = await coordinator.flushNow();
+        assert.equal(status.lastError, null);
+        // The externally moved folder and its children stay untouched; the export detaches mappings instead of writing into it.
+        const movedFolder = await gateway.get(oldFolderId);
+        assert.equal(movedFolder.parentId, otherFolder.id, `reconcileBeforeFlush=${reconcileBeforeFlush}: moved folder stays at external parent`);
+        assert.equal(movedFolder.title, 'MoveRoot');
+        assert.deepEqual((await gateway.getChildren(oldFolderId)).map(child => child.id), [oldBookmarkId], 'no writes into externally moved session folder');
+        const oldBookmark = await gateway.get(oldBookmarkId);
+        assert.equal(oldBookmark.title, 'MoveRoot tab', 'old bookmark content untouched');
+        assert.equal(oldBookmark.url, 'https://move-root-original.example/');
+        // A fresh session folder is recreated directly under the InfiniTabs root and the tab is remapped inside it.
+        const newContainer = (await shadowContainers(driver)).find(container => container.containerId === session.sessionId);
+        assert.ok(newContainer && newContainer.status === 'ok');
+        assert.notEqual(newContainer.bookmarkContainerId, oldFolderId, `reconcileBeforeFlush=${reconcileBeforeFlush}: new session folder id`);
+        const newFolder = await gateway.get(newContainer.bookmarkContainerId);
+        assert.equal(newFolder.parentId, root.id, 'recreated session folder is a direct child of InfiniTabs root');
+        const newLink = (await shadowLinks(driver)).find(link => link.logicalId === tab.logicalId);
+        assert.ok(newLink, 'tab remapped to new shadow link');
+        assert.notEqual(newLink.bookmarkId, oldBookmarkId);
+        assert.equal(newLink.baseParentBookmarkId, newFolder.id);
+        const newTabBookmark = await gateway.get(newLink.bookmarkId);
+        assert.equal(newTabBookmark.parentId, newFolder.id, 'tab bookmark lives inside the recreated session folder');
+        assert.equal(newTabBookmark.title, 'MoveRoot edited');
+        assert.equal(newTabBookmark.url, 'https://move-root-edited.example/');
+        assert.equal(await driver.read('shadowLinks', oldBookmarkId), undefined, 'stale moved-folder shadow link removed');
+        assert.equal((await outboxRows(driver)).length, 0);
+        assert.equal((await driver.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length, 0);
+        await coordinator.dispose();
+        await harness.pipeline.close();
+    }
+});

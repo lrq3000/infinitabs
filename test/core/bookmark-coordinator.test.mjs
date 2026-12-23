@@ -3514,3 +3514,89 @@ test('nested-group takeover cleans all old conflicting session containers and li
     assert.equal(new Set(containersAfter.map(container => container.bookmarkContainerId)).size, containersAfter.length);
     void simulator; void gateway;
 });
+
+test('externally moved session folder is repaired into InfiniTabs root on dirty child flush even with populated verified-folder TTL cache', async () => {
+    for (const reconcileBeforeFlush of [false, true]) {
+        const harness = await createHarness();
+        const { coordinator, domain, simulator, gateway } = harness;
+        const { root, folder } = await seedSessionWithFolder(harness, { sessionId: 's1', name: `MoveRoot-${reconcileBeforeFlush}` });
+        const tab = (await domain.createTab({ sessionId: 's1', containerId: 's1', url: 'https://move-root-original.example/', title: 'MoveRoot tab' })).value;
+        await coordinator.init();
+        await coordinator.flushNow();
+        await coordinator.reconcileInboxNow();
+        // Prior clean flush leaves the cross-pass TTL cache populated; the harness clock stays at 1000 (inside the 5-minute TTL).
+        assert.equal(coordinator._verifiedFolderCache.has(folder.id), true, 'prior flush populates verified-folder TTL cache');
+        const oldLink = (await domain.shadowLinks()).find(link => link.logicalId === tab.logicalId);
+        const oldBookmarkId = oldLink.bookmarkId;
+        const otherFolder = await gateway.create({ parentId: '1', title: 'Other destination' });
+        await simulator.move(folder.id, { parentId: otherFolder.id, index: 0 });
+        await coordinator._inboxQueue;
+        if (reconcileBeforeFlush) await coordinator.reconcileInboxNow();
+        await domain.updateTabMetadata(tab.logicalId, { title: 'MoveRoot edited', url: 'https://move-root-edited.example/' });
+        const status = await coordinator.flushNow();
+        assert.equal(status.lastError, null);
+        // The moved external folder stays untouched and never receives our writes.
+        const movedFolder = await gateway.get(folder.id);
+        assert.equal(movedFolder.parentId, otherFolder.id, `reconcileBeforeFlush=${reconcileBeforeFlush}: moved folder stays at external parent`);
+        assert.equal(movedFolder.title, `MoveRoot-${reconcileBeforeFlush}`);
+        assert.deepEqual((await gateway.getChildren(folder.id)).map(child => child.id), [oldBookmarkId], 'no new bookmarks created inside moved folder');
+        const oldBookmark = await gateway.get(oldBookmarkId);
+        assert.equal(oldBookmark.title, 'MoveRoot tab', 'no content update written into moved folder');
+        assert.equal(oldBookmark.url, 'https://move-root-original.example/');
+        // Mapping is recreated under the InfiniTabs root and the dirty child exports there.
+        const newContainer = (await domain.shadowContainers()).find(container => container.containerId === 's1');
+        assert.ok(newContainer && newContainer.status === 'ok');
+        assert.notEqual(newContainer.bookmarkContainerId, folder.id, 'session container maps to fresh folder');
+        const newFolder = await gateway.get(newContainer.bookmarkContainerId);
+        assert.equal(newFolder.parentId, root.id, 'recreated session folder parent is the InfiniTabs root');
+        const newLink = (await domain.shadowLinks()).find(link => link.logicalId === tab.logicalId);
+        assert.ok(newLink);
+        assert.notEqual(newLink.bookmarkId, oldBookmarkId);
+        assert.equal(newLink.baseParentBookmarkId, newFolder.id);
+        const newBookmark = await gateway.get(newLink.bookmarkId);
+        assert.equal(newBookmark.parentId, newFolder.id);
+        assert.equal(newBookmark.title, 'MoveRoot edited');
+        assert.equal(newBookmark.url, 'https://move-root-edited.example/');
+        assert.equal((await domain.outboxRows()).length, 0);
+        assert.equal((await domain.conflictRows()).filter(conflict => conflict.status === 'pending').length, 0);
+        await coordinator.dispose();
+    }
+});
+
+test('disabling shadow clears verified folder TTL cache so external folder deletion while disabled is repaired immediately on re-enable', async () => {
+    for (const disableVia of ['setEnabled', 'setSettings']) {
+        const harness = await createHarness();
+        const { coordinator, domain, simulator, gateway } = harness;
+        const { root, folder } = await seedSessionWithFolder(harness, { sessionId: 's1', name: `DisableCache-${disableVia}` });
+        const tab = (await domain.createTab({ sessionId: 's1', containerId: 's1', url: 'https://cache-tab.example/', title: 'Cache tab' })).value;
+        await coordinator.init();
+        await coordinator.flushNow();
+        await coordinator.reconcileInboxNow();
+        assert.equal(coordinator._verifiedFolderCache.has(folder.id), true, 'verified folder TTL cache populated before disable');
+        if (disableVia === 'setEnabled') await coordinator.setEnabled(false);
+        else coordinator.setSettings({ enabled: false });
+        assert.equal(coordinator._verifiedFolderCache.size, 0, `${disableVia}: disabling clears the verified folder TTL cache`);
+        await simulator.removeTree(folder.id);
+        assert.equal(await simulator.get(folder.id).then(() => true, () => false), false);
+        if (disableVia === 'setEnabled') {
+            await coordinator.setEnabled(true);
+        } else {
+            coordinator.setSettings({ enabled: true });
+            await coordinator.flushNow();
+        }
+        // The clock is still 1000 (well inside the 5-minute TTL), so immediate repair proves stale cached verification is not reused.
+        const newContainer = (await domain.shadowContainers()).find(container => container.containerId === 's1');
+        assert.ok(newContainer && newContainer.status === 'ok', `${disableVia}: vanished session folder repaired on re-enable`);
+        assert.notEqual(newContainer.bookmarkContainerId, folder.id);
+        const newFolder = await gateway.get(newContainer.bookmarkContainerId);
+        assert.equal(newFolder.parentId, root.id);
+        const newLink = (await domain.shadowLinks()).find(link => link.logicalId === tab.logicalId);
+        assert.ok(newLink);
+        const recreatedBookmark = await gateway.get(newLink.bookmarkId);
+        assert.equal(recreatedBookmark.parentId, newFolder.id);
+        assert.equal(recreatedBookmark.title, 'Cache tab');
+        assert.equal(recreatedBookmark.url, 'https://cache-tab.example/');
+        assert.equal((await domain.outboxRows()).length, 0);
+        await coordinator.dispose();
+    }
+});

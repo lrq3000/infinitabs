@@ -955,6 +955,58 @@ async () => {
         });
     });
 
+    await scenario('13-moved-session-folder-repair-real-repository', async () => {
+        for (const reconcileBeforeFlush of [false, true]) {
+            // Each iteration uses a fresh IndexedDB but the same Chromium profile, so clear the previous iteration's
+            // bookmarks first; otherwise the fresh database could reuse an unclaimed folder with the same title.
+            await cleanupAllBookmarks();
+            await withEnv(`move-root-${reconcileBeforeFlush}`, async env => {
+                const { repo, store, coordinator } = env;
+                const session = await createSession(repo, 'MoveRoot');
+                const tab = await createTab(repo, session.sessionId, session.sessionId, 'https://move-root-original.example/', 'MoveRoot tab');
+                await coordinator.init();
+                await coordinator.flushNow();
+                const root = await findRoot();
+                const oldContainer = (await store.readAll('shadowContainers')).find(container => container.containerId === session.sessionId);
+                const oldFolderId = oldContainer.bookmarkContainerId;
+                const oldLink = (await store.readAll('shadowLinks')).find(link => link.logicalId === tab.logicalId);
+                const oldBookmarkId = oldLink.bookmarkId;
+                check('baseline session folder under InfiniTabs root', (await chrome.bookmarks.get(oldFolderId))[0].parentId === root.id);
+                // Real Chromium bookmarks path: move the session subfolder externally under an unrelated bar folder.
+                const otherFolder = await gateway.create({ parentId: '1', title: 'Other destination' });
+                await chrome.bookmarks.move(oldFolderId, { parentId: otherFolder.id, index: 0 });
+                await waitForInbox(store, row => row.key === `node:${oldFolderId}` && row.latestEventType === 'moved', 'moved session folder inbox row');
+                await coordinator._inboxQueue;
+                if (reconcileBeforeFlush) await coordinator.reconcileInboxNow();
+                const edit = await repo.updateTabMetadata(tab.logicalId, { title: 'MoveRoot edited', url: 'https://move-root-edited.example/' });
+                await edit.materialized;
+                await coordinator.flushNow();
+                const movedFolder = (await chrome.bookmarks.get(oldFolderId))[0];
+                check(`moved session folder stays at external parent (reconcile=${reconcileBeforeFlush})`, movedFolder.parentId === otherFolder.id && movedFolder.title === 'MoveRoot', movedFolder);
+                const movedChildren = await chrome.bookmarks.getChildren(oldFolderId);
+                const oldBookmark = (await chrome.bookmarks.get(oldBookmarkId))[0];
+                check(`no writes into externally moved folder (reconcile=${reconcileBeforeFlush})`,
+                    movedChildren.length === 1 && movedChildren[0].id === oldBookmarkId
+                    && oldBookmark.title === 'MoveRoot tab' && oldBookmark.url === 'https://move-root-original.example/', oldBookmark);
+                const newContainer = (await store.readAll('shadowContainers')).find(container => container.containerId === session.sessionId);
+                check(`session container remapped to fresh folder (reconcile=${reconcileBeforeFlush})`,
+                    Boolean(newContainer) && newContainer.status === 'ok' && newContainer.bookmarkContainerId !== oldFolderId, newContainer);
+                const newFolder = (await chrome.bookmarks.get(newContainer.bookmarkContainerId))[0];
+                check(`recreated session folder direct child of InfiniTabs root (reconcile=${reconcileBeforeFlush})`, newFolder.parentId === root.id, newFolder);
+                const newLink = (await store.readAll('shadowLinks')).find(link => link.logicalId === tab.logicalId);
+                const newBookmark = newLink ? (await chrome.bookmarks.get(newLink.bookmarkId))[0] : null;
+                check(`dirty tab remapped inside recreated session folder (reconcile=${reconcileBeforeFlush})`,
+                    Boolean(newLink) && newLink.bookmarkId !== oldBookmarkId && newLink.baseParentBookmarkId === newFolder.id
+                    && Boolean(newBookmark) && newBookmark.parentId === newFolder.id && newBookmark.title === 'MoveRoot edited'
+                    && newBookmark.url === 'https://move-root-edited.example/', newBookmark);
+                check(`no stale moved-folder link or outbox rows (reconcile=${reconcileBeforeFlush})`,
+                    (await store.read('shadowLinks', oldBookmarkId)) === undefined
+                    && (await store.readAll('exportOutbox')).length === 0
+                    && (await store.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length === 0);
+            });
+        }
+    });
+
     evidence.createdAt = new Date().toISOString();
     return { passed: checks.length, total: checks.length, checks, scenarios, evidence };
 }
