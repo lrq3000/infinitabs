@@ -1003,4 +1003,3 @@ test('static guard: background.js and core contain no legacy bookmark reload cal
     assert.match(backgroundRuntimeSource, /import\('\.\.\/mru\/wiring\.js'\)\.catch\(/, 'MRU dynamic import seam must remain present');
     assert.match(backgroundRuntimeSource, /import\('\.\/legacy-migration\.js'\)\.catch\(/, 'legacy migration dynamic import seam must remain present');
 });
-
