@@ -35,10 +35,21 @@ class NullRowRenderer {
  * This is only used for cursor-based region seeks (afterLabel/beforeLabel); it never scans the
  * container from rank 0 and never asks for more than one bounded page.
  */
-function estimateLabelFromAnchor(anchorLabel, anchorRow, targetRow, loadedFirstLabel, loadedLastLabel, loadedCount) {
-    const step = loadedCount > 1
-        ? (loadedLastLabel - loadedFirstLabel) / (loadedCount - 1)
-        : FALLBACK_LABEL_STEP;
+function estimateLabelFromAnchor(anchorLabel, anchorRow, targetRow, items = []) {
+    // Median adjacent label gap is robust to a few wider gaps left by local deletions/insertions in a bounded page.
+    const gaps = [];
+    for (let index = 1; index < items.length; index += 1) {
+        const before = items[index - 1]?.label;
+        const after = items[index]?.label;
+        if (Number.isSafeInteger(before) && Number.isSafeInteger(after) && after > before) {
+            gaps.push(after - before);
+        }
+    }
+    let step = FALLBACK_LABEL_STEP;
+    if (gaps.length > 0) {
+        gaps.sort((left, right) => left - right);
+        step = Math.max(1, gaps[Math.floor(gaps.length / 2)]);
+    }
     const estimated = Math.round(anchorLabel + (targetRow - anchorRow) * step);
     return Math.min(MAX_SAFE_LABEL, Math.max(0, Number.isFinite(estimated) ? estimated : 0));
 }
@@ -286,7 +297,7 @@ export class SidebarSessionView {
 
     /**
      * Loads session metadata and the first bounded container page (optionally centered on an anchor).
-     * It never requests GET_LOGICAL_ITEMS for a full session and never calls GET_CURRENT_SESSION_STATE.
+     * It never requests GET_LOGICAL_ITEMS for a full session and never requests the legacy full current-session snapshot.
      */
     async loadInitial({ sessionId = null, anchorLogicalId = null } = {}) {
         this.#cancelPendingTimers();
@@ -703,7 +714,28 @@ export class SidebarSessionView {
         }
         const wasRendered = this.#isLogicalIdRendered(logicalId);
         const affectedRows = this.#rowsContainingDeletedSubtree(logicalId);
+        const parentContainerId = known?.containerId ?? null;
+        const parentContainer = parentContainerId ? this.containers.get(parentContainerId) : null;
+        const parentWasRoot = parentContainerId === this.rootContainerId;
         this.#removeNodeFromContainers(logicalId);
+        if (parentContainer && Number.isSafeInteger(parentContainer.childCount) && parentContainer.childCount > 0) {
+            parentContainer.childCount -= 1;
+        }
+        if (!parentWasRoot && known) {
+            // Keep the loading geometry estimate coherent when a child inside a loaded group is deleted:
+            // the parent group node's child counters (and logical tab counter for tabs) drop by one.
+            const updateParentGroup = node => {
+                if (!node || node.logicalId !== parentContainerId || node.kind !== 'group') return;
+                if (Number.isSafeInteger(node.childCount) && node.childCount > 0) node.childCount -= 1;
+                if (known.kind === 'tab' && Number.isSafeInteger(node.logicalTabCount) && node.logicalTabCount > 0) {
+                    node.logicalTabCount -= 1;
+                }
+            };
+            updateParentGroup(this.rowsByLogicalId.get(parentContainerId));
+            for (const container of this.containers.values()) {
+                for (const item of container.items) updateParentGroup(item);
+            }
+        }
         this.rowsByLogicalId.delete(logicalId);
         this.searchState.results = this.searchState.results.filter(node => node.logicalId !== logicalId);
         this.searchState.resultIds.delete(logicalId);
@@ -1153,6 +1185,7 @@ export class SidebarSessionView {
             this._viewportOverride = null;
         }
         const plan = this.#computeRenderPlan();
+        let regionRequested = false;
         {
             const root = this.containers.get(this.rootContainerId);
             if (root && root.loaded) {
@@ -1163,7 +1196,8 @@ export class SidebarSessionView {
                 const intersectsLoaded = firstVisible <= loadedEnd && lastVisible >= loadedStart;
                 if (!intersectsLoaded) {
                     // Large jump into an unknown region: resolve one bounded page around the target virtual row.
-                    this.#requestRegionForVirtualRow(firstVisible);
+                    this.#requestRegionForVirtualRow(firstVisible, lastVisible);
+                    regionRequested = true;
                 } else {
                     if (root.hasMoreBefore && firstVisible - this.overscan <= loadedStart) {
                         void this.loadPage('prev');
@@ -1174,39 +1208,44 @@ export class SidebarSessionView {
                 }
             }
         }
+        if (regionRequested) return;
         this.#renderWindow({ force: true });
     }
 
-    #requestRegionForVirtualRow(targetRow) {
+    #requestRegionForVirtualRow(targetRow, lastVisibleRow = null) {
         if (!this.sessionId || !this.rootContainerId) return null;
         const root = this.containers.get(this.rootContainerId);
         const key = 'root:region';
         if (this.pageLoadsInFlight.has(key)) return this.pageLoadsInFlight.get(key);
-        const totalRows = this.#estimateTotalRows();
+        const estimatedRows = this.#estimateTotalRows();
+        const totalRows = Math.max(estimatedRows, this.rootWindowStartRow + (root?.items.length ?? 0));
         const safeTarget = Math.max(0, Math.floor(Number(targetRow) || 0));
+        const visibleLast = lastVisibleRow === null || lastVisibleRow === undefined
+            ? safeTarget
+            : Math.max(safeTarget, Math.floor(Number(lastVisibleRow) || 0));
+        // Treat the final page span as near-bottom so a normal maximum-scroll position still fetches the container end
+        // with one reverse bounded page instead of estimating a label beyond the end and leaving blank virtual rows.
+        const nearBottom = totalRows > 0 && (visibleLast >= totalRows - 1 || safeTarget >= Math.max(0, totalRows - Math.min(this.pageSize, 100)));
         const promise = (async () => {
             try {
                 let request;
                 if (safeTarget <= 0) {
                     request = { direction: 'next', limit: this.pageSize };
-                } else if (safeTarget >= Math.max(0, totalRows - 1)) {
+                } else if (nearBottom) {
                     // Reverse paging without cursor starts at the container end in the bridge contract.
                     request = { direction: 'prev', limit: this.pageSize };
-                } else if (root && root.items.length > 0 && safeTarget < this.rootWindowStartRow) {
-                    // Moving upward from a known loaded window: use its first label as the reverse cursor.
+                } else if (root && root.items.length > 0 && safeTarget < this.rootWindowStartRow
+                    && this.rootWindowStartRow - safeTarget <= this.pageSize) {
+                    // Nearby upward move from a loaded window: use its first label as the reverse cursor.
                     request = { direction: 'prev', beforeLabel: root.items[0].label, limit: this.pageSize };
                 } else {
                     let afterLabel = 0;
                     if (root && root.items.length > 0) {
-                        const first = root.items[0];
-                        const last = root.items[root.items.length - 1];
                         afterLabel = estimateLabelFromAnchor(
-                            first.label,
+                            root.items[0].label,
                             this.rootWindowStartRow,
                             safeTarget,
-                            first.label,
-                            last.label,
-                            root.items.length
+                            root.items
                         );
                     }
                     request = { direction: 'next', afterLabel, limit: this.pageSize };
@@ -1230,7 +1269,7 @@ export class SidebarSessionView {
                         ? normalized.childCount
                         : totalRows;
                     this.rootWindowStartRow = Math.max(0, total - normalized.items.length);
-                } else if (requestedTop || !normalized.hasMoreBefore && request.afterLabel !== undefined) {
+                } else if (requestedTop) {
                     this.rootWindowStartRow = 0;
                 } else if (request.direction === 'prev') {
                     this.rootWindowStartRow = Math.max(0, previousWindowStartRow - normalized.items.length);
