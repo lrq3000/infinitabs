@@ -176,12 +176,39 @@ async () => {
             this.calls = {
                 materializePending: 0, getNode: 0, getNodesByIds: 0, getContainerPage: 0, getAdjacentInContainer: 0,
                 getLiveLinksForLogical: 0, createTab: 0, createGroup: 0, moveNodes: 0, updateTabMetadata: 0,
-                updateGroupMeta: 0, deleteNodes: 0, applyExternalTabMetadata: 0, applyExternalGroupMetadata: 0,
+                updateGroupMeta: 0, deleteNodes: 0, deleteSession: 0, applyExternalTabMetadata: 0, applyExternalGroupMetadata: 0,
                 applyExternalMove: 0, applyExternalContainerOrder: 0, importExternalTab: 0, importBookmarkPlan: 0
             };
             this.materializeGate = null;
             this._outboxSeq = 0;
             this._uuidCounter = 0;
+            this._domainMutex = Promise.resolve();
+            this._exclusiveDepth = 0;
+        }
+
+        async _acquireDomainMutex() {
+            let release;
+            const gate = new Promise(resolve => { release = resolve; });
+            const previous = this._domainMutex;
+            this._domainMutex = previous.then(() => gate);
+            await previous;
+            return release;
+        }
+
+        _assertNotInExclusive(operation) {
+            if (this._exclusiveDepth > 0) throw new Error(`Domain mutation ${operation} called inside runExclusive`);
+        }
+
+        async runExclusive(fn) {
+            this._assertNotInExclusive('runExclusive');
+            const release = await this._acquireDomainMutex();
+            this._exclusiveDepth++;
+            try {
+                return await fn();
+            } finally {
+                this._exclusiveDepth--;
+                release();
+            }
         }
 
         _newLogicalId() {
@@ -267,9 +294,15 @@ async () => {
         }
 
         async materializePending() {
+            this._assertNotInExclusive('materializePending');
             this.calls.materializePending++;
             this.timeline.push({ source: 'domain', op: 'materializePending' });
-            if (this.materializeGate) await this.materializeGate;
+            const release = await this._acquireDomainMutex();
+            try {
+                if (this.materializeGate) await this.materializeGate;
+            } finally {
+                release();
+            }
         }
 
         async getNode(logicalId) {
@@ -494,29 +527,69 @@ async () => {
         }
 
         async importBookmarkPlan(plan) {
+            this._assertNotInExclusive('importBookmarkPlan');
             this.calls.importBookmarkPlan++;
-            const oldNodes = await this.store.getAllByIndex('nodes', 'bySessionId', plan.sessionPlan.sessionId);
-            const sessionId = plan.sessionPlan.sessionId;
-            const now = this._clock();
-            const sessionRecord = {
-                sessionId,
-                name: plan.sessionPlan.name ?? plan.sessionPlan.title ?? '',
-                title: plan.sessionPlan.title ?? '',
-                createdAt: now,
-                updatedAt: now,
-                lastActiveLogicalId: null,
-                lastBoundWindowId: null,
-                logicalTabCount: plan.sessionPlan.logicalTabCount,
-                rootItemCount: plan.sessionPlan.rootItemCount,
-                revision: plan.sessionPlan.revision ?? 0
-            };
-            const allNodes = [...plan.groupNodes, ...plan.tabNodes];
-            await this.store.runTransaction(['sessions', 'nodes'], 'readwrite', tx => {
-                for (const oldNode of oldNodes) tx.delete('nodes', oldNode.logicalId);
-                tx.put('sessions', sessionRecord);
-                for (const node of allNodes) tx.put('nodes', clone(node));
+            return this.runExclusive(async () => {
+                const oldNodes = await this.store.getAllByIndex('nodes', 'bySessionId', plan.sessionPlan.sessionId);
+                const oldOutboxIds = [];
+                for (const oldNode of oldNodes) {
+                    const row = await this.store.read('exportOutbox', oldNode.logicalId);
+                    if (row) oldOutboxIds.push(oldNode.logicalId);
+                }
+                const sessionId = plan.sessionPlan.sessionId;
+                const now = this._clock();
+                const sessionRecord = {
+                    sessionId,
+                    name: plan.sessionPlan.name ?? plan.sessionPlan.title ?? '',
+                    title: plan.sessionPlan.title ?? '',
+                    createdAt: now,
+                    updatedAt: now,
+                    lastActiveLogicalId: null,
+                    lastBoundWindowId: null,
+                    logicalTabCount: plan.sessionPlan.logicalTabCount,
+                    rootItemCount: plan.sessionPlan.rootItemCount,
+                    revision: plan.sessionPlan.revision ?? 0
+                };
+                const allNodes = [...plan.groupNodes, ...plan.tabNodes];
+                await this.store.runTransaction(['sessions', 'nodes', 'exportOutbox'], 'readwrite', tx => {
+                    for (const oldNode of oldNodes) tx.delete('nodes', oldNode.logicalId);
+                    for (const logicalId of oldOutboxIds) tx.delete('exportOutbox', logicalId);
+                    tx.put('sessions', sessionRecord);
+                    for (const node of allNodes) tx.put('nodes', clone(node));
+                });
+                return { sessionId, nodeCount: allNodes.length };
             });
-            return { sessionId, nodeCount: allNodes.length };
+        }
+
+        async deleteSession(sessionId) {
+            this._assertNotInExclusive('deleteSession');
+            this.calls.deleteSession++;
+            return this.runExclusive(async () => {
+                const sessionNodes = await this.store.getAllByIndex('nodes', 'bySessionId', sessionId);
+                const sessionNodeIds = new Set(sessionNodes.map(node => node.logicalId));
+                const allLinks = await this.store.readAll('shadowLinks');
+                const mappedLinks = allLinks.filter(link => sessionNodeIds.has(link.logicalId));
+                await this.store.runTransaction(['sessions', 'nodes', 'liveLinks', 'exportOutbox'], 'readwrite', tx => {
+                    for (const node of sessionNodes) tx.delete('nodes', node.logicalId);
+                    tx.delete('sessions', sessionId);
+                    for (const link of mappedLinks) {
+                        if (!link.bookmarkId) continue;
+                        this._outboxSeq++;
+                        tx.put('exportOutbox', {
+                            logicalId: link.logicalId,
+                            seq: this._outboxSeq,
+                            operation: 'delete',
+                            nodeKind: link.kind,
+                            bookmarkId: link.bookmarkId,
+                            dirtyContent: false,
+                            dirtyPosition: false,
+                            dirtyGroupMeta: false,
+                            tombstone: { title: link.baseTitle ?? '', url: link.baseUrl ?? null, parentBookmarkId: link.baseParentBookmarkId ?? null },
+                            revision: 1
+                        });
+                    }
+                });
+            });
         }
 
         async seedSession(session) {
@@ -797,6 +870,193 @@ async () => {
             evidence.persistence = { databaseName, logicalId: persistedTab.logicalId, bookmarkId: persistedLink.bookmarkId };
         });
 
+        await scenario('in-flight-export-disable-cancellation-real-chrome-bookmarks', async () => {
+            const store = new MemoryLogicalDriver();
+            await store.open();
+            const domain = new BrowserShadowDomainPort({ store, clock: () => 1234 });
+            const cancelCoordinator = new BookmarkShadowCoordinator({ gateway, domain, shadowStore: store, clock: () => 1234 });
+            const folder = await chrome.bookmarks.create({ parentId: state.rootId, title: `Cancel ${Date.now()}` });
+            await domain.seedSession({ sessionId: 'cancel-s1', name: 'Cancel', title: 'Cancel', revision: 1, rootItemCount: 0, logicalTabCount: 0 });
+            await domain.seedShadowContainer({ containerId: 'cancel-s1', bookmarkContainerId: folder.id, baseOrderHash: await computeBookmarkOrderHash([]), status: 'ok', updatedAt: 1234 });
+            const tab = (await domain.createTab({ sessionId: 'cancel-s1', containerId: 'cancel-s1', url: 'https://cancel-v1.example/', title: 'Cancel V1' })).value;
+            await cancelCoordinator.init();
+            await cancelCoordinator.flushNow();
+            const link = (await store.readAll('shadowLinks')).find(candidate => candidate.logicalId === tab.logicalId);
+            await domain.updateTabMetadata(tab.logicalId, { title: 'Cancel V2', url: 'https://cancel-v2.example/' });
+            await domain.moveNodes([tab.logicalId], 'cancel-s1', { anchorLogicalId: null, relation: 'after' });
+            let releaseUpdate;
+            const updateGate = new Promise(resolve => { releaseUpdate = resolve; });
+            let updateStartedResolve;
+            const updateStarted = new Promise(resolve => { updateStartedResolve = resolve; });
+            const originalUpdate = gateway.update.bind(gateway);
+            let paused = false;
+            gateway.update = async (id, changes) => {
+                const updated = await originalUpdate(id, changes);
+                if (id === link.bookmarkId && !paused) {
+                    paused = true;
+                    updateStartedResolve();
+                    await updateGate;
+                }
+                return updated;
+            };
+            resetCounts();
+            const flushPromise = cancelCoordinator.flushNow().catch(() => null);
+            await updateStarted;
+            const writesAtDisable = writeCalls();
+            await cancelCoordinator.setEnabled(false);
+            releaseUpdate();
+            await flushPromise;
+            gateway.update = originalUpdate;
+            check('real chrome in-flight disable results in zero further bookmark writes', writeCalls() === writesAtDisable, { writesAtDisable, counts });
+            check('real chrome cancelled export issued no bookmark move', (counts.move || 0) === 0, counts);
+            check('real chrome cancelled export retained pending outbox row', (await store.readAll('exportOutbox')).some(row => row.logicalId === tab.logicalId));
+            evidence.disableCancellation = { writesAtDisable, counts: { ...counts } };
+            await cancelCoordinator.dispose();
+            await chrome.bookmarks.removeTree(folder.id);
+        });
+
+        await scenario('external-reorder-during-export-reconciled-real-chrome-bookmarks', async () => {
+            const store = new MemoryLogicalDriver();
+            await store.open();
+            const domain = new BrowserShadowDomainPort({ store, clock: () => 1234 });
+            const reorderCoordinator = new BookmarkShadowCoordinator({ gateway, domain, shadowStore: store, clock: () => 1234 });
+            const folder = await chrome.bookmarks.create({ parentId: state.rootId, title: `Reorder ${Date.now()}` });
+            await domain.seedSession({ sessionId: 'reorder-s1', name: 'Reorder', title: 'Reorder', revision: 1, rootItemCount: 0, logicalTabCount: 0 });
+            const nodes = ['a', 'b', 'c'].map((name, index) => ({
+                logicalId: `reorder-${name}`,
+                sessionId: 'reorder-s1',
+                kind: 'tab',
+                containerId: 'reorder-s1',
+                label: (index + 1) * LABEL_GAP,
+                revision: 1,
+                url: `https://reorder-${name}.example/`,
+                title: name.toUpperCase()
+            }));
+            for (const node of nodes) await domain.seedNode(node);
+            const bookmarks = new Map();
+            for (const node of nodes) {
+                const bookmark = await chrome.bookmarks.create({ parentId: folder.id, title: node.title, url: node.url });
+                bookmarks.set(node.logicalId, bookmark.id);
+                await domain.seedShadowLink({
+                    bookmarkId: bookmark.id,
+                    logicalId: node.logicalId,
+                    kind: 'tab',
+                    baseTitle: node.title,
+                    baseUrl: node.url,
+                    baseParentBookmarkId: folder.id,
+                    lastExportedRevision: 1,
+                    updatedAt: 1234
+                });
+            }
+            const oldOrder = ['reorder-a', 'reorder-b', 'reorder-c'].map(name => bookmarks.get(name));
+            await domain.seedShadowContainer({
+                containerId: 'reorder-s1',
+                bookmarkContainerId: folder.id,
+                baseOrderHash: await computeBookmarkOrderHash(oldOrder),
+                status: 'ok',
+                updatedAt: 1234
+            });
+            await reorderCoordinator.init();
+            await reorderCoordinator.reconcileInboxNow();
+            await domain.updateTabMetadata('reorder-a', { title: 'A changed', url: 'https://reorder-a-changed.example/' });
+            let reorderDoneResolve;
+            const reorderDone = new Promise(resolve => { reorderDoneResolve = resolve; });
+            let releaseReorder;
+            const reorderGate = new Promise(resolve => { releaseReorder = resolve; });
+            const originalUpdate = gateway.update.bind(gateway);
+            let injected = false;
+            gateway.update = async (id, changes) => {
+                const updated = await originalUpdate(id, changes);
+                if (id === bookmarks.get('reorder-a') && !injected) {
+                    injected = true;
+                    await chrome.bookmarks.move(bookmarks.get('reorder-c'), { parentId: folder.id, index: 0 });
+                    for (let attempt = 0; attempt < 100; attempt++) {
+                        const rows = await store.readAll('bookmarkInbox');
+                        if (rows.some(row => row.kind === 'container' && row.bookmarkContainerId === folder.id && row.dirtyReorder)) break;
+                        await new Promise(resolve => setTimeout(resolve, 10));
+                    }
+                    reorderDoneResolve();
+                    await reorderGate;
+                }
+                return updated;
+            };
+            const flushPromise = reorderCoordinator.flushNow();
+            await reorderDone;
+            await reorderCoordinator._inboxQueue;
+            releaseReorder();
+            await flushPromise;
+            gateway.update = originalUpdate;
+            const newOrderIds = [bookmarks.get('reorder-c'), bookmarks.get('reorder-a'), bookmarks.get('reorder-b')];
+            const chromeOrder = (await chrome.bookmarks.getChildren(folder.id)).map(child => child.id);
+            check('real external reorder preserved in chrome bookmarks', JSON.stringify(chromeOrder) === JSON.stringify(newOrderIds), chromeOrder);
+            const idbOrder = (await domain.getContainerPage('reorder-s1', { limit: 50 })).items.map(node => node.logicalId);
+            check('real external reorder during export reconciled into test domain', JSON.stringify(idbOrder) === JSON.stringify(['reorder-c', 'reorder-a', 'reorder-b']), idbOrder);
+            const container = (await store.readAll('shadowContainers')).find(entry => entry.containerId === 'reorder-s1');
+            check('real external reorder baseOrderHash matches reconciled order', container.baseOrderHash === await computeBookmarkOrderHash(newOrderIds));
+            check('real external reorder inbox row drained', (await store.readAll('bookmarkInbox')).length === 0);
+            evidence.externalReorder = { chromeOrder, idbOrder };
+            await reorderCoordinator.dispose();
+            await chrome.bookmarks.removeTree(folder.id);
+        });
+
+        await scenario('importer-restore-rejection-and-idempotent-import-real-indexeddb', async () => {
+            const databaseName = `infinitabs-shadow-import-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+            const store = new LogicalStore({ databaseName });
+            await store.open();
+            const domain = new BrowserShadowDomainPort({ store, clock: () => Date.now() });
+            const importer = new BookmarkImporter({ gateway, domain, shadowStore: store, now: () => Date.now() });
+            const root = await chrome.bookmarks.create({ parentId: '1', title: `InfiniTabs Import Verify ${Date.now()}` });
+            const workFolder = await chrome.bookmarks.create({ parentId: root.id, title: 'Work' });
+            await chrome.bookmarks.create({ parentId: workFolder.id, title: 'Work Tab', url: 'https://import-work.example/' });
+            const otherFolder = await chrome.bookmarks.create({ parentId: root.id, title: 'Other' });
+            await chrome.bookmarks.create({ parentId: otherFolder.id, title: 'Other Tab', url: 'https://import-other.example/' });
+            const first = await importer.importInitialFromBookmarks({ rootBookmarkId: root.id });
+            check('real LogicalStore initial import creates two sessions', first.length === 2, first);
+            const workMapping = first.find(entry => entry.bookmarkFolderId === workFolder.id);
+            const otherMapping = first.find(entry => entry.bookmarkFolderId === otherFolder.id);
+            const linksFirst = (await store.readAll('shadowLinks')).map(link => ({ bookmarkId: link.bookmarkId, logicalId: link.logicalId })).sort((a, b) => a.bookmarkId.localeCompare(b.bookmarkId));
+            const containersFirst = (await store.readAll('shadowContainers')).map(container => ({ containerId: container.containerId, bookmarkContainerId: container.bookmarkContainerId })).sort((a, b) => a.containerId.localeCompare(b.containerId));
+            const nodesFirst = (await store.getAllByIndex('nodes', 'bySessionId', workMapping.sessionId)).map(node => node.logicalId).sort();
+            const second = await importer.importInitialFromBookmarks({ rootBookmarkId: root.id });
+            const workSecond = second.find(entry => entry.bookmarkFolderId === workFolder.id);
+            const otherSecond = second.find(entry => entry.bookmarkFolderId === otherFolder.id);
+            check(
+                'repeated real initial import reuses session IDs',
+                second.length === 2 && workSecond?.sessionId === workMapping.sessionId && otherSecond?.sessionId === otherMapping.sessionId,
+                { first, second }
+            );
+            const linksSecond = (await store.readAll('shadowLinks')).map(link => ({ bookmarkId: link.bookmarkId, logicalId: link.logicalId })).sort((a, b) => a.bookmarkId.localeCompare(b.bookmarkId));
+            const containersSecond = (await store.readAll('shadowContainers')).map(container => ({ containerId: container.containerId, bookmarkContainerId: container.bookmarkContainerId })).sort((a, b) => a.containerId.localeCompare(b.containerId));
+            const nodesSecond = (await store.getAllByIndex('nodes', 'bySessionId', workMapping.sessionId)).map(node => node.logicalId).sort();
+            const sessions = await store.readAll('sessions');
+            check(
+                'repeated real initial import leaves no duplicate nodes/links/containers/sessions',
+                JSON.stringify(linksSecond) === JSON.stringify(linksFirst)
+                    && JSON.stringify(containersSecond) === JSON.stringify(containersFirst)
+                    && JSON.stringify(nodesSecond) === JSON.stringify(nodesFirst)
+                    && sessions.length === 2,
+                { sessions: sessions.length, linksFirst, linksSecond }
+            );
+            const linksBefore = await store.readAll('shadowLinks');
+            const containersBefore = await store.readAll('shadowContainers');
+            let rejection = null;
+            try {
+                await importer.restoreSession({ sessionId: workMapping.sessionId, bookmarkFolderId: otherFolder.id, confirmed: true });
+            } catch (error) {
+                rejection = error;
+            }
+            check('restoreSession rejects cross-session folder binding', rejection?.code === 'BOOKMARK_FOLDER_ALREADY_BOUND', rejection?.code);
+            check(
+                'rejected restore leaves other session links and containers untouched',
+                JSON.stringify(await store.readAll('shadowLinks')) === JSON.stringify(linksBefore)
+                    && JSON.stringify(await store.readAll('shadowContainers')) === JSON.stringify(containersBefore)
+            );
+            evidence.restoreIdempotency = { rejectionCode: rejection?.code ?? null, sessions: sessions.length };
+            store.close();
+            await chrome.bookmarks.removeTree(root.id);
+            try { indexedDB.deleteDatabase(databaseName); } catch { /* disposable profile */ }
+        });
+
         evidence.createdAt = new Date().toISOString();
         return { passed: checks.length, total: checks.length, checks, scenarios, evidence };
     } finally {
@@ -887,6 +1147,8 @@ def main():
     except Exception as error:
         print(f"FAIL BookmarkShadow real Chromium verification: {error}", file=sys.stderr, flush=True)
         raise
+    # Evidence JSON and extension copy stay for inspection; the disposable Chromium profile is removed after a clean run.
+    shutil.rmtree(profile, ignore_errors=True)
     print(f"PASS BookmarkShadow real Chromium verification; evidence retained at {artifacts}", flush=True)
 
 
