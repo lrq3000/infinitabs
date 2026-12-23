@@ -568,9 +568,11 @@ export class BookmarkImporter {
     /**
      * Imports every selected session subfolder under rootBookmarkId (or all subfolders when sessionFolderIds is null).
      * Repeated calls for an already mapped bookmarkFolderId are idempotent by default: they reuse the session ID and
-     * existing logical IDs mapped to each bookmark ID unless forceNewSession is true.
+     * existing logical IDs mapped to each bookmark ID unless forceNewSession is true. forceNewSession over a folder
+     * already bound in shadowContainers to an existing session requires explicit allowTakeover: true and replaces the
+     * old session mapping/outbox rows without leaving two sessions bound to one folder.
      */
-    async importInitialFromBookmarks({ rootBookmarkId, sessionFolderIds = null, forceNewSession = false } = {}) {
+    async importInitialFromBookmarks({ rootBookmarkId, sessionFolderIds = null, forceNewSession = false, allowTakeover = false } = {}) {
         if (typeof rootBookmarkId !== 'string' || rootBookmarkId.length === 0) {
             throw new TypeError('importInitialFromBookmarks requires a rootBookmarkId');
         }
@@ -585,6 +587,18 @@ export class BookmarkImporter {
         const sessionFolders = rootChildren.filter(child => child.url == null && (selectedIds === null || selectedIds.has(child.id)));
         const mappings = [];
         if (typeof this._domain.materializePending === 'function') await this._domain.materializePending();
+        if (forceNewSession && sessionFolders.length > 0) {
+            // Enforce explicit takeover for a folder already bound to an existing session BEFORE importing any folder so
+            // a rejected call leaves both domain state and shadow mappings byte-identical (never two sessions on one folder).
+            const boundContainers = await this._shadowStore.readAll('shadowContainers');
+            const conflicting = sessionFolders.find(folder => boundContainers.some(container => container.bookmarkContainerId === folder.id));
+            if (conflicting && allowTakeover !== true) {
+                const owner = boundContainers.find(container => container.bookmarkContainerId === conflicting.id);
+                const error = new Error(`Bookmark folder ${conflicting.id} is already bound to session ${owner.containerId}`);
+                error.code = 'BOOKMARK_FOLDER_ALREADY_BOUND';
+                throw error;
+            }
+        }
         for (const sessionFolder of sessionFolders) {
             const allContainers = await this._shadowStore.readAll('shadowContainers');
             const existingContainer = allContainers.find(container => container.bookmarkContainerId === sessionFolder.id) ?? null;
@@ -620,9 +634,12 @@ export class BookmarkImporter {
             // Defense in depth even when the domain implementation did not clear reused-bookmark tombstones inside its
             // own import fence: clear them before new shadow mappings/flush can observe them.
             await this._clearStaleDeleteTombstonesForPlan(plan);
-            await this._replaceSessionShadowMappings(plan, previousState, { cleanupOutbox: !forceNewSession });
+            // Always clear superseded target/takeover-session outbox rows (conditionally on captured seq inside
+            // domain.runExclusive): forceNewSession reassigns reused bookmarkIds to fresh logical nodes, so retaining the
+            // old session's pending upsert rows could later export old nodes into bookmarks now owned by the new session.
+            await this._replaceSessionShadowMappings(plan, previousState, { cleanupOutbox: true });
             if (forceNewSession && existingContainer) {
-                // Explicit forceNewSession replaces the old folder binding record; old session nodes remain saved but detached.
+                // Explicit forceNewSession takeover replaces the old folder binding record; old session nodes remain saved but detached.
                 await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => {
                     if (existingContainer.containerId !== plan.sessionPlan.sessionId) {
                         tx.delete('shadowContainers', existingContainer.containerId);

@@ -27,6 +27,9 @@ const SHADOW_ROOT_TITLE = 'InfiniTabs Sessions';
 const LEGACY_SHADOW_ROOT_TITLE = 'LazyTabs Sessions';
 const SHADOW_STATUS_META_KEY = 'bookmarkShadowStatus';
 const SYNTHETIC_BOOKMARK_PREFIX = '\u0000unlinked-bookmark:';
+// Unchanged ok container folders verified within this window are not re-queried with gateway.get on every flush;
+// containers with dirty child creates/moves/content bypass the TTL cache and verify fresh in that pass.
+const VERIFIED_FOLDER_TTL_MS = 5 * 60 * 1000;
 
 const EXTERNAL_CONTENT_IMPORT_POLICIES = new Set(['unmounted-only', 'ignore', 'off']);
 const EXTERNAL_ORDER_IMPORT_POLICIES = new Set(['nonconflicting', 'ignore', 'off']);
@@ -737,6 +740,9 @@ export class BookmarkShadowCoordinator {
         this._lastSuccessfulExportAt = null;
         this._lastError = null;
         this._rootFolderId = null;
+        // In-memory TTL cache of last successful ok-folder verification per bookmarkContainerId:
+        // bookmarkId -> { bookmark, verifiedAt }. Cleared/invalidated on any failed verification or failed write.
+        this._verifiedFolderCache = new Map();
         this._conflictCounter = 0;
         this._statusCache = {
             pendingOutboxCount: 0,
@@ -1313,6 +1319,14 @@ export class BookmarkShadowCoordinator {
             resolvedOrderMergeContainers: new Set(),
             divergedContainers: new Set(),
             rootFolderId: null,
+            // Shared per-pass folder verification cache: bookmarkContainerId -> BookmarkNode|null. Mirroring and export
+            // both read/write this map so each mapped folder costs at most one gateway.get per pass.
+            verifiedFolders: new Map(),
+            // Container IDs (dirty item containers plus ancestor groups/sessions) whose folder verification must bypass
+            // the cross-pass TTL cache so a vanished folder is detected and repaired in this pass.
+            dirtyContainers: new Set(),
+            preloadedNodes: null,
+            mirrorRebuilt: false,
             startReorderGeneration: this._reorderGeneration,
             startInboxEventGeneration: this._inboxEventGeneration,
             cleanSuccess: false,
@@ -1338,11 +1352,102 @@ export class BookmarkShadowCoordinator {
         let result;
         try {
             result = await this._gateway[method](...args);
+        } catch (error) {
+            // A failed create/move/update may indicate a folder vanished mid-pass: invalidate cached verification so
+            // the next retry/repair pass re-queries gateway.get instead of trusting stale ok metadata.
+            this._invalidateVerifiedFoldersForFailedWrite(method, args, ctx);
+            throw error;
         } finally {
             this._currentOwnWrites.pop();
         }
         await this._afterWrite(ctx);
         return result;
+    }
+
+    _invalidateVerifiedFolder(bookmarkId, ctx = null) {
+        if (!bookmarkId) return;
+        this._verifiedFolderCache.delete(bookmarkId);
+        ctx?.verifiedFolders?.delete(bookmarkId);
+    }
+
+    _invalidateVerifiedFoldersForFailedWrite(method, args, ctx = null) {
+        if (typeof args[0] === 'string' && (method === 'update' || method === 'remove' || method === 'removeTree')) {
+            this._invalidateVerifiedFolder(args[0], ctx);
+        }
+        if (method === 'create' && args[0]?.parentId) {
+            this._invalidateVerifiedFolder(args[0].parentId, ctx);
+        }
+        if (method === 'move' && args[1]?.parentId) {
+            this._invalidateVerifiedFolder(args[1].parentId, ctx);
+        }
+    }
+
+    /** Records a verified ok folder bookmark in this pass's shared map and the cross-pass TTL cache. */
+    _rememberVerifiedFolder(bookmark, ctx = null) {
+        if (!bookmark || !bookmark.id || bookmark.url != null) return bookmark ?? null;
+        this._verifiedFolderCache.set(bookmark.id, { bookmark, verifiedAt: this._clock() });
+        ctx?.verifiedFolders?.set(bookmark.id, bookmark);
+        return bookmark;
+    }
+
+    /**
+     * Verifies a mapped container bookmark with at most one gateway.get per bookmarkContainerId per pass, reusing the
+     * shared per-pass verifiedFolders map across mirroring and folder export. Still-valid ok folders verified within the
+     * TTL window are reused across immediate flushes unless force is requested (dirty child work or explicit repair).
+     */
+    async _verifyFolderBookmark(bookmarkId, ctx = null, { force = false } = {}) {
+        if (!bookmarkId) return null;
+        if (ctx?.verifiedFolders?.has(bookmarkId)) return ctx.verifiedFolders.get(bookmarkId);
+        if (!force) {
+            const cached = this._verifiedFolderCache.get(bookmarkId);
+            if (cached && (this._clock() - cached.verifiedAt) < VERIFIED_FOLDER_TTL_MS) {
+                ctx?.verifiedFolders?.set(bookmarkId, cached.bookmark);
+                return cached.bookmark;
+            }
+        }
+        let bookmark = null;
+        try {
+            bookmark = await this._gateway.get(bookmarkId);
+        } catch {
+            bookmark = null;
+        }
+        ctx?.assertActive?.();
+        if (bookmark && bookmark.url == null) {
+            this._rememberVerifiedFolder(bookmark, ctx);
+        } else {
+            this._invalidateVerifiedFolder(bookmarkId, ctx);
+            ctx?.verifiedFolders?.set(bookmarkId, bookmark ?? null);
+        }
+        return bookmark;
+    }
+
+    /** Collects container IDs (and ancestor groups/sessions) of pending upsert rows that must verify folders fresh this pass. */
+    async _collectDirtyExportContainers(rows, nodeCache = new Map()) {
+        const containers = new Set();
+        if (!Array.isArray(rows) || rows.length === 0) return containers;
+        const loadNode = async logicalId => {
+            if (nodeCache.has(logicalId)) return nodeCache.get(logicalId);
+            const node = await this._domain.getNode(logicalId);
+            nodeCache.set(logicalId, node ?? null);
+            return node ?? null;
+        };
+        for (const row of rows) {
+            if (!row || row.operation === 'delete') continue;
+            const node = await loadNode(row.logicalId);
+            if (!node) continue;
+            // A group node's own folder is mapped under its logicalId container as well as living in its parent container.
+            if (node.kind === 'group') containers.add(node.logicalId);
+            let containerId = node.containerId ?? null;
+            const seen = new Set();
+            while (containerId && !seen.has(containerId)) {
+                seen.add(containerId);
+                containers.add(containerId);
+                const containerNode = await loadNode(containerId);
+                if (!containerNode || containerNode.kind !== 'group') break;
+                containerId = containerNode.containerId ?? null;
+            }
+        }
+        return containers;
     }
 
     _formatSessionTitle(session) {
@@ -1425,14 +1530,13 @@ export class BookmarkShadowCoordinator {
             }
             const mappedId = existing?.bookmarkContainerId ?? null;
             if (mappedId) {
-                let mapped = null;
-                try {
-                    mapped = await this._gateway.get(mappedId);
-                } catch {
-                    mapped = null;
-                }
+                // Dirty child work bypasses the cross-pass TTL cache so a vanished folder is detected and repaired now.
+                const mapped = await this._verifyFolderBookmark(mappedId, ctx, { force: ctx.dirtyContainers?.has(sessionId) === true });
                 ctx.assertActive();
-                if (mapped && mapped.url == null) continue;
+                if (mapped && mapped.url == null) {
+                    ctx.containerFolderCache.set(sessionId, mappedId);
+                    continue;
+                }
                 // If an external removal event is already queued for this folder, let inbox reconciliation raise the
                 // session-folder conflict instead of silently recreating the folder first.
                 let pendingRemoval = false;
@@ -1443,6 +1547,19 @@ export class BookmarkShadowCoordinator {
                     pendingRemoval = false;
                 }
                 if (pendingRemoval) continue;
+                // A mapped ok folder vanished without a queued removal event (for example while the coordinator was
+                // disabled or an event was missed). Rebuild the COMPLETE session mirror from current domain state so
+                // nested groups/tabs receive fresh bookmarks and shadowLinks instead of overwriting only the root folder
+                // mapping and leaving stale dead bookmarkIds behind for clean items that have no outbox row.
+                const rebuiltRootId = await this._rebuildSessionMirrorFromDomain(sessionId, null, ctx);
+                ctx.mirrorRebuilt = true;
+                mappedBookmarkIds.add(rebuiltRootId);
+                rootChildren = null;
+                ctx.containerFolderCache.set(sessionId, rebuiltRootId);
+                const rebuiltContainer = await this._shadowStore.read('shadowContainers', sessionId);
+                if (rebuiltContainer) containerBySession.set(sessionId, rebuiltContainer);
+                ctx.assertActive();
+                continue;
             }
             const rootId = await ensureRootFolder();
             const title = this._formatSessionTitle(session);
@@ -1467,7 +1584,9 @@ export class BookmarkShadowCoordinator {
             });
             containerBySession.set(sessionId, record);
             mappedBookmarkIds.add(folder.id);
-            // Newly created/reused folders were verified as direct children of the root, so the same pass may reuse them.
+            // Newly created/reused folders were verified as direct children of the root, so the same pass may reuse them
+            // and the cross-pass TTL cache can trust this mapping on immediate follow-up flushes.
+            this._rememberVerifiedFolder(folder, ctx);
             ctx.containerFolderCache.set(sessionId, folder.id);
             ctx.assertActive();
         }
@@ -1529,6 +1648,15 @@ export class BookmarkShadowCoordinator {
     async _ensureContainerFolder(containerId, ctx, { index = undefined } = {}) {
         if (ctx.containerFolderCache.has(containerId)) return ctx.containerFolderCache.get(containerId);
         if (ctx.missingContainers.has(containerId)) return null;
+        let resolvedContainerNode = null;
+        let loadedContainerNode = false;
+        const loadContainerNode = async () => {
+            if (!loadedContainerNode) {
+                resolvedContainerNode = await this._domain.getNode(containerId);
+                loadedContainerNode = true;
+            }
+            return resolvedContainerNode;
+        };
         const existing = await this._shadowStore.read('shadowContainers', containerId);
         if (existing) {
             // A missing-folder container is intentional (dismissed conflict) and must never be exported into.
@@ -1536,53 +1664,65 @@ export class BookmarkShadowCoordinator {
                 ctx.missingContainers.add(containerId);
                 return null;
             }
-            // Never trust a stale shadowContainers mapping: verify the folder still exists before returning it.
-            let mapped = null;
-            try {
-                mapped = await this._gateway.get(existing.bookmarkContainerId);
-            } catch {
-                mapped = null;
-            }
+            // Never trust a stale shadowContainers mapping: verify the folder still exists before returning it. The
+            // shared per-pass map prevents mirror + export from calling gateway.get twice for the same container, while
+            // dirty containers bypass the cross-pass TTL cache so a vanished folder is detected in this pass.
+            const forceVerify = ctx.dirtyContainers?.has(containerId) === true;
+            const mapped = await this._verifyFolderBookmark(existing.bookmarkContainerId, ctx, { force: forceVerify });
+            const containerNode = await loadContainerNode();
             if (!mapped || mapped.url != null) {
-                const updated = { ...existing, status: 'missing-folder', updatedAt: this._clock() };
-                await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => tx.put('shadowContainers', updated));
-                ctx.missingContainers.add(containerId);
-                return null;
-            }
-            // Verify the ancestor chain and compute the expected parent bookmark ID from the logical parent container
-            // mapping: the shadow root folder for a session, the session subfolder for a root-level group, and the
-            // parent group folder for a child group. A folder whose live parent differs was moved externally.
-            const containerNode = await this._domain.getNode(containerId);
-            let expectedParentFolderId = null;
-            if (containerNode && containerNode.kind === 'group') {
-                expectedParentFolderId = await this._ensureContainerFolder(containerNode.containerId, ctx);
-                if (!expectedParentFolderId) {
+                // Pending external removal keeps the conservative conflict path; a missed removal of a group folder is
+                // repaired by detaching stale subtree mappings and recreating the folder under its logical parent below.
+                let pendingRemoval = false;
+                if (containerNode && containerNode.kind === 'group') {
+                    try {
+                        const inboxRow = await this._shadowStore.read('bookmarkInbox', `node:${existing.bookmarkContainerId}`);
+                        pendingRemoval = Boolean(inboxRow && (inboxRow.latestEventType === 'removed' || inboxRow.dirtyRemove));
+                    } catch {
+                        pendingRemoval = false;
+                    }
+                }
+                if (containerNode && containerNode.kind === 'group' && !pendingRemoval) {
+                    await this._detachFolderMappings(existing.bookmarkContainerId, containerId);
+                    this._invalidateVerifiedFolder(existing.bookmarkContainerId, ctx);
+                } else {
+                    const updated = { ...existing, status: 'missing-folder', updatedAt: this._clock() };
+                    await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => tx.put('shadowContainers', updated));
                     ctx.missingContainers.add(containerId);
                     return null;
                 }
             } else {
-                expectedParentFolderId = await this._getRootFolder(ctx);
-            }
-            if (expectedParentFolderId && mapped.parentId !== expectedParentFolderId) {
-                // Parent mismatch: treat the mapping as detached and rebuild a fresh folder under the correct logical
-                // parent on export (also detaching descendant links so children never write into the moved folder).
-                await this._detachFolderMappings(existing.bookmarkContainerId, containerId);
-            } else {
-                ctx.containerFolderCache.set(containerId, existing.bookmarkContainerId);
-                return existing.bookmarkContainerId;
+                // Verify the ancestor chain and compute the expected parent bookmark ID from the logical parent container
+                // mapping: the shadow root folder for a session, the session subfolder for a root-level group, and the
+                // parent group folder for a child group. A folder whose live parent differs was moved externally.
+                let expectedParentFolderId = null;
+                if (containerNode && containerNode.kind === 'group') {
+                    expectedParentFolderId = await this._ensureContainerFolder(containerNode.containerId, ctx);
+                    if (!expectedParentFolderId) {
+                        ctx.missingContainers.add(containerId);
+                        return null;
+                    }
+                } else {
+                    expectedParentFolderId = await this._getRootFolder(ctx);
+                }
+                if (expectedParentFolderId && mapped.parentId !== expectedParentFolderId) {
+                    // Parent mismatch: treat the mapping as detached and rebuild a fresh folder under the correct logical
+                    // parent on export (also detaching descendant links so children never write into the moved folder).
+                    await this._detachFolderMappings(existing.bookmarkContainerId, containerId);
+                    this._invalidateVerifiedFolder(existing.bookmarkContainerId, ctx);
+                } else {
+                    ctx.containerFolderCache.set(containerId, existing.bookmarkContainerId);
+                    return existing.bookmarkContainerId;
+                }
             }
         }
-        const groupNode = await this._domain.getNode(containerId);
+        const groupNode = await loadContainerNode();
         if (groupNode && groupNode.kind === 'group') {
-            const existingLink = await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', containerId);
+            const existingLink = normalizeSingleShadowRecord(await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', containerId));
             let staleLinkedBookmarkId = null;
             if (existingLink) {
-                let linkedBookmark = null;
-                try {
-                    linkedBookmark = await this._gateway.get(existingLink.bookmarkId);
-                } catch {
-                    linkedBookmark = null;
-                }
+                const forceVerify = ctx.dirtyContainers?.has(containerId) === true;
+                const linkedBookmark = await this._verifyFolderBookmark(existingLink.bookmarkId, ctx, { force: forceVerify });
                 if (linkedBookmark && linkedBookmark.url == null) {
                     const parentFolderId = await this._ensureContainerFolder(groupNode.containerId, ctx);
                     if (!parentFolderId) {
@@ -1601,6 +1741,7 @@ export class BookmarkShadowCoordinator {
                         await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => {
                             tx.put('shadowContainers', containerRecord);
                         });
+                        this._rememberVerifiedFolder(linkedBookmark, ctx);
                         ctx.containerFolderCache.set(containerId, existingLink.bookmarkId);
                         ctx.touched.add(containerId);
                         return existingLink.bookmarkId;
@@ -1608,6 +1749,7 @@ export class BookmarkShadowCoordinator {
                     // The linked group folder exists but sits under the wrong parent: detach its subtree mappings and
                     // recreate the folder under the correct logical parent instead of exporting into the moved folder.
                     await this._detachFolderMappings(linkedBookmark.id, containerId);
+                    this._invalidateVerifiedFolder(linkedBookmark.id, ctx);
                 } else {
                     staleLinkedBookmarkId = existingLink.bookmarkId;
                 }
@@ -1644,6 +1786,7 @@ export class BookmarkShadowCoordinator {
                 tx.put('shadowLinks', link);
                 tx.put('shadowContainers', containerRecord);
             });
+            this._rememberVerifiedFolder(created, ctx);
             ctx.containerFolderCache.set(containerId, created.id);
             ctx.createdFolders.add(containerId);
             ctx.touched.add(containerId);
@@ -1673,6 +1816,7 @@ export class BookmarkShadowCoordinator {
         await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => {
             tx.put('shadowContainers', containerRecord);
         });
+        this._rememberVerifiedFolder(created, ctx);
         ctx.containerFolderCache.set(containerId, created.id);
         ctx.createdFolders.add(containerId);
         ctx.touched.add(containerId);
@@ -1701,16 +1845,26 @@ export class BookmarkShadowCoordinator {
         return link;
     }
 
-    async _loadItemState(item, expectedParentBookmarkId = null) {
+    async _loadItemState(item, expectedParentBookmarkId = null, ctx = null) {
         const { row, logicalId } = item;
-        let link = await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', logicalId);
-        let bookmarkId = link?.bookmarkId ?? row.bookmarkId ?? null;
+        let link = normalizeSingleShadowRecord(await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', logicalId));
+        let bookmarkId = link?.bookmarkId ?? null;
+        if (!bookmarkId && row.bookmarkId) {
+            // Ownership guard for stale/reused outbox bookmarkIds: before an upsert/move may write through row.bookmarkId,
+            // verify shadowLinks[row.bookmarkId]. A bookmark now mapped to a different live logical node (for example
+            // after forceNewSession/takeover re-import) must never be modified or moved via this stale fallback ID; treat
+            // row.bookmarkId as null so export creates a fresh bookmark for this logical item instead.
+            const owner = normalizeSingleShadowRecord(await this._shadowStore.read('shadowLinks', row.bookmarkId));
+            if (!owner || owner.logicalId === logicalId) bookmarkId = row.bookmarkId;
+        }
         let currentBookmark = null;
         if (bookmarkId) {
             try {
                 currentBookmark = await this._gateway.get(bookmarkId);
             } catch {
                 currentBookmark = null;
+                // Missing bookmark invalidates any cached folder verification for that ID so a later repair re-queries it.
+                this._invalidateVerifiedFolder(bookmarkId, ctx);
             }
         }
         // A stale in-memory outbox row can still carry a bookmarkId whose shadow link was detached during this pass
@@ -1856,7 +2010,7 @@ export class BookmarkShadowCoordinator {
 
     async _createItemBookmark(item, ctx, { index = undefined, skipClaim = false } = {}) {
         const { node, logicalId, folderId } = item;
-        let state = await this._loadItemState(item, folderId ?? null);
+        let state = await this._loadItemState(item, folderId ?? null, ctx);
         if (state.bookmarkId && state.currentBookmark) return state;
         if (node.kind === 'group') {
             const hadFolder = ctx.createdFolders.has(logicalId);
@@ -2015,21 +2169,19 @@ export class BookmarkShadowCoordinator {
             // a local rename never rewrites the externally moved folder and a fresh folder is created under the parent.
             const groupLink = normalizeSingleShadowRecord(await this._shadowStore.getByIndex('shadowLinks', 'byLogicalId', node.logicalId));
             if (groupLink?.bookmarkId) {
-                let mappedFolder = null;
-                try {
-                    mappedFolder = await this._gateway.get(groupLink.bookmarkId);
-                } catch {
-                    mappedFolder = null;
-                }
+                const mappedFolder = await this._verifyFolderBookmark(groupLink.bookmarkId, ctx, {
+                    force: ctx.dirtyContainers?.has(node.logicalId) === true
+                });
                 ctx.assertActive();
                 if (mappedFolder && mappedFolder.url == null && mappedFolder.parentId !== folderId) {
                     await this._detachFolderMappings(groupLink.bookmarkId, node.logicalId);
+                    this._invalidateVerifiedFolder(groupLink.bookmarkId, ctx);
                     ctx.containerFolderCache.delete(node.logicalId);
                 }
             }
         }
         const needsPosition = Boolean(row.dirtyPosition) || row.bookmarkId === null;
-        let state = await this._loadItemState(item, folderId);
+        let state = await this._loadItemState(item, folderId, ctx);
         const previousLink = state.link ?? null;
         let contentBase = null;
         let contentVerified = false;
@@ -2170,7 +2322,7 @@ export class BookmarkShadowCoordinator {
         const contentRevisionByLogicalId = new Map();
         for (const item of items) {
             ctx.assertActive();
-            let state = await this._loadItemState(item, folderId);
+            let state = await this._loadItemState(item, folderId, ctx);
             let contentBase = null;
             const hasContentDirty = Boolean(item.row.dirtyContent || item.row.dirtyGroupMeta || item.row.bookmarkId === null);
             if (state.bookmarkId && state.currentBookmark) {
@@ -2572,11 +2724,19 @@ export class BookmarkShadowCoordinator {
             // Materialization barrier: only committed IndexedDB state may be exported; never inside an IDB transaction or bookmark call.
             await this._domain.materializePending();
             ctx.assertActive();
+            // Pre-read outbox rows to identify containers with pending child work BEFORE mirroring: those containers must
+            // verify their folders fresh this pass (bypassing the cross-pass TTL cache) so vanished folders are repaired.
+            const preMirrorRows = await this._shadowStore.readAll('exportOutbox');
+            const preloadedNodes = new Map();
+            ctx.dirtyContainers = await this._collectDirtyExportContainers(preMirrorRows, preloadedNodes);
+            ctx.preloadedNodes = preloadedNodes;
+            ctx.mirrorRebuilt = false;
             // Mirror every persisted session (including brand-new empty sessions) before reading outbox rows so a fresh
             // session always has its subfolder even when it has zero tabs and zero outbox work.
             await this._mirrorUnmappedSessionFolders(ctx);
             ctx.assertActive();
-            const rawRows = await this._shadowStore.readAll('exportOutbox');
+            // A mirror rebuild during this pass may have cleared superseded session outbox rows: re-read them if so.
+            const rawRows = ctx.mirrorRebuilt ? await this._shadowStore.readAll('exportOutbox') : preMirrorRows;
             if (!rawRows || rawRows.length === 0) {
                 ctx.cleanSuccess = true;
                 return;
@@ -2604,7 +2764,9 @@ export class BookmarkShadowCoordinator {
                     deleteRows.push(row);
                     continue;
                 }
-                const node = await this._domain.getNode(row.logicalId);
+                const node = ctx.preloadedNodes?.has(row.logicalId)
+                    ? ctx.preloadedNodes.get(row.logicalId)
+                    : await this._domain.getNode(row.logicalId);
                 ctx.assertActive();
                 if (!node) continue;
                 if (await this._hasMissingContainerAncestor(node, ctx)) continue;
@@ -3516,6 +3678,7 @@ export class BookmarkShadowCoordinator {
         if (!createdRoot) {
             createdRoot = await this._writeBookmark(ctx, 'create', { parentId: rootFolderId, title: rootTitle });
         }
+        this._rememberVerifiedFolder(createdRoot, ctx);
         const now = this._clock();
         const containerOrders = new Map();
         const rootRecord = {
@@ -3548,6 +3711,7 @@ export class BookmarkShadowCoordinator {
                         if (!folder) {
                             folder = await this._writeBookmark(ctx, 'create', { parentId: parentFolderId, title });
                         }
+                        this._rememberVerifiedFolder(folder, ctx);
                         const linkNow = this._clock();
                         const link = {
                             bookmarkId: folder.id,
@@ -3638,15 +3802,19 @@ export class BookmarkShadowCoordinator {
                 const current = await this._shadowStore.read('exportOutbox', logicalId);
                 if (current && current.seq === expectedSeq) clearLogicalIds.push(logicalId);
             }
+            if (clearLogicalIds.length === 0 && !conflict) return;
             const resolvedAt = this._clock();
-            await this._shadowStore.runTransaction(['exportOutbox', 'shadowConflicts'], 'readwrite', tx => {
+            const stores = conflict ? ['exportOutbox', 'shadowConflicts'] : ['exportOutbox'];
+            await this._shadowStore.runTransaction(stores, 'readwrite', tx => {
                 for (const logicalId of clearLogicalIds) tx.delete('exportOutbox', logicalId);
-                tx.put('shadowConflicts', {
-                    ...conflict,
-                    status: 'resolved',
-                    resolution: 'restore-bookmark',
-                    resolvedAt
-                });
+                if (conflict) {
+                    tx.put('shadowConflicts', {
+                        ...conflict,
+                        status: 'resolved',
+                        resolution: 'restore-bookmark',
+                        resolvedAt
+                    });
+                }
             });
         });
         return createdRoot.id;
@@ -3694,10 +3862,11 @@ export class BookmarkShadowCoordinator {
                             ...deletedLinks.map(link => link.bookmarkId),
                             ...deletedContainers.map(container => container.bookmarkContainerId)
                         ].filter(Boolean))];
-                        const bookmarkIdSet = new Set(bookmarkIdsToRemove);
+                        // Outbox keyPath is logicalId: scope cleanup strictly to logical IDs that belonged to the deleted
+                        // session/containers (including the delete tombstones deleteSession just generated). Matching by a
+                        // shared or stale row.bookmarkId would drop another live session's pending upsert row.
                         const outboxRowsToDelete = currentOutbox.filter(row => sessionLogicalIds.has(row.logicalId)
-                            || sessionContainerIds.has(row.logicalId)
-                            || (row.bookmarkId && bookmarkIdSet.has(row.bookmarkId)));
+                            || sessionContainerIds.has(row.logicalId));
                         await this._shadowStore.runTransaction(['shadowLinks', 'shadowContainers', 'exportOutbox', 'shadowConflicts'], 'readwrite', tx => {
                             for (const link of deletedLinks) tx.delete('shadowLinks', link.bookmarkId);
                             for (const container of deletedContainers) tx.delete('shadowContainers', container.containerId);

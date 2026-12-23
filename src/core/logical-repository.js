@@ -2292,14 +2292,22 @@ export class LogicalRepository {
         };
     }
 
-    async attachLive(nativeTabSnapshot, logicalId) {
+    async attachLive(nativeTabSnapshot, logicalId, options = {}) {
         assertNonEmptyString(logicalId, 'logicalId');
+        if (!isRecordObject(options)) throw new TypeError('attachLive options must be an object');
         const snapshot = this.#normalizeNativeSnapshot(nativeTabSnapshot);
         return this.#withMutationLock(async () => {
             const plan = this.#newPlan();
             const node = await this.#getPlanNode(plan, logicalId);
             if (!node) throw new Error(`Logical node not found: ${logicalId}`);
             const existing = await this.#getPlanLive(plan, snapshot.nativeTabId);
+            // Preserve a pending unmount checkpoint marker when refreshing an existing liveLinks row: a racing attachLive
+            // must not silently clear unmountPending via whole-record write-set folding. Only a newly created row defaults
+            // to false; startup/native-closure reconciliation clears surviving rows explicitly through clearUnmountPending,
+            // while a caller that really wants the marker can request it through the explicit unmountPending option.
+            const unmountPending = options.unmountPending !== undefined
+                ? Boolean(options.unmountPending)
+                : existing?.unmountPending === true;
             // Always construct the full row for both new and existing nativeTabId attachments so a cross-window move
             // refreshes windowId and the target logical node's current sessionId on the existing liveLinks record too.
             const link = {
@@ -2313,7 +2321,7 @@ export class LogicalRepository {
                 lastKnownIndex: snapshot.lastKnownIndex,
                 lastPersistedUrl: node.url ?? '',
                 lastPersistedTitle: node.title ?? '',
-                unmountPending: false,
+                unmountPending,
                 updatedAt: this.#clock()
             };
             plan.liveChanges.set(link.nativeTabId, link);

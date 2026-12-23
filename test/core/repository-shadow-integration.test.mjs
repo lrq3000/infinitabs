@@ -972,3 +972,341 @@ test('integration 13: nested-group takeover removes all old conflicting session 
     await coordinator.dispose();
     void simulator; void gateway; void workTab; void outerTab; void innerTab;
 });
+
+test('integration 14: session-folder delete-logical outbox cleanup is scoped to deleted session logicalIds and keeps unrelated session rows', async () => {
+    const harness = await createHarness({ uuidPrefix: 'delete-guard' });
+    const { repo, driver, gateway, simulator, coordinator } = harness;
+    const s1 = await createSession(repo, 'DeleteScoped');
+    const tab1 = await createTab(repo, s1.sessionId, s1.sessionId, 'https://s1.example/', 'S1 tab');
+    const s2 = await createSession(repo, 'Survivor');
+    const tab2 = await createTab(repo, s2.sessionId, s2.sessionId, 'https://s2.example/', 'S2 tab');
+    await coordinator.init();
+    await coordinator.flushNow();
+    const containers = await shadowContainers(driver);
+    const s1Container = containers.find(container => container.containerId === s1.sessionId);
+    const s1Folder = s1Container.bookmarkContainerId;
+    const links = await shadowLinks(driver);
+    const link1 = links.find(link => link.logicalId === tab1.logicalId);
+    const link2 = links.find(link => link.logicalId === tab2.logicalId);
+    assert.ok(link1 && link2);
+    // A live outbox upsert row for session s2 whose bookmarkId is rewritten to a stale detached ID that also appears in
+    // session s1's delete cleanup candidates: cleanup must match by logicalId set membership, not by bookmarkId.
+    const edit2 = await repo.updateTabMetadata(tab2.logicalId, { title: 'S2 edited', url: 'https://s2-edited.example/' });
+    await edit2.materialized;
+    const originalRow = await driver.read('exportOutbox', tab2.logicalId);
+    assert.ok(originalRow);
+    const staleCollisionRow = { ...originalRow, bookmarkId: link1.bookmarkId };
+    await driver.runTransaction(['exportOutbox'], 'readwrite', tx => {
+        tx.put('exportOutbox', staleCollisionRow);
+    });
+    await driver.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+        tx.put('shadowConflicts', {
+            conflictId: 'delete-scoped-conflict',
+            type: 'session-folder',
+            logicalId: s1.sessionId,
+            bookmarkId: s1Folder,
+            localSnapshot: { containerId: s1.sessionId },
+            externalSnapshot: { removed: true },
+            baseSnapshot: s1Container,
+            createdAt: 1000,
+            status: 'pending'
+        });
+    });
+    const resolved = await coordinator.resolveConflict('delete-scoped-conflict', 'delete-logical', { confirmed: true });
+    assert.equal(resolved.status, 'resolved');
+    assert.equal(await repo.getSession(s1.sessionId), null);
+    // The surviving session s2 row keeps its exact seq and payload; deleted session s1 rows are gone.
+    assert.deepEqual(await driver.read('exportOutbox', tab2.logicalId), staleCollisionRow, 'unrelated session outbox row survives untouched');
+    assert.equal(await driver.read('exportOutbox', tab1.logicalId), undefined, 'deleted session outbox row removed');
+    await coordinator.flushNow();
+    assert.equal(await simulator.get(s1Folder).then(() => true, () => false), false, 'deleted session bookmark stays removed');
+    const s2Bookmark = await gateway.get(link2.bookmarkId);
+    assert.equal(s2Bookmark.title, 'S2 edited');
+    assert.equal(s2Bookmark.url, 'https://s2-edited.example/');
+    assert.equal((await outboxRows(driver)).length, 0);
+    await coordinator.dispose();
+});
+
+test('integration 15: forceNewSession requires allowTakeover for a bound folder, clears stale outbox rows, and stale bookmarkId rows never touch another live mapping', async () => {
+    const harness = await createHarness({ uuidPrefix: 'force-new' });
+    const { repo, driver, gateway, simulator, coordinator, importer } = harness;
+    const original = await createSession(repo, 'Reused');
+    const keepTab = await createTab(repo, original.sessionId, original.sessionId, 'https://keep.example/', 'Keep');
+    const dropTab = await createTab(repo, original.sessionId, original.sessionId, 'https://drop.example/', 'Drop');
+    await coordinator.init();
+    await coordinator.flushNow();
+    const root = await findRoot(gateway);
+    const folderId = (await shadowContainers(driver)).find(container => container.containerId === original.sessionId).bookmarkContainerId;
+    const linksBefore = await shadowLinks(driver);
+    const keepBookmarkId = linksBefore.find(link => link.logicalId === keepTab.logicalId).bookmarkId;
+    const dropBookmarkId = linksBefore.find(link => link.logicalId === dropTab.logicalId).bookmarkId;
+    // Pending old-session upsert and delete tombstone that reuse bookmark IDs contained in the imported folder.
+    const pendingEdit = await repo.updateTabMetadata(keepTab.logicalId, { title: 'Old pending edit', url: 'https://old-pending.example/' });
+    await pendingEdit.materialized;
+    const pendingDelete = await repo.deleteNodes([dropTab.logicalId]);
+    await pendingDelete.materialized;
+    const oldUpsert = await driver.read('exportOutbox', keepTab.logicalId);
+    const oldTombstone = await driver.read('exportOutbox', dropTab.logicalId);
+    assert.equal(oldUpsert.operation, 'upsert');
+    assert.equal(oldUpsert.bookmarkId, keepBookmarkId);
+    assert.equal(oldTombstone.operation, 'delete');
+    assert.equal(oldTombstone.bookmarkId, dropBookmarkId);
+    // forceNewSession over an already-bound folder must not silently create a second session mapped to the same folder.
+    await assert.rejects(
+        importer.importInitialFromBookmarks({ rootBookmarkId: root.id, sessionFolderIds: [folderId], forceNewSession: true }),
+        error => error?.code === 'BOOKMARK_FOLDER_ALREADY_BOUND'
+    );
+    assert.equal((await repo.listSessions()).length, 1, 'rejected forceNewSession imports nothing');
+    assert.deepEqual(await shadowLinks(driver), linksBefore, 'rejected forceNewSession leaves shadow links untouched');
+    assert.deepEqual(await driver.read('exportOutbox', keepTab.logicalId), oldUpsert, 'rejected forceNewSession leaves outbox untouched');
+    // With explicit takeover the new session takes over the folder mapping and clears old superseded outbox rows.
+    const imported = await importer.importInitialFromBookmarks({
+        rootBookmarkId: root.id,
+        sessionFolderIds: [folderId],
+        forceNewSession: true,
+        allowTakeover: true
+    });
+    assert.equal(imported.length, 1);
+    const newSessionId = imported[0].sessionId;
+    assert.notEqual(newSessionId, original.sessionId);
+    const linksAfterImport = await shadowLinks(driver);
+    const newKeepLink = linksAfterImport.find(link => link.bookmarkId === keepBookmarkId);
+    const newDropLink = linksAfterImport.find(link => link.bookmarkId === dropBookmarkId);
+    assert.ok(newKeepLink && newDropLink);
+    assert.notEqual(newKeepLink.logicalId, keepTab.logicalId);
+    assert.notEqual(newDropLink.logicalId, dropTab.logicalId);
+    const containersAfterImport = await shadowContainers(driver);
+    assert.equal(containersAfterImport.some(container => container.containerId === original.sessionId), false, 'old session container binding replaced');
+    assert.equal(containersAfterImport.find(container => container.containerId === newSessionId).bookmarkContainerId, folderId);
+    assert.equal(await driver.read('exportOutbox', keepTab.logicalId), undefined, 'old superseded upsert row cleared on takeover');
+    assert.equal(await driver.read('exportOutbox', dropTab.logicalId), undefined, 'old delete tombstone cleared before export');
+    // Defense in depth: a stale upsert row referencing the reused bookmarkId for the old logical node must not modify
+    // the bookmark now mapped to the new logical node; a stale delete tombstone must not remove it either.
+    const oldNode = await repo.getNode(keepTab.logicalId);
+    assert.ok(oldNode, 'old session logical node remains saved but detached');
+    await driver.runTransaction(['exportOutbox'], 'readwrite', tx => {
+        tx.put('exportOutbox', {
+            logicalId: keepTab.logicalId,
+            seq: 5000,
+            operation: 'upsert',
+            nodeKind: 'tab',
+            bookmarkId: keepBookmarkId,
+            dirtyContent: true,
+            dirtyPosition: false,
+            dirtyGroupMeta: false,
+            anchorLogicalId: null,
+            positionRelation: null,
+            tombstone: null,
+            revision: oldNode.revision
+        });
+        tx.put('exportOutbox', {
+            logicalId: 'stale-force-delete',
+            seq: 5001,
+            operation: 'delete',
+            nodeKind: 'tab',
+            bookmarkId: dropBookmarkId,
+            dirtyContent: false,
+            dirtyPosition: false,
+            dirtyGroupMeta: false,
+            anchorLogicalId: null,
+            positionRelation: null,
+            tombstone: { title: 'Drop', url: 'https://drop.example/', parentBookmarkId: folderId },
+            revision: 9
+        });
+    });
+    await coordinator.flushNow();
+    await coordinator.flushNow();
+    const keepBookmark = await gateway.get(keepBookmarkId);
+    assert.equal(keepBookmark.title, 'Keep', 'stale upsert row never overwrites bookmark owned by another live logicalId');
+    assert.equal(keepBookmark.url, 'https://keep.example/');
+    const dropBookmark = await gateway.get(dropBookmarkId);
+    assert.equal(dropBookmark.title, 'Drop', 'stale tombstone row never deletes bookmark owned by another live logicalId');
+    assert.equal(dropBookmark.url, 'https://drop.example/');
+    const finalLinks = await shadowLinks(driver);
+    assert.equal(finalLinks.find(link => link.bookmarkId === keepBookmarkId).logicalId, newKeepLink.logicalId);
+    assert.equal(finalLinks.find(link => link.bookmarkId === dropBookmarkId).logicalId, newDropLink.logicalId);
+    assert.equal(await gateway.get(keepBookmarkId).then(node => node.id), keepBookmarkId);
+    assert.equal((await outboxRows(driver)).length, 0, 'no stale outbox row survives after flush');
+    // The stale upsert for the old logical node is redirected to a distinct newly created bookmark in the old session folder.
+    const oldSessionFolder = await driver.read('shadowContainers', original.sessionId);
+    if (oldSessionFolder) {
+        const oldChildren = await gateway.getChildren(oldSessionFolder.bookmarkContainerId);
+        assert.equal(oldChildren.some(child => child.id === keepBookmarkId), false, 'old session folder never contains the taken-over bookmark');
+        assert.ok(oldChildren.some(child => child.title === 'Old pending edit'), 'stale upsert created a fresh bookmark for the old logical node');
+    }
+    assert.equal((await driver.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length, 0);
+    void simulator;
+    await coordinator.dispose();
+});
+
+test('integration 16: vanished ok session folder missed by inbox is recreated on flush with all groups/tabs re-mirrored and no stale links', async () => {
+    const harness = await createHarness({ uuidPrefix: 'vanished-mirror' });
+    const { repo, driver, gateway, simulator, coordinator, counted } = harness;
+    const session = await createSession(repo, 'Vanished');
+    const tabA = await createTab(repo, session.sessionId, session.sessionId, 'https://a.example/', 'A');
+    const group = await createGroup(repo, session.sessionId, session.sessionId, 'Bucket', 'green');
+    const tabG = await createTab(repo, session.sessionId, group.logicalId, 'https://g.example/', 'G');
+    const tabB = await createTab(repo, session.sessionId, session.sessionId, 'https://b.example/', 'B');
+    await coordinator.init();
+    await coordinator.flushNow();
+    const oldContainers = await shadowContainers(driver);
+    const oldSessionContainer = oldContainers.find(container => container.containerId === session.sessionId);
+    const oldGroupContainer = oldContainers.find(container => container.containerId === group.logicalId);
+    const oldFolderId = oldSessionContainer.bookmarkContainerId;
+    const oldGroupFolderId = oldGroupContainer.bookmarkContainerId;
+    const oldLinks = await shadowLinks(driver);
+    const oldBookmarkIds = new Set(oldLinks.map(link => link.bookmarkId));
+    assert.ok(oldBookmarkIds.size >= 4);
+    // Simulate a missed external deletion event: dispose the subscribed coordinator first, remove the whole folder
+    // subtree directly, then restart a fresh coordinator over the same repository/store without any inbox row.
+    await coordinator.dispose();
+    await simulator.removeTree(oldFolderId);
+    assert.equal(await simulator.get(oldFolderId).then(() => true, () => false), false);
+    assert.equal((await driver.readAll('bookmarkInbox')).length, 0);
+    const restarted = new BookmarkShadowCoordinator({
+        gateway,
+        domain: repo,
+        shadowStore: driver,
+        timers: harness.timers,
+        clock: harness.clock
+    });
+    await restarted.init();
+    const status = await restarted.flushNow();
+    assert.equal(status.lastError, null);
+    const root = await findRoot(gateway);
+    const sessionFolders = await gateway.getChildren(root.id);
+    assert.equal(sessionFolders.filter(folder => folder.title === 'Vanished').length, 1, 'exactly one replacement session folder');
+    const newSessionFolder = sessionFolders.find(folder => folder.title === 'Vanished');
+    assert.notEqual(newSessionFolder.id, oldFolderId);
+    const newContainers = await shadowContainers(driver);
+    const newSessionContainer = newContainers.find(container => container.containerId === session.sessionId);
+    assert.equal(newSessionContainer.status, 'ok');
+    assert.equal(newSessionContainer.bookmarkContainerId, newSessionFolder.id);
+    const newGroupContainer = newContainers.find(container => container.containerId === group.logicalId);
+    assert.equal(newGroupContainer.status, 'ok');
+    const newGroupFolder = await gateway.get(newGroupContainer.bookmarkContainerId);
+    assert.equal(newGroupFolder.parentId, newSessionFolder.id);
+    assert.equal(newGroupFolder.title, 'Bucket [green]');
+    const newLinks = await shadowLinks(driver);
+    assert.equal(newLinks.some(link => oldBookmarkIds.has(link.bookmarkId)), false, 'no stale dead bookmarkIds remain in shadowLinks');
+    assert.equal(newLinks.length, 4, 'one link per group/tab');
+    const bookmarkFor = logicalId => {
+        const link = newLinks.find(candidate => candidate.logicalId === logicalId);
+        assert.ok(link, `link for ${logicalId}`);
+        return link.bookmarkId;
+    };
+    const bmA = bookmarkFor(tabA.logicalId);
+    const bmG = bookmarkFor(tabG.logicalId);
+    const bmGroup = bookmarkFor(group.logicalId);
+    const bmB = bookmarkFor(tabB.logicalId);
+    assert.equal(bmGroup, newGroupContainer.bookmarkContainerId);
+    const folderA = await gateway.get(bmA);
+    const folderG = await gateway.get(bmG);
+    const folderB = await gateway.get(bmB);
+    assert.equal(folderA.parentId, newSessionFolder.id);
+    assert.equal(folderA.url, 'https://a.example/');
+    assert.equal(folderG.parentId, newGroupFolder.id);
+    assert.equal(folderG.url, 'https://g.example/');
+    assert.equal(folderB.parentId, newSessionFolder.id);
+    assert.equal(folderB.url, 'https://b.example/');
+    assert.deepEqual((await gateway.getChildren(newSessionFolder.id)).map(child => child.id), [bmA, bmGroup, bmB]);
+    assert.deepEqual((await gateway.getChildren(newGroupFolder.id)).map(child => child.id), [bmG]);
+    assert.equal((await outboxRows(driver)).length, 0);
+    assert.equal((await driver.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length, 0);
+    // Immediate repeat flush stays clean and does not duplicate the recreated folders/tabs.
+    counted.resetCounts();
+    await restarted.flushNow();
+    assert.equal(counted.writeCalls(), 0);
+    assert.deepEqual((await gateway.getChildren(newSessionFolder.id)).map(child => child.id), [bmA, bmGroup, bmB]);
+    assert.equal(await simulator.get(oldFolderId).then(() => true, () => false), false);
+    await restarted.dispose();
+});
+
+test('integration 17: missing tab bookmark for an existing shadow link is recreated on export with shadow link remapped in one transaction', async () => {
+    const harness = await createHarness({ uuidPrefix: 'missing-item' });
+    const { repo, driver, gateway, simulator, coordinator } = harness;
+    const session = await createSession(repo, 'MissingItem');
+    const tab = await createTab(repo, session.sessionId, session.sessionId, 'https://original.example/', 'Original');
+    await coordinator.init();
+    await coordinator.flushNow();
+    const sessionFolder = (await shadowContainers(driver)).find(container => container.containerId === session.sessionId).bookmarkContainerId;
+    const oldLink = (await shadowLinks(driver)).find(link => link.logicalId === tab.logicalId);
+    const oldBookmarkId = oldLink.bookmarkId;
+    // Simulate a missed external single-bookmark deletion: dispose the subscribed coordinator, remove only the tab
+    // bookmark (folder survives), restart a fresh coordinator, then create dirty content that still carries the old ID.
+    await coordinator.dispose();
+    await simulator.remove(oldBookmarkId);
+    const restarted = new BookmarkShadowCoordinator({
+        gateway,
+        domain: repo,
+        shadowStore: driver,
+        timers: harness.timers,
+        clock: harness.clock
+    });
+    await restarted.init();
+    const edit = await repo.updateTabMetadata(tab.logicalId, { title: 'Recreated', url: 'https://recreated.example/' });
+    await edit.materialized;
+    const pendingRow = await driver.read('exportOutbox', tab.logicalId);
+    assert.equal(pendingRow.bookmarkId, oldBookmarkId, 'outbox row still carries the dead bookmark id before export');
+    await restarted.flushNow();
+    const linkAfter = (await shadowLinks(driver)).find(link => link.logicalId === tab.logicalId);
+    assert.ok(linkAfter);
+    assert.notEqual(linkAfter.bookmarkId, oldBookmarkId);
+    assert.equal(await driver.read('shadowLinks', oldBookmarkId), undefined, 'old shadow link row deleted when remapped');
+    const recreated = await gateway.get(linkAfter.bookmarkId);
+    assert.equal(recreated.parentId, sessionFolder);
+    assert.equal(recreated.title, 'Recreated');
+    assert.equal(recreated.url, 'https://recreated.example/');
+    assert.equal((await outboxRows(driver)).length, 0);
+    assert.equal((await driver.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length, 0);
+    await restarted.dispose();
+});
+
+test('integration 18: verified ok folder cache avoids repeat gateway.get on immediate flush while dirty child work still verifies and exports', async () => {
+    const harness = await createHarness({ uuidPrefix: 'verified-cache' });
+    const { repo, driver, gateway, coordinator } = harness;
+    const session = await createSession(repo, 'CachedFolder');
+    const group = await createGroup(repo, session.sessionId, session.sessionId, 'Nested', 'blue');
+    const firstTab = await createTab(repo, session.sessionId, session.sessionId, 'https://first.example/', 'First');
+    const groupTab = await createTab(repo, session.sessionId, group.logicalId, 'https://group.example/', 'Group tab');
+    await coordinator.init();
+    await coordinator.flushNow();
+    const containers = await shadowContainers(driver);
+    const sessionFolderId = containers.find(container => container.containerId === session.sessionId).bookmarkContainerId;
+    const groupFolderId = containers.find(container => container.containerId === group.logicalId).bookmarkContainerId;
+    assert.ok(await gateway.get(sessionFolderId));
+    assert.ok(await gateway.get(groupFolderId));
+    const getCalls = [];
+    const originalGet = gateway.get.bind(gateway);
+    gateway.get = async bookmarkId => {
+        getCalls.push(String(bookmarkId));
+        return originalGet(bookmarkId);
+    };
+    const countGetsFor = id => getCalls.filter(candidate => candidate === String(id)).length;
+    // Immediate second flush on unchanged sessions reuses the in-memory verification cache: zero repeat gateway.get.
+    await coordinator.flushNow();
+    assert.equal(getCalls.length, 0, `unchanged immediate flush should not call gateway.get again: ${JSON.stringify(getCalls)}`);
+    // Dirty child creation verifies its session/group folder chain exactly once per pass and exports into the folder.
+    const createdTab = await createTab(repo, session.sessionId, session.sessionId, 'https://created.example/', 'Created');
+    await coordinator.flushNow();
+    assert.equal(countGetsFor(sessionFolderId), 1, 'dirty child pass verifies session folder at most once (shared per-pass cache)');
+    assert.equal(countGetsFor(groupFolderId), 0, 'unchanged sibling group folder is not re-queried');
+    const createdLink = (await shadowLinks(driver)).find(link => link.logicalId === createdTab.logicalId);
+    assert.ok(createdLink);
+    assert.equal((await gateway.get(createdLink.bookmarkId)).parentId, sessionFolderId);
+    assert.equal((await gateway.get(createdLink.bookmarkId)).url, 'https://created.example/');
+    // Dirty nested group child edit verifies both group and session folders at most once each in the same pass.
+    getCalls.length = 0;
+    const groupEdit = await repo.updateTabMetadata(groupTab.logicalId, { title: 'Group edited', url: 'https://group-edited.example/' });
+    await groupEdit.materialized;
+    await coordinator.flushNow();
+    assert.equal(countGetsFor(groupFolderId), 1, 'dirty group container verified exactly once per pass');
+    assert.equal(countGetsFor(sessionFolderId), 1, 'ancestor session container verified at most once per pass');
+    assert.equal((await gateway.get((await shadowLinks(driver)).find(link => link.logicalId === groupTab.logicalId).bookmarkId)).title, 'Group edited');
+    assert.equal((await outboxRows(driver)).length, 0);
+    // Another clean flush after the dirty pass returns to zero repeat folder verification.
+    getCalls.length = 0;
+    await coordinator.flushNow();
+    assert.equal(getCalls.length, 0, 'clean flush after dirty pass uses cached verification again');
+    await coordinator.dispose();
+});

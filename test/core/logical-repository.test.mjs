@@ -2101,3 +2101,53 @@ test('attachLive refreshes windowId and sessionId on an existing liveLinks row a
     assert.equal(rowA.sessionId, s2.sessionId);
     assert.equal(rowA.windowId, 1);
 });
+
+test('attachLive preserves existing unmountPending across refresh and racing checkpoint materialization; only new rows default false', async () => {
+    const { repo, driver } = await createHarness({ createUuid: createUuidFactory('attach-pending') });
+    const session = await createSessionAndFlush(repo, 'AttachPending');
+    const tab = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://before.test', title: 'Before' });
+    await tab.materialized;
+    await flush(repo);
+    const attach = await repo.attachLive({ id: 730, windowId: 1, groupId: -1, url: 'https://before.test', title: 'Before', index: 0 }, tab.value.logicalId);
+    await attach.materialized;
+    assert.equal((await driver.read('liveLinks', 730)).unmountPending, false, 'new liveLinks row defaults unmountPending false');
+    // Materialize an unmount checkpoint so the liveLinks row carries a pending marker.
+    const checkpoint = await repo.commitLiveMetadataCheckpoint([{ nativeTabId: 730, logicalId: tab.value.logicalId }], {
+        url: 'https://pending.test/',
+        title: 'Pending'
+    });
+    await checkpoint.materialized;
+    assert.equal((await driver.read('liveLinks', 730)).unmountPending, true);
+    // A later window refresh on the existing row must preserve the still-pending unmount marker.
+    const refreshed = await repo.attachLive({ id: 730, windowId: 2, groupId: -1, url: 'https://pending.test/', title: 'Pending', index: 0 }, tab.value.logicalId);
+    await refreshed.materialized;
+    let row = await driver.read('liveLinks', 730);
+    assert.equal(row.windowId, 2);
+    assert.equal(row.unmountPending, true, 'refresh after checkpoint materialization keeps unmountPending true');
+    // A refresh racing a blocked checkpoint materialization must also preserve the marker through whole-record folding.
+    const gate = armTransactionGate(driver, info => info.mode === 'readwrite' && info.storeNames.includes('nodes') && info.storeNames.includes('exportOutbox'));
+    const racingCheckpoint = await repo.commitLiveMetadataCheckpoint([{ nativeTabId: 730, logicalId: tab.value.logicalId }], {
+        url: 'https://race.test/',
+        title: 'Race'
+    });
+    await racingCheckpoint.durable;
+    await gate.entered;
+    const racingAttach = await repo.attachLive({ id: 730, windowId: 3, groupId: -1, url: 'https://race.test/', title: 'Race', index: 0 }, tab.value.logicalId);
+    gate.release();
+    gate.clear();
+    await Promise.all([racingCheckpoint.materialized, racingAttach.materialized]);
+    row = await driver.read('liveLinks', 730);
+    assert.equal(row.windowId, 3);
+    assert.equal(row.unmountPending, true, 'racing attachLive refresh keeps unmountPending true until explicit clear');
+    // Startup/closure reconciliation clears the marker explicitly through the normal mutation; new rows still default false.
+    const cleared = await repo.clearUnmountPending([730]);
+    await cleared.materialized;
+    assert.equal((await driver.read('liveLinks', 730)).unmountPending, false);
+    const newAttach = await repo.attachLive({ id: 731, windowId: 1, groupId: -1, url: 'https://new.test/', title: 'New', index: 0 }, tab.value.logicalId);
+    await newAttach.materialized;
+    assert.equal((await driver.read('liveLinks', 731)).unmountPending, false);
+    // An explicit option still lets a caller request the pending marker on a refresh.
+    const optAttach = await repo.attachLive({ id: 731, windowId: 2, groupId: -1, url: 'https://new.test/', title: 'New', index: 0 }, tab.value.logicalId, { unmountPending: true });
+    await optAttach.materialized;
+    assert.equal((await driver.read('liveLinks', 731)).unmountPending, true);
+});

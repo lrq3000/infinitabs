@@ -867,6 +867,94 @@ async () => {
         });
     });
 
+    await scenario('12-integration-minors-cache-vanished-mirror-force-new-and-attach-pending', async () => {
+        await withEnv('minor-mirror-cache', async env => {
+            const { repo, store, coordinator } = env;
+            const session = await createSession(repo, 'VanishedReal');
+            const tab = await createTab(repo, session.sessionId, session.sessionId, 'https://vanish.example/', 'Vanish');
+            const group = await createGroup(repo, session.sessionId, session.sessionId, 'VGroup', 'blue');
+            const groupTab = await createTab(repo, session.sessionId, group.logicalId, 'https://vgroup.example/', 'VGroup tab');
+            await coordinator.init();
+            await coordinator.flushNow();
+            const containers = await store.readAll('shadowContainers');
+            const oldFolder = containers.find(container => container.containerId === session.sessionId).bookmarkContainerId;
+            resetCounts();
+            await coordinator.flushNow();
+            check('immediate unchanged flush uses folder verification cache (zero bookmark get calls)', (counts.get || 0) === 0, counts);
+            await coordinator.dispose();
+            await chrome.bookmarks.removeTree(oldFolder);
+            const restarted = new BookmarkShadowCoordinator({ gateway, domain: repo, shadowStore: store, timers: new FakeTimers(), clock: env.clock });
+            await restarted.init();
+            await restarted.flushNow();
+            const root = await findRoot();
+            const newFolder = (await chrome.bookmarks.getChildren(root.id)).find(folder => folder.title === 'VanishedReal');
+            check('vanished ok session folder recreated as single replacement', Boolean(newFolder) && newFolder.id !== oldFolder, newFolder);
+            const newLinks = await store.readAll('shadowLinks');
+            const newContainers = await store.readAll('shadowContainers');
+            const newGroupContainer = newContainers.find(container => container.containerId === group.logicalId);
+            let allLinksExist = newLinks.length === 3;
+            for (const link of newLinks) {
+                if (!(await bookmarkExists(link.bookmarkId))) allLinksExist = false;
+            }
+            check('vanished mirror recreated all group/tab links pointing to existing bookmarks', allLinksExist, newLinks);
+            const groupFolder = (await chrome.bookmarks.get(newGroupContainer.bookmarkContainerId))[0];
+            const tabLink = newLinks.find(link => link.logicalId === tab.logicalId);
+            const groupTabLink = newLinks.find(link => link.logicalId === groupTab.logicalId);
+            check('re-mirrored group/tabs placed inside recreated session folder',
+                (await chrome.bookmarks.get(tabLink.bookmarkId))[0].parentId === newFolder.id
+                && groupFolder.parentId === newFolder.id
+                && (await chrome.bookmarks.get(groupTabLink.bookmarkId))[0].parentId === groupFolder.id, { newFolder, groupFolder });
+            await restarted.dispose();
+        });
+        await withEnv('minor-force-new', async env => {
+            const { repo, store, coordinator, importer } = env;
+            const original = await createSession(repo, 'ForceReal');
+            const tab = await createTab(repo, original.sessionId, original.sessionId, 'https://force.example/', 'Force');
+            await coordinator.init();
+            await coordinator.flushNow();
+            const root = await findRoot();
+            const folder = (await store.readAll('shadowContainers')).find(container => container.containerId === original.sessionId).bookmarkContainerId;
+            const bookmarkId = (await store.readAll('shadowLinks')).find(link => link.logicalId === tab.logicalId).bookmarkId;
+            const edit = await repo.updateTabMetadata(tab.logicalId, { title: 'Old edit', url: 'https://old-force.example/' });
+            await edit.materialized;
+            let rejection = null;
+            try {
+                await importer.importInitialFromBookmarks({ rootBookmarkId: root.id, sessionFolderIds: [folder], forceNewSession: true });
+            } catch (error) {
+                rejection = error;
+            }
+            check('forceNewSession on bound folder requires allowTakeover', rejection && rejection.code === 'BOOKMARK_FOLDER_ALREADY_BOUND', rejection && rejection.code);
+            const imported = await importer.importInitialFromBookmarks({ rootBookmarkId: root.id, sessionFolderIds: [folder], forceNewSession: true, allowTakeover: true });
+            const newLink = (await store.readAll('shadowLinks')).find(link => link.bookmarkId === bookmarkId);
+            check('allowTakeover forceNewSession remaps bookmark to fresh logical node', imported.length === 1 && Boolean(newLink) && newLink.logicalId !== tab.logicalId, newLink);
+            check('allowTakeover forceNewSession clears superseded old outbox row', (await store.read('exportOutbox', tab.logicalId)) === undefined);
+            await store.runTransaction(['exportOutbox'], 'readwrite', tx => {
+                tx.put('exportOutbox', {
+                    logicalId: tab.logicalId, seq: 9000, operation: 'upsert', nodeKind: 'tab', bookmarkId,
+                    dirtyContent: true, dirtyPosition: false, dirtyGroupMeta: false, anchorLogicalId: null, positionRelation: null,
+                    tombstone: null, revision: 3
+                });
+            });
+            await coordinator.flushNow();
+            await coordinator.flushNow();
+            const bookmark = (await chrome.bookmarks.get(bookmarkId))[0];
+            check('stale reused-bookmark outbox upsert never modifies taken-over bookmark', bookmark.title === 'Force' && bookmark.url === 'https://force.example/', bookmark);
+        });
+        await withEnv('minor-attach', async env => {
+            const { repo, store } = env;
+            const session = await createSession(repo, 'AttachReal');
+            const tab = await createTab(repo, session.sessionId, session.sessionId, 'https://attach.example/', 'Attach');
+            const attach = await repo.attachLive({ id: 910, windowId: 1, groupId: -1, url: 'https://attach.example/', title: 'Attach', index: 0 }, tab.logicalId);
+            await attach.materialized;
+            const checkpoint = await repo.commitLiveMetadataCheckpoint([{ nativeTabId: 910, logicalId: tab.logicalId }], { url: 'https://checkpoint.example/', title: 'Checkpoint' });
+            await checkpoint.materialized;
+            const refresh = await repo.attachLive({ id: 910, windowId: 2, groupId: -1, url: 'https://checkpoint.example/', title: 'Checkpoint', index: 0 }, tab.logicalId);
+            await refresh.materialized;
+            const row = await store.read('liveLinks', 910);
+            check('attachLive refresh preserves pending unmount marker and updates window', row.unmountPending === true && row.windowId === 2, row);
+        });
+    });
+
     evidence.createdAt = new Date().toISOString();
     return { passed: checks.length, total: checks.length, checks, scenarios, evidence };
 }
