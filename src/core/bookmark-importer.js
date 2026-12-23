@@ -2,6 +2,7 @@
 // Builds deterministic session/group/tab plans plus shadowLinks base records from one session bookmark subtree without calling chrome.bookmarks or touching IndexedDB; the later importer/restore integration lane supplies the gateway subtree read and repository writes.
 
 import { parseGroupTitle as defaultParseGroupTitle } from '../utils.js';
+import { computeBookmarkOrderHash } from './bookmark-shadow.js';
 
 // Spacing between consecutive item labels in a container, matching the LABEL_GAP exported by order-labels.js on the sibling integration branch. Kept as a local constant here because order-labels.js is not merged into this planner branch yet; integration should reuse the shared symbol. Large spacing leaves midpoint room between labels for cheap future insertions without renumbering siblings.
 export const IMPORT_LABEL_GAP = 1048576;
@@ -273,4 +274,376 @@ export function validateBookmarkImportPlan(plan) {
     const errors = collectPlanNodeErrors(plan);
     if (errors.length > 0) throw new BookmarkImportValidationError(errors);
     return true;
+}
+
+/**
+ * Derives the persisted shadowLinks and shadowContainers base records for one imported session plan.
+ * Session roots map through shadowContainers(sessionId -> session folder bookmark); each group node's logicalId also
+ * becomes its containerId and its shadowLinks entry (bookmarkId -> logicalId) supplies the group folder bookmark ID.
+ * baseOrderHash is initialized to null here; BookmarkImporter fills it from the plan order before writing.
+ * @param {object} plan
+ * @param {{ now?: number }} options
+ * @returns {{ links: object[], containers: object[] }}
+ */
+export function collectSessionLinksForShadowContainers(plan, { now = 0 } = {}) {
+    validateBookmarkImportPlan(plan);
+    if (typeof now !== 'number' || !Number.isFinite(now)) throw new TypeError('now must be a finite number');
+    const links = plan.links.map(link => ({
+        bookmarkId: link.bookmarkId,
+        logicalId: link.logicalId,
+        kind: link.kind,
+        baseTitle: link.baseTitle,
+        baseUrl: link.baseUrl,
+        baseParentBookmarkId: link.baseParentBookmarkId,
+        lastExportedRevision: link.lastExportedRevision,
+        updatedAt: link.updatedAt
+    }));
+    const linkByLogicalId = new Map(links.map(link => [link.logicalId, link]));
+    const containers = [{
+        containerId: plan.sessionPlan.sessionId,
+        bookmarkContainerId: plan.sessionPlan.bookmarkContainerId,
+        baseOrderHash: null,
+        status: 'ok',
+        updatedAt: now
+    }];
+    for (const groupNode of plan.groupNodes) {
+        const groupLink = linkByLogicalId.get(groupNode.logicalId);
+        if (!groupLink) throw new Error(`Import plan group node ${groupNode.logicalId} has no shadow link`);
+        containers.push({
+            containerId: groupNode.logicalId,
+            bookmarkContainerId: groupLink.bookmarkId,
+            baseOrderHash: null,
+            status: 'ok',
+            updatedAt: now
+        });
+    }
+    return { links, containers };
+}
+
+/**
+ * Bookmark recovery/restore service. Reads bookmark subtrees only through the gateway on explicit initial recovery or
+ * confirmed restore paths, delegates administrative node/session writes to domain.importBookmarkPlan, and owns the
+ * shadowLinks/shadowContainers base mappings and target-session outbox cleanup after import commits.
+ */
+export class BookmarkImporter {
+    constructor({ gateway, domain, shadowStore = domain?.store, now = () => Date.now(), createUuid = null } = {}) {
+        if (!gateway || typeof gateway !== 'object') throw new TypeError('BookmarkImporter requires a gateway');
+        if (!domain || typeof domain !== 'object') throw new TypeError('BookmarkImporter requires a domain port');
+        if (!shadowStore || typeof shadowStore.runTransaction !== 'function') {
+            throw new TypeError('BookmarkImporter requires a shadowStore implementing LogicalStore methods');
+        }
+        this._gateway = gateway;
+        this._domain = domain;
+        this._shadowStore = shadowStore;
+        this._now = typeof now === 'function' ? now : () => Date.now();
+        this._createUuid = typeof createUuid === 'function'
+            ? createUuid
+            : () => {
+                if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+                throw new Error('BookmarkImporter requires an injected createUuid function when crypto.randomUUID is unavailable');
+            };
+    }
+
+    async _readRootChildren(rootBookmarkId) {
+        const subtree = await this._gateway.getSubTree(rootBookmarkId);
+        return Array.isArray(subtree?.children) ? subtree.children : [];
+    }
+
+    /**
+     * Locates the InfiniTabs Sessions bookmark root (falling back to legacy LazyTabs Sessions title only when no exact
+     * current title exists) among top-level bookmark-bar folders and returns all candidate duplicates without merging them.
+     */
+    async discoverRoot({ rootTitle = 'InfiniTabs Sessions', oldTitle = 'LazyTabs Sessions', rootBookmarkId = null } = {}) {
+        if (rootBookmarkId !== null && rootBookmarkId !== undefined) {
+            // Explicit rootBookmarkId: verify that exact folder via gateway.get without scanning the bookmark bar subtree.
+            let node = null;
+            try {
+                node = await this._gateway.get(rootBookmarkId);
+            } catch {
+                node = null;
+            }
+            if (!node || node.url != null) return { rootId: null, candidates: [] };
+            return {
+                rootId: node.id,
+                candidates: [{ id: node.id, title: node.title, parentId: node.parentId ?? null }]
+            };
+        }
+        const barSubtree = await this._gateway.getSubTree('1');
+        const children = Array.isArray(barSubtree?.children) ? barSubtree.children : [];
+        const candidates = children
+            .filter(child => child.url == null && (child.title === rootTitle || child.title === oldTitle))
+            .map(child => ({ id: child.id, title: child.title, parentId: barSubtree.id ?? '1' }));
+        const exact = candidates.find(candidate => candidate.title === rootTitle);
+        if (exact) return { rootId: exact.id, candidates };
+        const legacy = candidates.find(candidate => candidate.title === oldTitle);
+        return { rootId: legacy?.id ?? null, candidates };
+    }
+
+    async _deriveContainerOrderHashes(plan) {
+        const linkByLogical = new Map(plan.links.map(link => [link.logicalId, link.bookmarkId]));
+        const childrenByContainer = new Map();
+        for (const node of [...plan.groupNodes, ...plan.tabNodes]) {
+            let list = childrenByContainer.get(node.containerId);
+            if (!list) {
+                list = [];
+                childrenByContainer.set(node.containerId, list);
+            }
+            list.push(node);
+        }
+        const hashes = new Map();
+        const containerIds = [plan.sessionPlan.sessionId, ...plan.groupNodes.map(group => group.logicalId)];
+        for (const containerId of containerIds) {
+            const children = childrenByContainer.get(containerId) ?? [];
+            children.sort((left, right) => left.label - right.label);
+            const bookmarkIds = children.map(node => linkByLogical.get(node.logicalId)).filter(Boolean);
+            hashes.set(containerId, await computeBookmarkOrderHash(bookmarkIds));
+        }
+        return hashes;
+    }
+
+    async _putRecordsInBatches(storeName, records, batchSize = 200) {
+        for (let offset = 0; offset < records.length; offset += batchSize) {
+            const slice = records.slice(offset, offset + batchSize);
+            await this._shadowStore.runTransaction([storeName], 'readwrite', tx => {
+                for (const record of slice) tx.put(storeName, record);
+            });
+        }
+    }
+
+    async _writeSessionShadowMappings(plan, batchSize = 200) {
+        const mapping = collectSessionLinksForShadowContainers(plan, { now: this._now() });
+        const orderHashes = await this._deriveContainerOrderHashes(plan);
+        const containers = mapping.containers.map(container => ({
+            ...container,
+            baseOrderHash: orderHashes.get(container.containerId) ?? null
+        }));
+        await this._putRecordsInBatches('shadowLinks', mapping.links, batchSize);
+        await this._putRecordsInBatches('shadowContainers', containers, batchSize);
+        return { links: mapping.links, containers };
+    }
+
+    async _readNodesForSession(sessionId) {
+        if (typeof this._shadowStore.getAllByIndex === 'function') {
+            try {
+                const rows = await this._shadowStore.getAllByIndex('nodes', 'bySessionId', sessionId);
+                if (Array.isArray(rows)) return rows;
+            } catch { /* fall through to readAll */ }
+        }
+        try {
+            return (await this._shadowStore.readAll('nodes')).filter(node => node.sessionId === sessionId);
+        } catch {
+            return [];
+        }
+    }
+
+    /** Captures only the target session's previous shadow mappings and outbox seqs so other sessions stay untouched. */
+    async _collectExistingSessionShadowState(sessionId, folderBookmarkId = null) {
+        const oldSessionNodes = await this._readNodesForSession(sessionId);
+        const oldLogicalIds = new Set(oldSessionNodes.map(node => node.logicalId));
+        const oldGroupLogicalIds = new Set(oldSessionNodes.filter(node => node.kind === 'group').map(node => node.logicalId));
+        const allContainers = await this._shadowStore.readAll('shadowContainers');
+        const oldContainers = allContainers.filter(container => container.containerId === sessionId
+            || oldGroupLogicalIds.has(container.containerId)
+            || (folderBookmarkId !== null && container.bookmarkContainerId === folderBookmarkId));
+        const oldContainerIds = new Set(oldContainers.map(container => container.containerId));
+        const oldFolderBookmarkIds = new Set(oldContainers.map(container => container.bookmarkContainerId));
+        const allLinks = await this._shadowStore.readAll('shadowLinks');
+        const oldLinks = allLinks.filter(link => oldLogicalIds.has(link.logicalId)
+            || oldContainerIds.has(link.logicalId)
+            || oldFolderBookmarkIds.has(link.baseParentBookmarkId));
+        for (const link of oldLinks) oldLogicalIds.add(link.logicalId);
+        for (const containerId of oldContainerIds) oldLogicalIds.add(containerId);
+        const allOutbox = await this._shadowStore.readAll('exportOutbox');
+        const outboxSeqByLogicalId = new Map();
+        for (const row of allOutbox) {
+            if (oldLogicalIds.has(row.logicalId) && Number.isFinite(row.seq)) outboxSeqByLogicalId.set(row.logicalId, row.seq);
+        }
+        return { oldLogicalIds, oldContainers, oldContainerIds, oldLinks, outboxSeqByLogicalId };
+    }
+
+    /** Removes stale target-session shadowLinks/shadowContainers and conditionally clears superseded old outbox rows. */
+    async _replaceSessionShadowMappings(plan, previousState, { cleanupOutbox = true, batchSize = 200 } = {}) {
+        const written = await this._writeSessionShadowMappings(plan, batchSize);
+        const newLinkBookmarkIds = new Set(written.links.map(link => link.bookmarkId));
+        const newContainerIds = new Set(written.containers.map(container => container.containerId));
+        const staleLinkBookmarkIds = [...new Set(previousState.oldLinks.map(link => link.bookmarkId))]
+            .filter(bookmarkId => !newLinkBookmarkIds.has(bookmarkId));
+        const staleContainerIds = [...previousState.oldContainerIds].filter(containerId => !newContainerIds.has(containerId));
+        const maxStale = Math.max(staleLinkBookmarkIds.length, staleContainerIds.length);
+        for (let offset = 0; offset < maxStale; offset += batchSize) {
+            const linkSlice = staleLinkBookmarkIds.slice(offset, offset + batchSize);
+            const containerSlice = staleContainerIds.slice(offset, offset + batchSize);
+            if (linkSlice.length === 0 && containerSlice.length === 0) continue;
+            await this._shadowStore.runTransaction(['shadowLinks', 'shadowContainers'], 'readwrite', tx => {
+                for (const bookmarkId of linkSlice) tx.delete('shadowLinks', bookmarkId);
+                for (const containerId of containerSlice) tx.delete('shadowContainers', containerId);
+            });
+        }
+        if (cleanupOutbox) {
+            const newLogicalIds = new Set([
+                plan.sessionPlan.sessionId,
+                ...plan.groupNodes.map(node => node.logicalId),
+                ...plan.tabNodes.map(node => node.logicalId)
+            ]);
+            const candidates = [...previousState.oldLogicalIds].filter(logicalId => !newLogicalIds.has(logicalId));
+            if (candidates.length > 0) {
+                await this._domain.runExclusive(async () => {
+                    const clearIds = [];
+                    for (const logicalId of candidates) {
+                        const current = await this._shadowStore.read('exportOutbox', logicalId);
+                        const expectedSeq = previousState.outboxSeqByLogicalId.get(logicalId);
+                        if (current && expectedSeq !== undefined && current.seq === expectedSeq) clearIds.push(logicalId);
+                    }
+                    for (let offset = 0; offset < clearIds.length; offset += batchSize) {
+                        const slice = clearIds.slice(offset, offset + batchSize);
+                        await this._shadowStore.runTransaction(['exportOutbox'], 'readwrite', tx => {
+                            for (const logicalId of slice) tx.delete('exportOutbox', logicalId);
+                        });
+                    }
+                });
+            }
+        }
+        return written;
+    }
+
+    /** Preorder bookmark IDs in the exact order buildSessionImportPlan allocates UUIDs (session folder itself excluded). */
+    collectBookmarkAllocationOrder(sessionFolder) {
+        const ordered = [];
+        const walk = folderNode => {
+            const children = Array.isArray(folderNode.children) ? folderNode.children : [];
+            for (const child of children) {
+                ordered.push(child.id);
+                if (child.url == null) walk(child);
+            }
+        };
+        walk(sessionFolder);
+        return ordered;
+    }
+
+    /**
+     * Imports every selected session subfolder under rootBookmarkId (or all subfolders when sessionFolderIds is null).
+     * Repeated calls for an already mapped bookmarkFolderId are idempotent by default: they reuse the session ID and
+     * existing logical IDs mapped to each bookmark ID unless forceNewSession is true.
+     */
+    async importInitialFromBookmarks({ rootBookmarkId, sessionFolderIds = null, forceNewSession = false } = {}) {
+        if (typeof rootBookmarkId !== 'string' || rootBookmarkId.length === 0) {
+            throw new TypeError('importInitialFromBookmarks requires a rootBookmarkId');
+        }
+        let selectedIds = null;
+        if (sessionFolderIds !== null && sessionFolderIds !== undefined) {
+            if (!Array.isArray(sessionFolderIds) && !(sessionFolderIds instanceof Set)) {
+                throw new TypeError('sessionFolderIds must be an array, Set or null');
+            }
+            selectedIds = new Set(sessionFolderIds);
+        }
+        const rootChildren = await this._readRootChildren(rootBookmarkId);
+        const sessionFolders = rootChildren.filter(child => child.url == null && (selectedIds === null || selectedIds.has(child.id)));
+        const mappings = [];
+        if (typeof this._domain.materializePending === 'function') await this._domain.materializePending();
+        for (const sessionFolder of sessionFolders) {
+            const allContainers = await this._shadowStore.readAll('shadowContainers');
+            const existingContainer = allContainers.find(container => container.bookmarkContainerId === sessionFolder.id) ?? null;
+            const reuseSession = existingContainer && !forceNewSession ? existingContainer.containerId : null;
+            const previousState = existingContainer
+                ? await this._collectExistingSessionShadowState(existingContainer.containerId, sessionFolder.id)
+                : { oldLogicalIds: new Set(), oldContainers: [], oldContainerIds: new Set(), oldLinks: [], outboxSeqByLogicalId: new Map() };
+            const existingLinks = await this._shadowStore.readAll('shadowLinks');
+            const existingLinkByBookmark = new Map(existingLinks.map(link => [link.bookmarkId, link]));
+            const sessionId = reuseSession ?? this._createUuid();
+            const allocationOrder = this.collectBookmarkAllocationOrder(sessionFolder);
+            let allocatedSession = false;
+            let allocationIndex = 0;
+            const createUuid = () => {
+                if (!allocatedSession) {
+                    allocatedSession = true;
+                    return sessionId;
+                }
+                const bookmarkId = allocationOrder[allocationIndex++];
+                const existingLink = reuseSession && bookmarkId ? existingLinkByBookmark.get(bookmarkId) : null;
+                if (existingLink?.logicalId) return existingLink.logicalId;
+                return this._createUuid();
+            };
+            const plan = buildSessionImportPlan(sessionFolder, {
+                createUuid,
+                now: this._now()
+            });
+            validateBookmarkImportPlan(plan);
+            const result = await this._domain.importBookmarkPlan(plan);
+            if (result && result.sessionId !== undefined && result.sessionId !== plan.sessionPlan.sessionId) {
+                throw new Error(`Domain import returned unexpected sessionId ${result.sessionId}`);
+            }
+            await this._replaceSessionShadowMappings(plan, previousState, { cleanupOutbox: !forceNewSession });
+            if (forceNewSession && existingContainer) {
+                // Explicit forceNewSession replaces the old folder binding record; old session nodes remain saved but detached.
+                await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => {
+                    if (existingContainer.containerId !== plan.sessionPlan.sessionId) {
+                        tx.delete('shadowContainers', existingContainer.containerId);
+                    }
+                });
+            }
+            mappings.push({
+                sessionId: plan.sessionPlan.sessionId,
+                bookmarkFolderId: plan.sessionPlan.bookmarkContainerId,
+                nodeCount: result?.nodeCount ?? (plan.groupNodes.length + plan.tabNodes.length)
+            });
+        }
+        return mappings;
+    }
+
+    /**
+     * Explicit confirmed restore of one bookmark session folder. Replaces only the target sessionId's logical nodes
+     * and shadow mappings, then conditionally clears exportOutbox rows for that session's previous logicalIds only.
+     */
+    async restoreSession({ sessionId, bookmarkFolderId, confirmed = false, allowTakeover = false } = {}) {
+        if (confirmed !== true) {
+            const error = new Error('restoreSession requires confirmed: true before replacing a session');
+            error.code = 'CONFIRMATION_REQUIRED';
+            throw error;
+        }
+        if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('restoreSession requires a sessionId');
+        if (typeof bookmarkFolderId !== 'string' || bookmarkFolderId.length === 0) throw new TypeError('restoreSession requires a bookmarkFolderId');
+        // Fence pending journal rows before reading target session nodes/links; importBookmarkPlan owns its own pipeline exclusive fence.
+        if (typeof this._domain.materializePending === 'function') await this._domain.materializePending();
+        const containersBefore = await this._shadowStore.readAll('shadowContainers');
+        const conflictingContainer = containersBefore.find(container => container.bookmarkContainerId === bookmarkFolderId && container.containerId !== sessionId);
+        if (conflictingContainer && allowTakeover !== true) {
+            const error = new Error(`Bookmark folder ${bookmarkFolderId} is already bound to session ${conflictingContainer.containerId}`);
+            error.code = 'BOOKMARK_FOLDER_ALREADY_BOUND';
+            throw error;
+        }
+        // A confirmed takeover must NOT delete the conflicting session's container mapping before the subtree read,
+        // plan validation and domain import all succeed. _collectExistingSessionShadowState captures the conflicting
+        // container in previousState (matched by bookmarkFolderId), and _replaceSessionShadowMappings removes it only
+        // while committing the final shadow mapping replacement after importBookmarkPlan succeeds. If getSubTree or
+        // importBookmarkPlan fails, the other session's shadowContainers mapping stays intact and unchanged.
+        const previousState = await this._collectExistingSessionShadowState(sessionId, bookmarkFolderId);
+        const subtree = await this._gateway.getSubTree(bookmarkFolderId);
+        let uuidAllocated = false;
+        const createUuid = () => {
+            if (!uuidAllocated) {
+                uuidAllocated = true;
+                return sessionId;
+            }
+            return this._createUuid();
+        };
+        const plan = buildSessionImportPlan(subtree, {
+            createUuid,
+            now: this._now()
+        });
+        validateBookmarkImportPlan(plan);
+        if (plan.sessionPlan.sessionId !== sessionId) {
+            throw new Error('Restore plan did not reuse the requested sessionId');
+        }
+        // Do NOT wrap importBookmarkPlan in domain.runExclusive: Lane A fences it internally with pipeline.runExclusive.
+        const result = await this._domain.importBookmarkPlan(plan);
+        if (result && result.sessionId !== undefined && result.sessionId !== sessionId) {
+            throw new Error(`Domain restore returned unexpected sessionId ${result.sessionId}`);
+        }
+        await this._replaceSessionShadowMappings(plan, previousState);
+        return {
+            sessionId,
+            bookmarkFolderId: plan.sessionPlan.bookmarkContainerId,
+            nodeCount: result?.nodeCount ?? (plan.groupNodes.length + plan.tabNodes.length)
+        };
+    }
 }

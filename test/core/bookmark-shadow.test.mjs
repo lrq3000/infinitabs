@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { ChromeBookmarkSimulator } from '../helpers/chrome-bookmark-simulator.js';
 
 const shadow = await import('../../src/core/bookmark-shadow.js').catch(() => ({}));
@@ -9,8 +10,38 @@ const {
     applyOrderDiff,
     mergeOrderWithLocalIntents,
     threeWayContentDecision,
-    classifyBookmarkEventForReconciliation
+    classifyBookmarkEventForReconciliation,
+    DEFAULT_BOOKMARK_SHADOW_SETTINGS,
+    mergeBookmarkShadowSettings,
+    computeBookmarkOrderHash,
+    BookmarkShadowCoordinator
 } = shadow;
+
+test('coordinator settings merge keeps defaults and SHA-256 order hash matches Web Crypto', async () => {
+    assert.equal(typeof BookmarkShadowCoordinator, 'function', 'export BookmarkShadowCoordinator');
+    assert.equal(typeof mergeBookmarkShadowSettings, 'function', 'export mergeBookmarkShadowSettings');
+    assert.equal(typeof computeBookmarkOrderHash, 'function', 'export computeBookmarkOrderHash');
+    assert.equal(DEFAULT_BOOKMARK_SHADOW_SETTINGS.quietDelayMs, 120000);
+    assert.equal(DEFAULT_BOOKMARK_SHADOW_SETTINGS.maxDelayMs, 600000);
+    assert.equal(DEFAULT_BOOKMARK_SHADOW_SETTINGS.batchSize, 100);
+    assert.equal(DEFAULT_BOOKMARK_SHADOW_SETTINGS.externalContentImport, 'unmounted-only');
+    assert.equal(DEFAULT_BOOKMARK_SHADOW_SETTINGS.externalOrderImport, 'nonconflicting');
+    assert.equal(DEFAULT_BOOKMARK_SHADOW_SETTINGS.externalDeletePolicy, 'confirm');
+    assert.equal(DEFAULT_BOOKMARK_SHADOW_SETTINGS.externalLiveChangePolicy, 'never-auto-navigate');
+    assert.equal(DEFAULT_BOOKMARK_SHADOW_SETTINGS.importManualBookmarksInManagedFolders, true);
+    const partial = mergeBookmarkShadowSettings({ quietDelayMs: 25, maxDelayMs: 75 });
+    assert.equal(partial.quietDelayMs, 25);
+    assert.equal(partial.batchSize, 100);
+    assert.equal(partial.enabled, true);
+    const nested = mergeBookmarkShadowSettings({ batchSize: 5 }, partial);
+    assert.equal(nested.quietDelayMs, 25);
+    assert.equal(nested.maxDelayMs, 75);
+    assert.equal(nested.batchSize, 5);
+    const expected = createHash('sha256').update(JSON.stringify(['b1', 'b2', 'b3'])).digest('hex');
+    assert.equal(await computeBookmarkOrderHash(['b1', 'b2', 'b3']), expected);
+    assert.notEqual(await computeBookmarkOrderHash(['b1', 'b2', 'b3']), await computeBookmarkOrderHash(['b1', 'b3', 'b2']));
+    await assert.rejects(() => computeBookmarkOrderHash('not-an-array'), TypeError);
+});
 
 function requireShadowExports() {
     assert.equal(typeof coalesceOutboxEntries, 'function', 'implement coalesceOutboxEntries');
