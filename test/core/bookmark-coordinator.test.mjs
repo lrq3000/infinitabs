@@ -2790,3 +2790,452 @@ test('I5 partial restore interruption plus retry does not duplicate sessions or 
     assert.equal(new Set(links.map(link => link.logicalId)).size, links.length, 'one shadow link per logical node');
     assert.ok(nodes.some(node => node.title === 'Tab B'));
 });
+
+test('critical witness: verified completion updates base under newer outbox row and pending content conflict preserves original external B', async () => {
+    const harness = await createHarness();
+    const { coordinator, domain, simulator, gateway, store } = harness;
+    const { folder } = await seedSessionWithFolder(harness, { sessionId: 's1', name: 'Witness' });
+    const tab = (await domain.createTab({ sessionId: 's1', containerId: 's1', url: 'https://a.example/', title: 'A' })).value;
+    await coordinator.init();
+    await coordinator.flushNow();
+    await coordinator.reconcileInboxNow();
+    const link = (await domain.shadowLinks()).find(candidate => candidate.logicalId === tab.logicalId);
+    assert.equal(link.baseTitle, 'A');
+    assert.equal(link.baseUrl, 'https://a.example/');
+    // External bookmark becomes B with its inbox changed event persisted but not reconciled yet.
+    await simulator.update(link.bookmarkId, { title: 'B', url: 'https://b.example/' });
+    await coordinator._inboxQueue;
+    assert.ok((await domain.inboxRows()).some(row => row.key === `node:${link.bookmarkId}` && row.dirtyContent));
+    // Local node becomes C (dirtyContent); during gateway.update to C a newer local edit D (higher outbox seq) is materialized.
+    await domain.updateTabMetadata(tab.logicalId, { title: 'C', url: 'https://c.example/' });
+    const exportedSeq = (await domain.outboxRows()).find(row => row.logicalId === tab.logicalId).seq;
+    const originalUpdate = gateway.update.bind(gateway);
+    let injected = false;
+    gateway.update = async (id, changes) => {
+        const updated = await originalUpdate(id, changes);
+        if (id === link.bookmarkId && !injected) {
+            injected = true;
+            await domain.updateTabMetadata(tab.logicalId, { title: 'D', url: 'https://d.example/' });
+        }
+        return updated;
+    };
+    const statusAfterFirst = await coordinator.flushNow();
+    gateway.update = originalUpdate;
+    assert.equal(injected, true);
+    // Bookmark was written to C, and the verified completion must advance the base to C even though D's newer row won the seq check.
+    assert.equal((await gateway.get(link.bookmarkId)).title, 'C');
+    assert.equal((await gateway.get(link.bookmarkId)).url, 'https://c.example/');
+    const linkAfterFirst = (await domain.shadowLinks()).find(candidate => candidate.logicalId === tab.logicalId);
+    assert.equal(linkAfterFirst.baseTitle, 'C', 'verified completion advances base despite newer outbox row');
+    assert.equal(linkAfterFirst.baseUrl, 'https://c.example/');
+    // Newer outbox row D survives with its seq and dirty flags intact.
+    const outboxAfterFirst = await domain.outboxRows();
+    assert.equal(outboxAfterFirst.length, 1);
+    assert.equal(outboxAfterFirst[0].logicalId, tab.logicalId);
+    assert.ok(outboxAfterFirst[0].seq > exportedSeq, 'newer outbox seq preserved');
+    assert.equal(outboxAfterFirst[0].dirtyContent, true);
+    assert.equal(statusAfterFirst.pendingOutboxCount, 1);
+    // The pending content conflict created while overwriting B with C still preserves original external B (never self-written C).
+    const conflictsAfterFirst = (await domain.conflictRows()).filter(conflict => conflict.status === 'pending' && conflict.type === 'content');
+    assert.equal(conflictsAfterFirst.length, 1);
+    assert.equal(conflictsAfterFirst[0].externalValue.title, 'B');
+    assert.equal(conflictsAfterFirst[0].externalValue.url, 'https://b.example/');
+    assert.equal(conflictsAfterFirst[0].externalSnapshot.title, 'B');
+    // Second flush exports D, drains the newer outbox row, and never overwrites B with C or D.
+    await coordinator.flushNow();
+    assert.equal((await gateway.get(link.bookmarkId)).title, 'D');
+    assert.equal((await gateway.get(link.bookmarkId)).url, 'https://d.example/');
+    assert.equal((await domain.outboxRows()).length, 0);
+    const linkAfterSecond = (await domain.shadowLinks()).find(candidate => candidate.logicalId === tab.logicalId);
+    assert.equal(linkAfterSecond.baseTitle, 'D');
+    const conflictsAfterSecond = (await domain.conflictRows()).filter(conflict => conflict.status === 'pending' && conflict.type === 'content');
+    assert.equal(conflictsAfterSecond.length, 1, 'no duplicate or replacement content conflict created');
+    assert.equal(conflictsAfterSecond[0].externalValue.title, 'B', 'original external B stays preserved for user resolution');
+    assert.equal(conflictsAfterSecond[0].externalSnapshot.title, 'B');
+    assert.ok(store.readAll);
+    void folder;
+});
+
+test('completion with newer outbox row attaches created bookmarkId without clearing newer seq or dirty flags', async () => {
+    const harness = await createHarness();
+    const { coordinator, domain, gateway } = harness;
+    await seedSessionWithFolder(harness, { sessionId: 's1', name: 'NewerCreate' });
+    const created = await domain.createTab({ sessionId: 's1', containerId: 's1', url: 'https://new-v1.example/', title: 'New V1' });
+    const logicalId = created.value.logicalId;
+    const originalCreate = gateway.create.bind(gateway);
+    let injected = false;
+    let newerSeq = null;
+    gateway.create = async details => {
+        const result = await originalCreate(details);
+        if (!injected && details.url === 'https://new-v1.example/') {
+            injected = true;
+            const receipt = await domain.updateTabMetadata(logicalId, { title: 'New V2', url: 'https://new-v2.example/' });
+            newerSeq = receipt.seq;
+        }
+        return result;
+    };
+    await coordinator.flushNow();
+    gateway.create = originalCreate;
+    assert.equal(injected, true);
+    const link = (await domain.shadowLinks()).find(candidate => candidate.logicalId === logicalId);
+    assert.ok(link);
+    assert.equal(link.baseTitle, 'New V1', 'base reflects the created bookmark content actually written');
+    const remaining = await domain.outboxRows();
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0].bookmarkId, link.bookmarkId, 'newer row receives created bookmarkId');
+    assert.equal(remaining[0].seq, newerSeq, 'newer seq unchanged');
+    assert.equal(remaining[0].dirtyContent, true, 'newer dirty flags unchanged');
+    assert.equal((await gateway.get(link.bookmarkId)).title, 'New V1');
+    await coordinator.flushNow();
+    assert.equal((await gateway.get(link.bookmarkId)).title, 'New V2');
+    assert.equal((await gateway.get(link.bookmarkId)).url, 'https://new-v2.example/');
+    assert.equal((await domain.outboxRows()).length, 0);
+    const finalLink = (await domain.shadowLinks()).find(candidate => candidate.logicalId === logicalId);
+    assert.equal(finalLink.baseTitle, 'New V2');
+});
+
+test('restore-bookmark persists shadowLinks before assertActive so cancellation never orphans or duplicates a created bookmark', async () => {
+    const harness = await createHarness();
+    const { coordinator, domain, simulator, gateway } = harness;
+    const { folder } = await seedSessionWithFolder(harness, { sessionId: 's1', name: 'RestoreCancel' });
+    const tab = (await domain.createTab({ sessionId: 's1', containerId: 's1', url: 'https://restore-cancel.example/', title: 'Restore Cancel' })).value;
+    await coordinator.init();
+    await coordinator.flushNow();
+    await coordinator.reconcileInboxNow();
+    const link = (await domain.shadowLinks()).find(candidate => candidate.logicalId === tab.logicalId);
+    await simulator.remove(link.bookmarkId);
+    await coordinator._inboxQueue;
+    await coordinator.reconcileInboxNow();
+    const conflict = (await domain.conflictRows()).find(entry => entry.status === 'pending' && entry.type === 'delete' && entry.logicalId === tab.logicalId);
+    assert.ok(conflict);
+    const gate = deferred();
+    let startedResolve;
+    const started = new Promise(resolve => {
+        startedResolve = resolve;
+    });
+    const originalCreate = gateway.create.bind(gateway);
+    let paused = false;
+    gateway.create = async details => {
+        const created = await originalCreate(details);
+        if (!paused && details.url === 'https://restore-cancel.example/') {
+            paused = true;
+            startedResolve();
+            await gate.promise;
+        }
+        return created;
+    };
+    const restorePromise = coordinator.resolveConflict(conflict.conflictId, 'restore-bookmark');
+    await started;
+    await coordinator.setEnabled(false);
+    gate.resolve();
+    await assert.rejects(restorePromise, error => error?.code === 'PASS_CANCELLED');
+    gateway.create = originalCreate;
+    const persistedLink = (await domain.shadowLinks()).find(candidate => candidate.logicalId === tab.logicalId);
+    assert.ok(persistedLink, 'created bookmark mapping persisted before cancellation assert');
+    const createdBookmark = await gateway.get(persistedLink.bookmarkId);
+    assert.equal(createdBookmark.url, 'https://restore-cancel.example/');
+    assert.equal(createdBookmark.parentId, folder.id);
+    const childrenAfterCancel = await gateway.getChildren(folder.id);
+    assert.equal(childrenAfterCancel.filter(child => child.url === 'https://restore-cancel.example/').length, 1);
+    const conflictStillPending = (await domain.conflictRows()).find(entry => entry.conflictId === conflict.conflictId);
+    assert.equal(conflictStillPending.status, 'pending');
+    await coordinator.setEnabled(true);
+    const retried = await coordinator.resolveConflict(conflict.conflictId, 'restore-bookmark');
+    assert.equal(retried.status, 'resolved');
+    assert.equal(retried.bookmarkId, createdBookmark.id, 'retry reuses the bookmark created before cancellation');
+    const childrenAfterRetry = await gateway.getChildren(folder.id);
+    assert.equal(childrenAfterRetry.length, childrenAfterCancel.length, 'retry creates no duplicate bookmark');
+    assert.equal(childrenAfterRetry.filter(child => child.url === 'https://restore-cancel.example/').length, 1);
+    const linksForLogical = (await domain.shadowLinks()).filter(candidate => candidate.logicalId === tab.logicalId);
+    assert.equal(linksForLogical.length, 1);
+    assert.equal(linksForLogical[0].bookmarkId, createdBookmark.id);
+});
+
+test('session mirror rebuild persists mappings before assertActive and reuses them on retry after cancellation', async () => {
+    const runRebuildCancelCase = async ({ label, matchCreate }) => {
+        const harness = await createHarness();
+        const { coordinator, domain, simulator, gateway } = harness;
+        const { root, folder } = await seedSessionWithFolder(harness, { sessionId: 's1', name: 'RebuildCancel' });
+        const group = (await domain.createGroup({ sessionId: 's1', containerId: 's1', name: 'Group', color: 'blue' })).value;
+        const groupTab = (await domain.createTab({ sessionId: 's1', containerId: group.logicalId, url: 'https://group-tab.example/', title: 'Group tab' })).value;
+        const rootTab = (await domain.createTab({ sessionId: 's1', containerId: 's1', url: 'https://root-tab.example/', title: 'Root tab' })).value;
+        await coordinator.init();
+        await coordinator.flushNow();
+        await coordinator.reconcileInboxNow();
+        await simulator.removeTree(folder.id);
+        await new Promise(resolve => setImmediate(resolve));
+        await coordinator.reconcileInboxNow();
+        const conflict = (await domain.conflictRows()).find(entry => entry.status === 'pending' && entry.type === 'session-folder');
+        assert.ok(conflict, `${label}: session-folder conflict exists`);
+        const gate = deferred();
+        let startedResolve;
+        const started = new Promise(resolve => {
+            startedResolve = resolve;
+        });
+        const originalCreate = gateway.create.bind(gateway);
+        let paused = false;
+        let createIndex = 0;
+        gateway.create = async details => {
+            const created = await originalCreate(details);
+            createIndex++;
+            if (!paused && matchCreate(details, createIndex)) {
+                paused = true;
+                startedResolve();
+                await gate.promise;
+            }
+            return created;
+        };
+        const restorePromise = coordinator.resolveConflict(conflict.conflictId, 'restore-bookmark');
+        await started;
+        await coordinator.setEnabled(false);
+        gate.resolve();
+        await assert.rejects(restorePromise, error => error?.code === 'PASS_CANCELLED');
+        gateway.create = originalCreate;
+        const linksAfterCancel = await domain.shadowLinks();
+        const containersAfterCancel = await domain.shadowContainers();
+        const groupLinkAfterCancel = linksAfterCancel.find(entry => entry.logicalId === group.logicalId);
+        assert.ok(groupLinkAfterCancel, `${label}: group shadowLinks mapping persisted before cancellation`);
+        const groupBookmarkAfterCancel = await gateway.get(groupLinkAfterCancel.bookmarkId);
+        assert.equal(groupBookmarkAfterCancel.title, 'Group [blue]');
+        const groupContainerAfterCancel = containersAfterCancel.find(entry => entry.containerId === group.logicalId);
+        assert.ok(groupContainerAfterCancel, `${label}: group shadowContainers mapping persisted before cancellation`);
+        assert.equal(groupContainerAfterCancel.status, 'ok');
+        assert.equal(groupContainerAfterCancel.bookmarkContainerId, groupBookmarkAfterCancel.id);
+        const rootContainerAfterCancel = containersAfterCancel.find(entry => entry.containerId === 's1');
+        assert.ok(rootContainerAfterCancel, `${label}: root container mapping persisted before cancellation`);
+        const groupTabLinkAfterCancel = linksAfterCancel.find(entry => entry.logicalId === groupTab.logicalId);
+        if (label === 'group-create') {
+            assert.equal(groupTabLinkAfterCancel, undefined, 'cancellation at group create happens before child tab create');
+        } else {
+            assert.ok(groupTabLinkAfterCancel, `${label}: tab shadowLinks mapping persisted before cancellation`);
+            const groupTabBookmark = await gateway.get(groupTabLinkAfterCancel.bookmarkId);
+            assert.equal(groupTabBookmark.url, 'https://group-tab.example/');
+            assert.equal(groupTabBookmark.parentId, groupBookmarkAfterCancel.id);
+        }
+        await coordinator.setEnabled(true);
+        const retried = await coordinator.resolveConflict(conflict.conflictId, 'restore-bookmark');
+        assert.equal(retried.status, 'resolved');
+        const newRoot = await gateway.get(retried.bookmarkId);
+        assert.equal(newRoot.parentId, root.id);
+        const rootFolders = (await gateway.getChildren(root.id)).filter(child => child.url == null && child.title === 'RebuildCancel');
+        assert.equal(rootFolders.length, 1, `${label}: retry reuses the rebuilt session root folder`);
+        assert.equal(rootFolders[0].id, retried.bookmarkId);
+        const linksFinal = await domain.shadowLinks();
+        const groupLinkFinal = linksFinal.find(entry => entry.logicalId === group.logicalId);
+        assert.ok(groupLinkFinal);
+        assert.equal(groupLinkFinal.bookmarkId, groupLinkAfterCancel.bookmarkId, `${label}: retry reuses group folder bookmark`);
+        assert.equal(linksFinal.filter(entry => entry.logicalId === group.logicalId).length, 1);
+        if (groupTabLinkAfterCancel) {
+            const groupTabLinkFinal = linksFinal.find(entry => entry.logicalId === groupTab.logicalId);
+            assert.equal(groupTabLinkFinal.bookmarkId, groupTabLinkAfterCancel.bookmarkId, `${label}: retry reuses tab bookmark`);
+        }
+        assert.equal(linksFinal.filter(entry => entry.logicalId === groupTab.logicalId).length, 1);
+        assert.equal(linksFinal.filter(entry => entry.logicalId === rootTab.logicalId).length, 1);
+        const rootChildren = await gateway.getChildren(retried.bookmarkId);
+        const groupFolders = rootChildren.filter(child => child.url == null && child.title === 'Group [blue]');
+        assert.equal(groupFolders.length, 1, `${label}: no duplicate group folder`);
+        assert.equal(groupFolders[0].id, groupLinkAfterCancel.bookmarkId);
+        assert.equal(rootChildren.filter(child => child.url === 'https://root-tab.example/').length, 1, `${label}: no duplicate root tab`);
+        assert.equal((await gateway.getChildren(groupLinkFinal.bookmarkId)).filter(child => child.url === 'https://group-tab.example/').length, 1, `${label}: no duplicate group tab`);
+        const containersFinal = await domain.shadowContainers();
+        assert.equal(containersFinal.filter(entry => entry.containerId === group.logicalId).length, 1);
+        assert.equal(containersFinal.find(entry => entry.containerId === group.logicalId).bookmarkContainerId, groupLinkAfterCancel.bookmarkId);
+        await coordinator.dispose();
+    };
+    await runRebuildCancelCase({ label: 'group-create', matchCreate: details => details.title === 'Group [blue]' && details.url === undefined });
+    await runRebuildCancelCase({ label: 'tab-create', matchCreate: details => details.url === 'https://group-tab.example/' });
+});
+
+test('disable during import clears importInProgress so re-enable processes external inbox changes via reconcile and flush', async () => {
+    const harness = await createHarness();
+    const { coordinator, domain, simulator } = harness;
+    simulator.onImportBegan = new SimulatedBookmarkEvent('onImportBegan');
+    simulator.onImportEnded = new SimulatedBookmarkEvent('onImportEnded');
+    await seedSessionWithFolder(harness, { sessionId: 's1', name: 'ImportDisable' });
+    const tab = (await domain.createTab({ sessionId: 's1', containerId: 's1', url: 'https://import-base.example/', title: 'Base' })).value;
+    await coordinator.init();
+    await coordinator.flushNow();
+    await coordinator.reconcileInboxNow();
+    const link = (await domain.shadowLinks()).find(candidate => candidate.logicalId === tab.logicalId);
+    // Cycle 1: onImportBegan -> setEnabled(false) -> onImportEnded -> re-enable.
+    simulator.onImportBegan.emit();
+    assert.equal(coordinator._importInProgress, true);
+    void link;
+    await coordinator.setEnabled(false);
+    assert.equal(coordinator._importInProgress, false, 'setEnabled(false) synchronously clears importInProgress');
+    simulator.onImportEnded.emit();
+    assert.equal(coordinator._importInProgress, false, 'onImportEnded clears importInProgress even while disabled');
+    await coordinator.setEnabled(true);
+    await simulator.update(link.bookmarkId, { title: 'External reconcile', url: 'https://external-reconcile.example/' });
+    await coordinator._inboxQueue;
+    await coordinator.reconcileInboxNow();
+    const nodeAfterReconcile = await domain.getNode(tab.logicalId);
+    assert.equal(nodeAfterReconcile.title, 'External reconcile');
+    assert.equal(nodeAfterReconcile.url, 'https://external-reconcile.example/');
+    // Cycle 2: setSettings disabled clears stale importInProgress too; flushNow processes inbox after re-enable.
+    simulator.onImportBegan.emit();
+    assert.equal(coordinator._importInProgress, true);
+    coordinator.setSettings({ enabled: false });
+    assert.equal(coordinator._importInProgress, false, 'setSettings({enabled:false}) synchronously clears importInProgress');
+    simulator.onImportEnded.emit();
+    coordinator.setSettings({ enabled: true });
+    await simulator.update(link.bookmarkId, { title: 'External flush', url: 'https://external-flush.example/' });
+    await coordinator._inboxQueue;
+    await coordinator.flushNow();
+    const nodeAfterFlush = await domain.getNode(tab.logicalId);
+    assert.equal(nodeAfterFlush.title, 'External flush');
+    assert.equal(nodeAfterFlush.url, 'https://external-flush.example/');
+    assert.equal((await domain.inboxRows()).length, 0);
+});
+
+test('session-folder delete-logical materializes pending journal moves before reading the session tree for mapping cleanup', async () => {
+    const harness = await createHarness();
+    const { coordinator, domain, simulator, gateway } = harness;
+    const { root, folder: folder1 } = await seedSessionWithFolder(harness, { sessionId: 's1', name: 'SessionOne' });
+    const tab1 = (await domain.createTab({ sessionId: 's1', containerId: 's1', url: 'https://s1.example/', title: 'S1' })).value;
+    await domain.seedSession({ sessionId: 's2', name: 'SessionTwo', title: 'SessionTwo', revision: 1, rootItemCount: 0, logicalTabCount: 0 });
+    const folder2 = await gateway.create({ parentId: root.id, title: 'SessionTwo' });
+    await domain.seedShadowContainer({
+        containerId: 's2',
+        bookmarkContainerId: folder2.id,
+        baseOrderHash: await computeBookmarkOrderHash([]),
+        status: 'ok',
+        updatedAt: 1000
+    });
+    const tab2 = (await domain.createTab({ sessionId: 's2', containerId: 's2', url: 'https://s2.example/', title: 'S2' })).value;
+    await coordinator.init();
+    await coordinator.flushNow();
+    await coordinator.reconcileInboxNow();
+    assert.ok((await domain.shadowLinks()).some(link => link.logicalId === tab2.logicalId));
+    await simulator.removeTree(folder1.id);
+    await new Promise(resolve => setImmediate(resolve));
+    await coordinator.reconcileInboxNow();
+    const conflict = (await domain.conflictRows()).find(entry => entry.status === 'pending' && entry.type === 'session-folder' && entry.logicalId === 's1');
+    assert.ok(conflict);
+    // Simulate a pending journal move of tab2 from s2 into s1 that only materializes during the delete-logical barrier.
+    const tab2BeforeMove = await domain.getNode(tab2.logicalId);
+    let moved = false;
+    domain.hooks.onMaterialize = async () => {
+        if (moved) return;
+        moved = true;
+        await domain.store.runTransaction(['nodes'], 'readwrite', tx => {
+            tx.put('nodes', { ...tab2BeforeMove, containerId: 's1', sessionId: 's1', label: (tab1.label ?? LABEL_GAP) + LABEL_GAP, revision: (tab2BeforeMove.revision ?? 0) + 1 });
+        });
+    };
+    const resolved = await coordinator.resolveConflict(conflict.conflictId, 'delete-logical', { confirmed: true });
+    assert.equal(resolved.status, 'resolved');
+    assert.equal(moved, true);
+    assert.equal(domain.deleteSessionCalls.includes('s1'), true);
+    assert.equal(await domain.getNode(tab2.logicalId), null, 'moved tab was deleted with target session');
+    const linksAfter = await domain.shadowLinks();
+    assert.equal(linksAfter.some(link => link.logicalId === tab2.logicalId), false, 'no stale shadowLinks row for moved tab after cleanup');
+    assert.equal(linksAfter.some(link => link.logicalId === tab1.logicalId), false, 'no stale shadowLinks row for original s1 tab');
+    assert.equal((await domain.shadowContainers()).some(container => container.containerId === 's1'), false);
+    assert.equal(linksAfter.some(link => link.logicalId === tab2.logicalId && link.bookmarkId === null), false);
+    const resolvedRecord = (await domain.conflictRows()).find(entry => entry.conflictId === conflict.conflictId);
+    assert.equal(resolvedRecord.status, 'resolved');
+    void tab1;
+});
+
+test('external group folder move outside managed parent detaches mappings and recreates group folder under the logical parent', async () => {
+    for (const reconcileBeforeFlush of [true, false]) {
+        const harness = await createHarness();
+        const { coordinator, domain, simulator, gateway } = harness;
+        const { folder } = await seedSessionWithFolder(harness, { sessionId: 's1', name: `GroupMove-${reconcileBeforeFlush}` });
+        const group = (await domain.createGroup({ sessionId: 's1', containerId: 's1', name: 'Detach', color: 'blue' })).value;
+        const child = (await domain.createTab({ sessionId: 's1', containerId: group.logicalId, url: 'https://child-original.example/', title: 'Child Original' })).value;
+        await coordinator.init();
+        await coordinator.flushNow();
+        await coordinator.reconcileInboxNow();
+        const linkGroup = (await domain.shadowLinks()).find(link => link.logicalId === group.logicalId);
+        const linkChild = (await domain.shadowLinks()).find(link => link.logicalId === child.logicalId);
+        const oldGroupFolderId = linkGroup.bookmarkId;
+        const oldChildBookmarkId = linkChild.bookmarkId;
+        assert.equal((await gateway.get(oldGroupFolderId)).parentId, folder.id);
+        await simulator.move(oldGroupFolderId, { parentId: '1', index: 0 });
+        await coordinator._inboxQueue;
+        if (reconcileBeforeFlush) {
+            await coordinator.reconcileInboxNow();
+            const containersAfterReconcile = (await domain.shadowContainers()).filter(container => container.containerId === group.logicalId);
+            assert.equal(containersAfterReconcile.some(container => container.status === 'ok' && container.bookmarkContainerId === oldGroupFolderId), false, 'old detached group folder container is not ok');
+            assert.equal((await domain.shadowLinks()).some(link => link.logicalId === group.logicalId), false, 'stale group link mapping cleared');
+        }
+        await domain.updateTabMetadata(child.logicalId, { title: 'Child Edited', url: 'https://child-edited.example/' });
+        await coordinator.flushNow();
+        // The externally moved folder and its children stay untouched; no export writes into it.
+        const movedFolder = await gateway.get(oldGroupFolderId);
+        assert.equal(movedFolder.parentId, '1');
+        assert.equal(movedFolder.title, 'Detach [blue]');
+        const movedChildren = await gateway.getChildren(oldGroupFolderId);
+        assert.deepEqual(movedChildren.map(childBookmark => childBookmark.id), [oldChildBookmarkId], 'no new/moved bookmarks inside externally moved folder');
+        const preservedOldChild = await gateway.get(oldChildBookmarkId);
+        assert.equal(preservedOldChild.title, 'Child Original', 'no content update written into moved G folder for child');
+        assert.equal(preservedOldChild.url, 'https://child-original.example/');
+        // A new/mapped group folder is created under the session subfolder and the child exports there.
+        const newContainer = (await domain.shadowContainers()).find(container => container.containerId === group.logicalId);
+        assert.ok(newContainer, `reconcileBeforeFlush=${reconcileBeforeFlush}: group container mapping exists`);
+        assert.equal(newContainer.status, 'ok');
+        assert.notEqual(newContainer.bookmarkContainerId, oldGroupFolderId, 'new group folder differs from old detached folder');
+        const newGroupFolder = await gateway.get(newContainer.bookmarkContainerId);
+        assert.equal(newGroupFolder.parentId, folder.id, 'recreated group folder parent is the session subfolder');
+        const newChildLink = (await domain.shadowLinks()).find(link => link.logicalId === child.logicalId);
+        assert.ok(newChildLink);
+        assert.notEqual(newChildLink.bookmarkId, oldChildBookmarkId, 'child mapped to new bookmark instead of old moved one');
+        const newChildBookmark = await gateway.get(newChildLink.bookmarkId);
+        assert.equal(newChildBookmark.parentId, newContainer.bookmarkContainerId, 'new child bookmark parent is new logical group folder');
+        assert.equal(newChildBookmark.title, 'Child Edited');
+        assert.equal(newChildBookmark.url, 'https://child-edited.example/');
+        assert.equal((await domain.outboxRows()).length, 0);
+        await coordinator.dispose();
+    }
+});
+
+test('external metadata import refreshes lastExportedRevision to the refreshed domain node revision', async () => {
+    const harness = await createHarness();
+    const { coordinator, domain, simulator } = harness;
+    await seedSessionWithFolder(harness, { sessionId: 's1', name: 'Revisions' });
+    const tab = (await domain.createTab({ sessionId: 's1', containerId: 's1', url: 'https://revision-base.example/', title: 'Revision Base' })).value;
+    const group = (await domain.createGroup({ sessionId: 's1', containerId: 's1', name: 'RevisionGroup', color: 'blue' })).value;
+    await coordinator.init();
+    await coordinator.flushNow();
+    await coordinator.reconcileInboxNow();
+    // Reconcile-time unmounted tab external edit.
+    const tabLinkBefore = (await domain.shadowLinks()).find(link => link.logicalId === tab.logicalId);
+    await simulator.update(tabLinkBefore.bookmarkId, { title: 'External revision', url: 'https://external-revision.example/' });
+    await coordinator._inboxQueue;
+    await coordinator.reconcileInboxNow();
+    const tabNode = await domain.getNode(tab.logicalId);
+    const tabLink = (await domain.shadowLinks()).find(link => link.logicalId === tab.logicalId);
+    assert.equal(tabLink.baseTitle, 'External revision');
+    assert.equal(tabLink.lastExportedRevision, tabNode.revision, 'reconcile-time tab import refreshes lastExportedRevision');
+    // Reconcile-time external group metadata edit.
+    const groupLinkBefore = (await domain.shadowLinks()).find(link => link.logicalId === group.logicalId);
+    await simulator.update(groupLinkBefore.bookmarkId, { title: 'RenamedGroup [red]' });
+    await coordinator._inboxQueue;
+    await coordinator.reconcileInboxNow();
+    const groupNode = await domain.getNode(group.logicalId);
+    const groupLink = (await domain.shadowLinks()).find(link => link.logicalId === group.logicalId);
+    assert.equal(groupLink.baseTitle, 'RenamedGroup [red]');
+    assert.equal(groupLink.lastExportedRevision, groupNode.revision, 'reconcile-time group import refreshes lastExportedRevision');
+    // Export-time import-external path (base == idb, bookmark differs) for a tab touched with identical content.
+    const tab2 = (await domain.createTab({ sessionId: 's1', containerId: 's1', url: 'https://export-revision-base.example/', title: 'Export Revision Base' })).value;
+    const group2 = (await domain.createGroup({ sessionId: 's1', containerId: 's1', name: 'ExportRevisionGroup', color: 'green' })).value;
+    await coordinator.flushNow();
+    await coordinator.reconcileInboxNow();
+    const tab2LinkBefore = (await domain.shadowLinks()).find(link => link.logicalId === tab2.logicalId);
+    const group2LinkBefore = (await domain.shadowLinks()).find(link => link.logicalId === group2.logicalId);
+    await simulator.update(tab2LinkBefore.bookmarkId, { title: 'Export External Tab', url: 'https://export-external-tab.example/' });
+    await simulator.update(group2LinkBefore.bookmarkId, { title: 'ExportExternalGroup [yellow]' });
+    await coordinator._inboxQueue;
+    await domain.updateTabMetadata(tab2.logicalId, { title: 'Export Revision Base', url: 'https://export-revision-base.example/' });
+    await domain.updateGroupMeta(group2.logicalId, { name: 'ExportRevisionGroup', color: 'green' });
+    await coordinator.flushNow();
+    const tab2Node = await domain.getNode(tab2.logicalId);
+    const tab2Link = (await domain.shadowLinks()).find(link => link.logicalId === tab2.logicalId);
+    const group2Node = await domain.getNode(group2.logicalId);
+    const group2Link = (await domain.shadowLinks()).find(link => link.logicalId === group2.logicalId);
+    assert.equal(tab2Node.title, 'Export External Tab');
+    assert.equal(tab2Link.lastExportedRevision, tab2Node.revision, 'export-time tab import completion refreshes lastExportedRevision');
+    assert.equal(group2Node.name, 'ExportExternalGroup');
+    assert.equal(group2Link.lastExportedRevision, group2Node.revision, 'export-time group import completion refreshes lastExportedRevision');
+});

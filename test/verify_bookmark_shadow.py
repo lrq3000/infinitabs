@@ -999,6 +999,139 @@ async () => {
             await chrome.bookmarks.removeTree(folder.id);
         });
 
+        await scenario('critical-completion-base-and-conflict-preservation-real-chrome-bookmarks', async () => {
+            const store = new MemoryLogicalDriver();
+            await store.open();
+            const domain = new BrowserShadowDomainPort({ store, clock: () => 1234 });
+            const wCoordinator = new BookmarkShadowCoordinator({ gateway, domain, shadowStore: store, clock: () => 1234 });
+            const folder = await chrome.bookmarks.create({ parentId: state.rootId, title: `Witness ${Date.now()}` });
+            await domain.seedSession({ sessionId: 'witness-s1', name: 'Witness', title: 'Witness', revision: 1, rootItemCount: 0, logicalTabCount: 0 });
+            await domain.seedShadowContainer({ containerId: 'witness-s1', bookmarkContainerId: folder.id, baseOrderHash: await computeBookmarkOrderHash([]), status: 'ok', updatedAt: 1234 });
+            const tab = (await domain.createTab({ sessionId: 'witness-s1', containerId: 'witness-s1', url: 'https://witness-a.example/', title: 'A' })).value;
+            await wCoordinator.init();
+            await wCoordinator.flushNow();
+            await wCoordinator.reconcileInboxNow();
+            const link = (await store.readAll('shadowLinks')).find(entry => entry.logicalId === tab.logicalId);
+            check('real witness baseline bookmark A linked', Boolean(link));
+            await chrome.bookmarks.update(link.bookmarkId, { title: 'B', url: 'https://witness-b.example/' });
+            await waitFor(async () => {
+                const rows = await store.readAll('bookmarkInbox');
+                return rows.some(row => row.key === `node:${link.bookmarkId}` && row.dirtyContent);
+            }, 'real witness external B inbox row');
+            await domain.updateTabMetadata(tab.logicalId, { title: 'C', url: 'https://witness-c.example/' });
+            const exportedSeq = (await store.readAll('exportOutbox')).find(row => row.logicalId === tab.logicalId).seq;
+            const originalUpdate = gateway.update.bind(gateway);
+            let injected = false;
+            gateway.update = async (id, changes) => {
+                const updated = await originalUpdate(id, changes);
+                if (id === link.bookmarkId && !injected) {
+                    injected = true;
+                    await domain.updateTabMetadata(tab.logicalId, { title: 'D', url: 'https://witness-d.example/' });
+                }
+                return updated;
+            };
+            await wCoordinator.flushNow();
+            gateway.update = originalUpdate;
+            const bookmarkAfterFirst = (await chrome.bookmarks.get(link.bookmarkId))[0];
+            check('real witness first flush wrote C', bookmarkAfterFirst.title === 'C' && bookmarkAfterFirst.url === 'https://witness-c.example/', bookmarkAfterFirst);
+            const linkAfterFirst = (await store.readAll('shadowLinks')).find(entry => entry.logicalId === tab.logicalId);
+            check('real witness verified completion advanced base to C despite newer outbox row', linkAfterFirst.baseTitle === 'C' && linkAfterFirst.baseUrl === 'https://witness-c.example/', linkAfterFirst);
+            const outboxAfterFirst = await store.readAll('exportOutbox');
+            check('real witness newer D outbox row survives with higher seq', outboxAfterFirst.length === 1 && outboxAfterFirst[0].seq > exportedSeq && outboxAfterFirst[0].dirtyContent === true, outboxAfterFirst);
+            const conflictAfterFirst = (await store.readAll('shadowConflicts')).find(entry => entry.status === 'pending' && entry.type === 'content');
+            check('real witness pending content conflict preserves original external B', conflictAfterFirst?.externalValue?.title === 'B' && conflictAfterFirst?.externalSnapshot?.title === 'B', conflictAfterFirst);
+            await wCoordinator.flushNow();
+            const bookmarkAfterSecond = (await chrome.bookmarks.get(link.bookmarkId))[0];
+            check('real witness second flush wrote D', bookmarkAfterSecond.title === 'D' && bookmarkAfterSecond.url === 'https://witness-d.example/', bookmarkAfterSecond);
+            check('real witness second flush drained D outbox row', (await store.readAll('exportOutbox')).length === 0);
+            const conflictAfterSecond = (await store.readAll('shadowConflicts')).find(entry => entry.status === 'pending' && entry.type === 'content');
+            check('real witness conflict external B never overwritten by C or D', conflictAfterSecond?.externalValue?.title === 'B' && conflictAfterSecond?.externalSnapshot?.title === 'B', conflictAfterSecond);
+            const created = await domain.createTab({ sessionId: 'witness-s1', containerId: 'witness-s1', url: 'https://witness-new-v1.example/', title: 'New V1' });
+            const newLogicalId = created.value.logicalId;
+            const originalCreate = gateway.create.bind(gateway);
+            let injectedCreate = false;
+            let newerSeq = null;
+            gateway.create = async details => {
+                const result = await originalCreate(details);
+                if (!injectedCreate && details.url === 'https://witness-new-v1.example/') {
+                    injectedCreate = true;
+                    const receipt = await domain.updateTabMetadata(newLogicalId, { title: 'New V2', url: 'https://witness-new-v2.example/' });
+                    newerSeq = receipt.seq;
+                }
+                return result;
+            };
+            await wCoordinator.flushNow();
+            gateway.create = originalCreate;
+            const newLink = (await store.readAll('shadowLinks')).find(entry => entry.logicalId === newLogicalId);
+            const newOutbox = await store.readAll('exportOutbox');
+            check('real witness newer row gets created bookmarkId and preserves seq/flags', Boolean(newLink) && newOutbox.length === 1 && newOutbox[0].bookmarkId === newLink.bookmarkId && newOutbox[0].seq === newerSeq && newOutbox[0].dirtyContent === true, { newOutbox, newLink, newerSeq });
+            await wCoordinator.flushNow();
+            const newBookmarkFinal = (await chrome.bookmarks.get(newLink.bookmarkId))[0];
+            check('real witness second flush applied V2 to created bookmark', newBookmarkFinal.title === 'New V2' && newBookmarkFinal.url === 'https://witness-new-v2.example/', newBookmarkFinal);
+            evidence.witness = { folderId: folder.id, tabBookmarkId: link.bookmarkId };
+            await wCoordinator.dispose();
+            await chrome.bookmarks.removeTree(folder.id);
+        });
+
+        await scenario('restore-bookmark-cancellation-orphan-reuse-real-chrome-bookmarks', async () => {
+            const store = new MemoryLogicalDriver();
+            await store.open();
+            const domain = new BrowserShadowDomainPort({ store, clock: () => 1234 });
+            const wCoordinator = new BookmarkShadowCoordinator({ gateway, domain, shadowStore: store, clock: () => 1234 });
+            const folder = await chrome.bookmarks.create({ parentId: state.rootId, title: `RestoreCancel ${Date.now()}` });
+            await domain.seedSession({ sessionId: 'restore-s1', name: 'RestoreCancel', title: 'RestoreCancel', revision: 1, rootItemCount: 0, logicalTabCount: 0 });
+            await domain.seedShadowContainer({ containerId: 'restore-s1', bookmarkContainerId: folder.id, baseOrderHash: await computeBookmarkOrderHash([]), status: 'ok', updatedAt: 1234 });
+            const tab = (await domain.createTab({ sessionId: 'restore-s1', containerId: 'restore-s1', url: 'https://restore-real.example/', title: 'Restore Real' })).value;
+            await wCoordinator.init();
+            await wCoordinator.flushNow();
+            await wCoordinator.reconcileInboxNow();
+            const oldLink = (await store.readAll('shadowLinks')).find(entry => entry.logicalId === tab.logicalId);
+            await chrome.bookmarks.remove(oldLink.bookmarkId);
+            await waitFor(async () => {
+                const rows = await store.readAll('bookmarkInbox');
+                return rows.some(row => row.key === `node:${oldLink.bookmarkId}` && row.latestEventType === 'removed');
+            }, 'real restore-cancel removal inbox row');
+            await wCoordinator._inboxQueue;
+            await wCoordinator.reconcileInboxNow();
+            const conflict = (await store.readAll('shadowConflicts')).find(entry => entry.status === 'pending' && entry.type === 'delete' && entry.logicalId === tab.logicalId);
+            check('real restore cancellation conflict pending', Boolean(conflict));
+            let releaseCreate;
+            const createGate = new Promise(resolve => { releaseCreate = resolve; });
+            let startedCreateResolve;
+            const startedCreate = new Promise(resolve => { startedCreateResolve = resolve; });
+            const originalCreate = gateway.create.bind(gateway);
+            let paused = false;
+            gateway.create = async details => {
+                const created = await originalCreate(details);
+                if (!paused && details.url === 'https://restore-real.example/') {
+                    paused = true;
+                    startedCreateResolve();
+                    await createGate;
+                }
+                return created;
+            };
+            const restorePromise = wCoordinator.resolveConflict(conflict.conflictId, 'restore-bookmark').catch(error => error);
+            await startedCreate;
+            await wCoordinator.setEnabled(false);
+            releaseCreate();
+            const cancelledError = await restorePromise;
+            gateway.create = originalCreate;
+            check('real restore cancellation rejects with PASS_CANCELLED', cancelledError?.code === 'PASS_CANCELLED', cancelledError?.message);
+            const persistedLink = (await store.readAll('shadowLinks')).find(entry => entry.logicalId === tab.logicalId);
+            check('real restore cancellation persisted created shadowLinks mapping', Boolean(persistedLink));
+            const createdBookmark = (await chrome.bookmarks.get(persistedLink.bookmarkId))[0];
+            check('real restore cancelled create bookmark exists under folder', createdBookmark.parentId === folder.id && createdBookmark.url === 'https://restore-real.example/');
+            await wCoordinator.setEnabled(true);
+            const retried = await wCoordinator.resolveConflict(conflict.conflictId, 'restore-bookmark');
+            const childrenAfterRetry = await chrome.bookmarks.getChildren(folder.id);
+            const urlChildren = childrenAfterRetry.filter(child => child.url === 'https://restore-real.example/');
+            check('real restore retry reuses cancelled-created bookmark without duplicate', retried.status === 'resolved' && retried.bookmarkId === createdBookmark.id && urlChildren.length === 1 && urlChildren[0].id === createdBookmark.id, { retried, urlChildren });
+            const linksForLogical = (await store.readAll('shadowLinks')).filter(entry => entry.logicalId === tab.logicalId);
+            check('real restore retry leaves one shadow link for logical node', linksForLogical.length === 1 && linksForLogical[0].bookmarkId === createdBookmark.id);
+            await wCoordinator.dispose();
+            await chrome.bookmarks.removeTree(folder.id);
+        });
+
         await scenario('importer-restore-rejection-and-idempotent-import-real-indexeddb', async () => {
             const databaseName = `infinitabs-shadow-import-${Date.now()}-${Math.random().toString(16).slice(2)}`;
             const store = new LogicalStore({ databaseName });
@@ -1050,6 +1183,55 @@ async () => {
                 'rejected restore leaves other session links and containers untouched',
                 JSON.stringify(await store.readAll('shadowLinks')) === JSON.stringify(linksBefore)
                     && JSON.stringify(await store.readAll('shadowContainers')) === JSON.stringify(containersBefore)
+            );
+            const originalGetSubTree = gateway.getSubTree.bind(gateway);
+            gateway.getSubTree = async id => {
+                if (id === otherFolder.id) throw new Error('real takeover subtree failure');
+                return originalGetSubTree(id);
+            };
+            let subtreeFailure = null;
+            try {
+                await importer.restoreSession({ sessionId: workMapping.sessionId, bookmarkFolderId: otherFolder.id, confirmed: true, allowTakeover: true });
+            } catch (error) {
+                subtreeFailure = error;
+            }
+            gateway.getSubTree = originalGetSubTree;
+            check('real takeover getSubTree failure rejects', /real takeover subtree failure/.test(String(subtreeFailure?.message)), subtreeFailure?.message);
+            check(
+                'real takeover getSubTree failure leaves conflicting mapping intact',
+                JSON.stringify(await store.readAll('shadowLinks')) === JSON.stringify(linksBefore)
+                    && JSON.stringify(await store.readAll('shadowContainers')) === JSON.stringify(containersBefore)
+            );
+            const originalImport = domain.importBookmarkPlan.bind(domain);
+            let failImport = true;
+            domain.importBookmarkPlan = async plan => {
+                if (failImport) {
+                    failImport = false;
+                    throw new Error('real takeover import failure');
+                }
+                return originalImport(plan);
+            };
+            let importFailure = null;
+            try {
+                await importer.restoreSession({ sessionId: workMapping.sessionId, bookmarkFolderId: otherFolder.id, confirmed: true, allowTakeover: true });
+            } catch (error) {
+                importFailure = error;
+            }
+            domain.importBookmarkPlan = originalImport;
+            check('real takeover domain import failure rejects', /real takeover import failure/.test(String(importFailure?.message)), importFailure?.message);
+            check(
+                'real takeover domain import failure leaves conflicting mapping intact',
+                JSON.stringify(await store.readAll('shadowLinks')) === JSON.stringify(linksBefore)
+                    && JSON.stringify(await store.readAll('shadowContainers')) === JSON.stringify(containersBefore)
+            );
+            const takeover = await importer.restoreSession({ sessionId: workMapping.sessionId, bookmarkFolderId: otherFolder.id, confirmed: true, allowTakeover: true });
+            const containersAfterTakeover = await store.readAll('shadowContainers');
+            check(
+                'real takeover replaces conflicting mapping only after success',
+                takeover.bookmarkFolderId === otherFolder.id
+                    && !containersAfterTakeover.some(container => container.containerId === otherMapping.sessionId)
+                    && containersAfterTakeover.find(container => container.containerId === workMapping.sessionId)?.bookmarkContainerId === otherFolder.id,
+                containersAfterTakeover
             );
             evidence.restoreIdempotency = { rejectionCode: rejection?.code ?? null, sessions: sessions.length };
             store.close();

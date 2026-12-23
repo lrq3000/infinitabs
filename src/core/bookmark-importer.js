@@ -611,11 +611,11 @@ export class BookmarkImporter {
             error.code = 'BOOKMARK_FOLDER_ALREADY_BOUND';
             throw error;
         }
-        if (conflictingContainer && allowTakeover === true) {
-            await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => {
-                tx.delete('shadowContainers', conflictingContainer.containerId);
-            });
-        }
+        // A confirmed takeover must NOT delete the conflicting session's container mapping before the subtree read,
+        // plan validation and domain import all succeed. _collectExistingSessionShadowState captures the conflicting
+        // container in previousState (matched by bookmarkFolderId), and _replaceSessionShadowMappings removes it only
+        // while committing the final shadow mapping replacement after importBookmarkPlan succeeds. If getSubTree or
+        // importBookmarkPlan fails, the other session's shadowContainers mapping stays intact and unchanged.
         const previousState = await this._collectExistingSessionShadowState(sessionId, bookmarkFolderId);
         const subtree = await this._gateway.getSubTree(bookmarkFolderId);
         let uuidAllocated = false;

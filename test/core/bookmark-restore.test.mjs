@@ -564,3 +564,95 @@ test('BookmarkImporter discovers exact/legacy/duplicate roots and imports select
     assert.equal(domain.plans.length, 2);
     assert.equal(domain.plans[1].sessionPlan.sessionId, imported[0].sessionId);
 });
+
+test('restoreSession allowTakeover defers conflicting container deletion until subtree, validation and domain import succeed', async () => {
+    const simulator = new ChromeBookmarkSimulator();
+    const gateway = new BookmarkGateway({ chrome: { bookmarks: simulator } });
+    const store = new MemoryLogicalDriver();
+    class ImportOnlyDomain {
+        constructor(sharedStore) {
+            this.store = sharedStore;
+            this.plans = [];
+        }
+
+        async runExclusive(fn) {
+            return await fn();
+        }
+
+        async importBookmarkPlan(plan) {
+            this.plans.push(plan);
+            const oldNodes = await this.store.getAllByIndex('nodes', 'bySessionId', plan.sessionPlan.sessionId);
+            const sessionRecord = {
+                sessionId: plan.sessionPlan.sessionId,
+                name: plan.sessionPlan.name ?? plan.sessionPlan.title ?? '',
+                title: plan.sessionPlan.title ?? '',
+                createdAt: 1,
+                updatedAt: 1,
+                logicalTabCount: plan.sessionPlan.logicalTabCount,
+                rootItemCount: plan.sessionPlan.rootItemCount,
+                revision: plan.sessionPlan.revision ?? 0
+            };
+            await this.store.runTransaction(['sessions', 'nodes'], 'readwrite', tx => {
+                for (const oldNode of oldNodes) tx.delete('nodes', oldNode.logicalId);
+                tx.put('sessions', sessionRecord);
+                for (const node of [...plan.groupNodes, ...plan.tabNodes]) tx.put('nodes', structuredClone(node));
+            });
+            return { sessionId: plan.sessionPlan.sessionId, nodeCount: plan.groupNodes.length + plan.tabNodes.length };
+        }
+    }
+    const domain = new ImportOnlyDomain(store);
+    const importer = new BookmarkImporter({ gateway, domain, shadowStore: store, now: () => 7777 });
+    const root = await simulator.create({ parentId: '1', title: 'InfiniTabs Sessions' });
+    const workFolder = await simulator.create({ parentId: root.id, title: 'Work' });
+    await simulator.create({ parentId: workFolder.id, title: 'Work Tab', url: 'https://work.example/' });
+    const otherFolder = await simulator.create({ parentId: root.id, title: 'Other' });
+    await simulator.create({ parentId: otherFolder.id, title: 'Other Tab', url: 'https://other.example/' });
+    const imported = await importer.importInitialFromBookmarks({ rootBookmarkId: root.id });
+    const work = imported.find(entry => entry.bookmarkFolderId === workFolder.id);
+    const other = imported.find(entry => entry.bookmarkFolderId === otherFolder.id);
+    const containersBefore = structuredClone(await store.readAll('shadowContainers'));
+    const linksBefore = structuredClone(await store.readAll('shadowLinks'));
+    const otherNodesBefore = structuredClone(await store.getAllByIndex('nodes', 'bySessionId', other.sessionId));
+    // Failure while reading the takeover folder subtree must leave the conflicting session mapping intact.
+    const originalGetSubTree = gateway.getSubTree.bind(gateway);
+    gateway.getSubTree = async id => {
+        if (id === otherFolder.id) throw new Error('simulated getSubTree failure');
+        return originalGetSubTree(id);
+    };
+    await assert.rejects(
+        importer.restoreSession({ sessionId: work.sessionId, bookmarkFolderId: otherFolder.id, confirmed: true, allowTakeover: true }),
+        /simulated getSubTree failure/
+    );
+    assert.deepEqual(await store.readAll('shadowContainers'), containersBefore, 'conflicting container mapping untouched after getSubTree failure');
+    assert.deepEqual(await store.readAll('shadowLinks'), linksBefore);
+    assert.deepEqual(await store.getAllByIndex('nodes', 'bySessionId', other.sessionId), otherNodesBefore);
+    gateway.getSubTree = originalGetSubTree;
+    // Failure in domain.importBookmarkPlan after plan validation must also leave the conflicting mapping intact.
+    const originalImport = domain.importBookmarkPlan.bind(domain);
+    let failImport = true;
+    domain.importBookmarkPlan = async plan => {
+        assert.ok(
+            (await store.readAll('shadowContainers')).some(container => container.containerId === other.sessionId),
+            'conflicting container mapping is still present while domain.importBookmarkPlan runs'
+        );
+        if (failImport) {
+            failImport = false;
+            throw new Error('simulated domain import failure');
+        }
+        return originalImport(plan);
+    };
+    await assert.rejects(
+        importer.restoreSession({ sessionId: work.sessionId, bookmarkFolderId: otherFolder.id, confirmed: true, allowTakeover: true }),
+        /simulated domain import failure/
+    );
+    assert.deepEqual(await store.readAll('shadowContainers'), containersBefore, 'conflicting container mapping untouched after domain import failure');
+    assert.deepEqual(await store.readAll('shadowLinks'), linksBefore);
+    assert.deepEqual(await store.getAllByIndex('nodes', 'bySessionId', other.sessionId), otherNodesBefore);
+    // Once every prerequisite succeeds, the takeover replaces the conflicting mapping.
+    const restored = await importer.restoreSession({ sessionId: work.sessionId, bookmarkFolderId: otherFolder.id, confirmed: true, allowTakeover: true });
+    assert.equal(restored.bookmarkFolderId, otherFolder.id);
+    const containersAfter = await store.readAll('shadowContainers');
+    assert.equal(containersAfter.some(container => container.containerId === other.sessionId), false, 'conflicting container mapping removed after successful takeover');
+    const workContainer = containersAfter.find(container => container.containerId === work.sessionId);
+    assert.equal(workContainer.bookmarkContainerId, otherFolder.id);
+});
