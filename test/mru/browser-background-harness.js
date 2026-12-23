@@ -198,6 +198,51 @@ async function testState() {
     };
 }
 
+async function buildSessionState(windowId) {
+    // Bounded fixture projection for the sidebar's normal tree; real sidebar components consume the same legacy response shape.
+    const sessionId = sessionService.getWindowSession(windowId);
+    if (!sessionId) return null;
+    const meta = await repository.getSession(sessionId);
+    if (!meta) return null;
+    const page = await repository.getContainerPage(sessionId, { limit: 500 });
+    const activeTabs = await chrome.tabs.query({ windowId, active: true }).catch(() => []);
+    const activeLogicalId = activeTabs[0] ? repository.liveByNativeTabId?.get?.(activeTabs[0].id) ?? null : null;
+    const logicalTabs = [];
+    const groups = {};
+    let index = 0;
+    for (const item of page.items || []) {
+        if (item.kind === 'group') {
+            groups[item.logicalId] = {
+                groupId: item.logicalId, title: `${item.name ?? ''} [${item.color ?? 'grey'}]`, color: item.color ?? 'grey', indexInSession: index++
+            };
+            continue;
+        }
+        const liveSet = repository.liveByLogicalId?.get?.(item.logicalId);
+        logicalTabs.push({
+            logicalId: item.logicalId,
+            sessionId,
+            title: item.title ?? '',
+            url: item.url ?? '',
+            liveTabIds: liveSet && typeof liveSet[Symbol.iterator] === 'function' ? [...liveSet] : [],
+            groupId: item.containerId && item.containerId !== sessionId ? item.containerId : null,
+            indexInSession: index++,
+            lastSavedUrl: item.url ?? '',
+            bookmarkId: null
+        });
+    }
+    return { sessionId, name: meta.name, lastActiveLogicalTabId: activeLogicalId, logicalTabs, groups };
+}
+
+async function broadcastStateForSession(sessionId) {
+    for (const [windowKey, boundSessionId] of Object.entries(sessionService.windowToSession)) {
+        if (boundSessionId !== sessionId) continue;
+        const windowId = Number(windowKey);
+        const session = await buildSessionState(windowId);
+        if (!session) continue;
+        try { await chrome.runtime.sendMessage({ type: 'STATE_UPDATED', windowId, session }); } catch { /* No sidebar page may be listening yet. */ }
+    }
+}
+
 async function seedFixture(message) {
     await runtime.ready();
     const urls = message.urls || {};
@@ -242,6 +287,7 @@ async function seedFixture(message) {
     await mru.ready();
     await mru.refreshWorkingSetCatalog();
     if (logicalIds.A && Number.isFinite(windowId)) await mru.observeLogicalVisit(logicalIds.A, windowId);
+    await broadcastStateForSession(sourceSessionId);
     return { logicalIds, liveTabIds, sessionIds: { source: sourceSessionId, saved: savedSessionId }, windows: windows.map(win => win.id) };
 }
 
@@ -256,7 +302,17 @@ async function handleMessage(message) {
             await runtime.ready();
             return { sessions: await repository.listSessions() };
         }
-        case 'GET_CURRENT_SESSION_STATE': return { session: null };
+        case 'GET_CURRENT_SESSION_STATE': {
+            await runtime.ready();
+            return { session: await buildSessionState(Number(message.windowId)) };
+        }
+        case 'RENAME_SESSION': {
+            await runtime.ready();
+            const receipt = await repository.updateSessionMeta(message.sessionId, { name: message.newName });
+            if (receipt && typeof receipt === 'object' && receipt.materialized) await receipt.materialized;
+            await broadcastStateForSession(message.sessionId);
+            return { success: true };
+        }
         case 'GET_WORKSPACE_HISTORY': return { history: [], favorites: [] };
         case 'CHECK_CRASH_STATUS': return { crashed: false };
         case 'TEST_SEED': return seedFixture(message);
@@ -280,12 +336,17 @@ async function handleMessage(message) {
         }
         case 'TEST_UPDATE_TAB': {
             await runtime.ready();
-            const receipt = await repository.updateTabMetadata(message.logicalId, { url: message.url, title: message.title });
+            const patch = {};
+            if (message.url !== undefined) patch.url = message.url;
+            if (message.title !== undefined) patch.title = message.title;
+            const receipt = await repository.updateTabMetadata(message.logicalId, patch);
             await receipt.materialized;
+            const node = await repository.getNode(message.logicalId);
+            if (node) await broadcastStateForSession(node.sessionId);
             await mru.ready();
             await mru.refreshWorkingSetCatalog();
             mru.broadcast({ type: 'MRU_UPDATED' });
-            return { node: await repository.getNode(message.logicalId) };
+            return { node };
         }
         case 'TEST_MOVE_TAB': {
             await runtime.ready();

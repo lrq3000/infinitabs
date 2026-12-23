@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 
 from playwright.sync_api import expect, sync_playwright, Error as PlaywrightError
 from verify_active_tab_reload import FixtureHandler, ActiveTabReloadCheck, ChromiumProfile
+from verify_search_highlight import contrast_ratio
 from native_shortcut_driver import NativeShortcutDriver
 
 
@@ -55,13 +56,17 @@ class MruCheck(ActiveTabReloadCheck):
                 for entry in self.worker.evaluate("() => chrome.tabs.query({})")
             ), f"fixture tab {name} loaded")
         self.open_sidebar()
-        self.wait_until(lambda: self.sidebar.locator("#session-selector").is_visible(), "sidebar initialized")
+        self.wait_until(lambda: self.sidebar.locator("#new-session-btn").is_enabled(), "sidebar initialized")
         urls = {name: fixture_url + "?" + name for name in "ABCDEF"}
         seeded = self.send_message({"type": "TEST_SEED", "windowId": self.window_id, "urls": urls})
         assert not seeded.get("error"), seeded
         self.logical_ids = dict(seeded["logicalIds"])
         self.session_ids = dict(seeded["sessionIds"])
         self.live_ids.update(seeded.get("liveTabIds", {}))
+        # Reload the sidebar once the repository fixture exists so its normal tree and MRU view share the seeded current session.
+        self.sidebar.reload()
+        self.wait_until(lambda: self.sidebar.locator("#new-session-btn").is_enabled()
+                        and self.sidebar.locator("#session-selector").input_value() == self.session_ids["source"], "sidebar seeded session")
         self.fixture.bring_to_front()
         self.wait_until(lambda: self.query().get("context", {}).get("sourceSessionId") == self.session_ids["source"], "source session bound")
         self.assert_zero_bookmark_calls("initial seed")
@@ -94,6 +99,15 @@ class MruCheck(ActiveTabReloadCheck):
         result = self.send_message({"type": "TEST_NODE", "logicalId": self.logical_ids[name]})
         assert "error" not in result, result
         return result
+
+    def logical(self, name):
+        return self.node(name)["node"]
+
+    def appearance(self, selector):
+        return self.sidebar.locator(selector).evaluate("""element => {
+            const style = getComputedStyle(element);
+            return Object.fromEntries(['fontSize', 'padding', 'borderRadius', 'borderColor', 'backgroundColor', 'color', 'height'].map(key => [key, style[key]]));
+        }""")
 
     def container_items(self, container_id):
         result = self.send_message({"type": "TEST_CONTAINER_PAGE", "containerId": container_id})
@@ -367,6 +381,399 @@ class MruCheck(ActiveTabReloadCheck):
         options.close()
         self.evidence["flows"].append({"name": "hotkey-settings-capture-reset-persistence-native-editor-and-popup-remapping", "status": "pass"})
 
+    def sidebar_toolbar(self):
+        # These checks fail if Recent gets a separate toolbar/input layout again, or if the shared arrows navigate the hidden normal tree. The normal-tree title update uses TEST_UPDATE_TAB because repository-title broadcast belongs to Lane B1's background runtime, not this MRU harness.
+        recent_button = self.sidebar.locator("#recent-tabs-btn")
+        normal_input = self.sidebar.locator("#search-input")
+        recent_input = self.sidebar.get_by_role("combobox", name="Search recent tabs")
+        rows = self.sidebar.locator("#recent-tabs-container [role=option]")
+        selected = self.sidebar.locator("#recent-tabs-container [aria-selected=true]")
+        arrow = self.sidebar.locator("#open-switcher-btn")
+        assert recent_button.evaluate("button => button.previousElementSibling?.id") == "show-live-only-btn", "Recent is not immediately after Live Only"
+        expect(arrow).to_be_hidden()
+        self.sidebar.mouse.move(0, 0)
+        assert self.appearance("#recent-tabs-btn") == self.appearance("#show-live-only-btn") == self.appearance("#unmount-others-btn")
+
+        # Both clicks run before the first mount's asynchronous query can finish. Its completion must not re-show or focus the now-hidden Recent search.
+        normal_input.focus()
+        recent_button.evaluate("button => { button.click(); button.click(); }")
+        expect(rows).to_have_count(3)
+        expect(self.sidebar.locator("#recent-tabs-container")).to_be_hidden()
+        expect(normal_input).to_be_visible()
+        focus = self.sidebar.evaluate("document.activeElement.id || document.activeElement.tagName")
+        assert focus == "search-input", f"Rapid mode restoration left focus on {focus} instead of visible search"
+        expect(arrow).to_be_hidden()
+
+        active_before = self.active_tab()["id"]
+        for dark in (False, True):
+            if self.sidebar.locator("body").evaluate("body => body.classList.contains('dark-mode')") != dark:
+                self.sidebar.locator("#theme-toggle-btn").click()
+            for width in (420, 320):
+                self.sidebar.set_viewport_size({"width": width, "height": 780})
+                # The query highlight is content-dependent, so the shared row styling can only be compared in the same content state: capture the neutral (empty) surface here, then clear the Recent input below before comparing. search_query_highlight() separately asserts the highlighted state of both modes and of the popup.
+                normal_input.fill("")
+                empty_normal_style = self.appearance("#search-input")
+                normal_input.fill("PR40 active")
+                normal_bounds = normal_input.bounding_box()
+                self.sidebar.screenshot(path=str(self.artifacts / f"toolbar-normal-{'dark' if dark else 'light'}-{width}.png"))
+                recent_button.click()
+                expect(recent_input).to_be_visible()
+                expect(recent_input).to_have_attribute("placeholder", "Search recent tabs...")
+                expect(normal_input).to_be_hidden()
+                expect(self.sidebar.locator("#locate-current")).to_be_hidden()
+                expect(self.sidebar.locator(".search-input-wrapper input:visible")).to_have_count(1)
+                recent_bounds = recent_input.bounding_box()
+                assert recent_bounds == normal_bounds, f"Recent search moved or resized: normal={normal_bounds}, recent={recent_bounds}"
+                recent_input.fill("")
+                assert self.appearance(".search-input-wrapper .mru-search") == empty_normal_style, "Recent search style differs from normal search"
+                expect(arrow).to_be_visible()
+                expect(arrow).to_have_text("↗")
+                expect(arrow).to_have_attribute("title", "Open recent tabs switcher in a separate window")
+                expect(arrow).to_have_accessible_name("Open recent tabs switcher in a separate window")
+                assert arrow.evaluate("button => button.previousElementSibling.id") == "search-next"
+                self.sidebar.mouse.move(0, 0)
+                icon_styles = {selector: self.appearance(selector) for selector in ("#open-switcher-btn", "#search-next", "#search-prev")}
+                assert len({json.dumps(style, sort_keys=True) for style in icon_styles.values()}) == 1, f"Search icon styles differ: {icon_styles}"
+                self.sidebar.locator("#show-live-only-btn").click()
+                self.wait_until(lambda: self.query()["context"]["liveOnly"], "Live Only active toolbar styling")
+                self.sidebar.mouse.move(0, 0)
+                assert self.appearance("#recent-tabs-btn") == self.appearance("#show-live-only-btn"), "Recent active style differs from Live Only"
+                self.sidebar.locator("#show-live-only-btn").click()
+                self.wait_until(lambda: not self.query()["context"]["liveOnly"], "restore shared filter")
+                recent_input.fill("PR40")
+                expect(rows).to_have_count(3)
+                expect(selected).to_have_attribute("data-key", "tab:" + self.logical_ids["B"])
+                current = self.sidebar.locator('#recent-tabs-container [aria-current="page"]')
+                expect(current).to_have_attribute("data-key", "tab:" + self.logical_ids["C"])
+                self.sidebar.locator("#search-next").click()
+                expect(selected).to_have_attribute("data-key", "tab:" + self.logical_ids["A"])
+                self.sidebar.locator("#search-prev").click()
+                expect(selected).to_have_attribute("data-key", "tab:" + self.logical_ids["B"])
+                self.sidebar.locator("#search-prev").click()
+                expect(selected).to_have_attribute("data-key", "tab:" + self.logical_ids["C"])
+                self.sidebar.locator("#search-next").click()
+                expect(selected).to_have_attribute("data-key", "tab:" + self.logical_ids["B"])
+                self.sidebar.keyboard.press("Control+Shift+f")
+                expect(recent_input).to_be_focused()
+                recent_input.press("ArrowDown")
+                expect(selected).to_have_attribute("data-key", "tab:" + self.logical_ids["A"])
+                recent_input.press("ArrowUp")
+                expect(selected).to_have_attribute("data-key", "tab:" + self.logical_ids["B"])
+                expect(current).to_have_attribute("data-key", "tab:" + self.logical_ids["C"])
+                self.sidebar.mouse.move(0, 0)
+                current_style = current.evaluate("row => ({background:getComputedStyle(row).backgroundColor, cursor:getComputedStyle(row).boxShadow})")
+                cursor_style = selected.evaluate("row => ({background:getComputedStyle(row).backgroundColor, cursor:getComputedStyle(row).boxShadow})")
+                assert current_style["background"] != cursor_style["background"], "Keyboard cursor is indistinguishable from the current-tab highlight"
+                assert cursor_style["cursor"] != "none", "Keyboard cursor has no independent visible indicator"
+                assert self.active_tab()["id"] == active_before, "Result navigation activated a tab"
+                assert self.sidebar.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Toolbar overflows horizontally"
+                self.sidebar.screenshot(path=str(self.artifacts / f"toolbar-recent-{'dark' if dark else 'light'}-{width}.png"))
+                recent_button.click()
+                expect(normal_input).to_have_value("PR40 active")
+                expect(arrow).to_be_hidden()
+                expect(self.sidebar.locator("#locate-current")).to_be_visible()
+
+        # A real repository title update rerenders the hidden normal tree. Reapplying the preserved query must not advance the Recent selection through the shared arrows.
+        recent_button.click()
+        recent_input.press("ArrowDown")
+        expect(selected).to_have_attribute("data-key", "tab:" + self.logical_ids["A"])
+        normal_title = self.sidebar.locator(".tab-item[data-id='" + self.logical_ids["A"] + "'] .tab-title")
+        self.send_message({"type": "TEST_UPDATE_TAB", "logicalId": self.logical_ids["A"], "title": "PR40 toolbar update"})
+        expect(normal_title).to_have_text("PR40 toolbar update")
+        expect(selected).to_have_attribute("data-key", "tab:" + self.logical_ids["A"])
+        self.send_message({"type": "TEST_UPDATE_TAB", "logicalId": self.logical_ids["A"], "title": "PR40 active tab A"})
+        expect(normal_title).to_have_text("PR40 active tab A")
+        expect(selected).to_have_attribute("data-key", "tab:" + self.logical_ids["A"])
+        recent_button.click()
+
+        # Normal/hover styles remain shared after toggling, and clear acts on the visible input without destroying the other mode's query.
+        for selector in ("#recent-tabs-btn", "#show-live-only-btn", "#unmount-others-btn"):
+            self.sidebar.locator(selector).hover()
+            style = self.appearance(selector)
+            if selector == "#recent-tabs-btn":
+                hover_style = style
+            else:
+                assert style == hover_style, "Recent hover style differs from the other actions"
+        recent_button.click()
+        expect(recent_input).to_have_value("PR40")
+        recent_input.fill("no-such-recent-tab-987654")
+        expect(rows).to_have_count(0)
+        self.sidebar.locator("#search-next").click()
+        self.sidebar.locator("#search-prev").click()
+        assert self.active_tab()["id"] == active_before
+        self.sidebar.locator("#search-clear").click()
+        expect(recent_input).to_have_value("")
+        expect(rows).to_have_count(3)
+        expect(self.sidebar.locator("#search-clear")).to_be_hidden()
+        recent_button.click()
+        expect(normal_input).to_have_value("PR40 active")
+        self.sidebar.locator("#search-clear").click()
+        expect(normal_input).to_have_value("")
+        recent_button.click()
+        expect(recent_input).to_have_value("")
+        # Leave the existing end-to-end scenarios in their original light, wide, unfiltered Recent state.
+        if self.sidebar.locator("body").evaluate("body => body.classList.contains('dark-mode')"):
+            self.sidebar.locator("#theme-toggle-btn").click()
+        self.sidebar.set_viewport_size({"width": 1100, "height": 800})
+        self.evidence["flows"].append({"name": "shared-sidebar-toolbar-layout-navigation-and-mode-state", "status": "pass", "widths": [320, 420], "themes": ["light", "dark"]})
+
+    def search_query_highlight(self):
+        """A forgotten query must announce itself in both sidebar modes, in the popup and in both themes.
+
+        The empty field is deliberately quiet, so every assertion compares the two content states of the same field: the neutral surface it keeps while empty, and the accent surface it must adopt as soon as it holds a single character. Contrast is measured on the real computed colors, so a future theme change cannot silently make the typed value unreadable.
+        """
+        normal_input = self.sidebar.locator("#search-input")
+        recent_button = self.sidebar.locator("#recent-tabs-btn")
+        recent_input = self.sidebar.get_by_role("combobox", name="Search recent tabs")
+
+        def surface(page, selector):
+            return page.locator(selector).evaluate("""element => {
+                const style = getComputedStyle(element);
+                const box = element.getBoundingClientRect();
+                return {border: style.borderTopColor, fill: style.backgroundColor, ring: style.boxShadow,
+                        color: style.color, box: [box.width, box.height]};
+            }""")
+
+        def assert_highlighted(page, selector, label, neutral):
+            active = surface(page, selector)
+            assert active["border"] != neutral["border"], f"{label}: a query has no accent border"
+            assert active["fill"] != neutral["fill"], f"{label}: a query has no accent surface"
+            assert active["ring"] != neutral["ring"], f"{label}: a query has no accent ring"
+            assert active["box"] == neutral["box"], f"{label}: the highlight moved or resized the search row"
+            contrast = contrast_ratio(active["color"], active["fill"])
+            assert contrast >= 4.5, f"{label}: typed query contrast {contrast:.2f} < 4.5"
+            return round(contrast, 2)
+
+        evidence = {}
+        for theme in ("light", "dark"):
+            if self.sidebar.locator("body").evaluate("body => body.classList.contains('dark-mode')") != (theme == "dark"):
+                self.sidebar.locator("#theme-toggle-btn").click()
+            # Read both modes' neutral surfaces first: the Recent input reuses the normal input's row style, so an empty field in either mode must report the same baseline.
+            if self.sidebar.locator("#recent-tabs-container").is_hidden():
+                recent_button.click()
+            recent_input.fill("")
+            recent_neutral = surface(self.sidebar, ".search-input-wrapper .mru-search")
+            recent_button.click()
+            normal_input.fill("")
+            normal_neutral = surface(self.sidebar, "#search-input")
+            assert normal_neutral == recent_neutral, f"{theme}: Recent search no longer shares the normal search baseline"
+            normal_input.fill("highlight probe")
+            evidence[f"normal-{theme}"] = assert_highlighted(self.sidebar, "#search-input", f"normal search ({theme})", normal_neutral)
+            # Clearing must restore the neutral surface exactly, not merely some unhighlighted surface.
+            normal_input.fill("")
+            assert surface(self.sidebar, "#search-input") == normal_neutral, f"{theme}: clearing the query did not restore the quiet field"
+            recent_button.click()
+            recent_input.fill("highlight probe")
+            evidence[f"recent-{theme}"] = assert_highlighted(self.sidebar, ".search-input-wrapper .mru-search", f"recent search ({theme})", recent_neutral)
+            recent_input.fill("")
+            # The popup is a separate document with its own input instance, so it is checked live too instead of relying on the shared classes alone.
+            popup = self.open_popup()
+            popup_search = popup.get_by_role("combobox", name="Search recent tabs")
+            popup_search.fill("")
+            popup_neutral = surface(popup, ".mru-search")
+            popup_search.fill("highlight probe")
+            evidence[f"popup-{theme}"] = assert_highlighted(popup, ".mru-search", f"popup search ({theme})", popup_neutral)
+            popup.screenshot(path=str(self.artifacts / f"popup-search-highlight-{theme}.png"))
+            popup.close()
+            recent_button.click()
+        # Restore the light, wide, unfiltered Recent state the following scenarios start from.
+        if self.sidebar.locator("body").evaluate("body => body.classList.contains('dark-mode')"):
+            self.sidebar.locator("#theme-toggle-btn").click()
+        self.sidebar.set_viewport_size({"width": 1100, "height": 800})
+        self.ensure_recent_open()
+        expect(normal_input).to_have_value("")
+        expect(recent_input).to_have_value("")
+        self.evidence["search_query_highlight"] = evidence
+        self.evidence["flows"].append({"name": "search-query-highlight-both-modes-popup-both-themes", "status": "pass", "value_contrast": evidence})
+
+    def current_navigation(self):
+        rows = self.sidebar.locator("#recent-tabs-container [role=option]")
+        current = self.sidebar.locator('#recent-tabs-container [aria-current="page"]')
+        cursor = self.sidebar.locator('#recent-tabs-container [aria-selected="true"]')
+        search = self.sidebar.get_by_role("combobox", name="Search recent tabs")
+        expect(rows.first).to_have_attribute("data-key", "tab:" + self.logical_ids["C"])
+        expect(current).to_have_attribute("data-key", "tab:" + self.logical_ids["C"])
+        expect(cursor).to_have_attribute("data-key", "tab:" + self.logical_ids["B"])
+        search.fill("?A")
+        expect(rows).to_have_count(1)
+        expect(current).to_have_count(0)
+        expect(cursor).to_have_attribute("data-key", "tab:" + self.logical_ids["A"])
+        search.fill("")
+        expect(current).to_have_attribute("data-key", "tab:" + self.logical_ids["C"])
+        self.select_native("B")
+        expect(rows.first).to_have_attribute("data-key", "tab:" + self.logical_ids["B"])
+        expect(current).to_have_attribute("data-key", "tab:" + self.logical_ids["B"])
+        expect(cursor).to_have_attribute("data-key", "tab:" + self.logical_ids["C"])
+        self.sidebar.locator("#recent-tabs-container [data-key='tab:" + self.logical_ids["A"] + "']").click()
+        self.wait_until(lambda: self.active_tab()["id"] == self.live_ids["A"], "sidebar recent click activates A")
+        expect(rows.first).to_have_attribute("data-key", "tab:" + self.logical_ids["A"])
+        expect(current).to_have_attribute("data-key", "tab:" + self.logical_ids["A"])
+        expect(cursor).to_have_attribute("data-key", "tab:" + self.logical_ids["B"])
+        self.select_native("B")
+        self.select_native("C")
+        expect(current).to_have_attribute("data-key", "tab:" + self.logical_ids["C"])
+        self.evidence["flows"].append({"name": "current-first-independent-highlight-search-and-tab-changes", "status": "pass"})
+
+    def row_layouts(self):
+        # Shared row/widget/display-mode coverage adapted from base tab_rows without legacy bookmark-folder grouping. Native group mapping is covered by verify_group_lifecycle.py and verify_move_logical_tabs.py; MRU rows must still render no group headers or group lines.
+        self.ensure_abc_order()
+        self.ensure_recent_open()
+        self.select_native("B")
+        self.ensure_recent_open()
+        target = self.logical("B")
+        target_url = target["url"]
+        recent_button = self.sidebar.locator("#recent-tabs-btn")
+        recent = self.sidebar.locator("#recent-tabs-container [data-key='tab:" + self.logical_ids["B"] + "']")
+        normal = self.sidebar.locator("#tabs-container .tab-item[title=" + json.dumps(target_url) + "]")
+        expect(recent).to_have_class("tab-item live active-live mru-result")
+        expect(self.sidebar.locator("#recent-tabs-container .group-header, #recent-tabs-container .group-color-line, #recent-tabs-container .indented")).to_have_count(0)
+        expect(normal).to_have_count(1)
+        expect(normal.locator(".group-color-line")).to_have_count(0)
+        popup = self.open_popup()
+        popup_row = popup.locator("[data-key='tab:" + self.logical_ids["B"] + "']")
+        expect(popup_row).to_be_visible()
+        # Open options in a background target so display-mode changes propagate to the live popup without native focus-loss dismissal.
+        cdp = self.context.new_cdp_session(self.fixture)
+        try:
+            with self.context.expect_page() as opened:
+                cdp.send("Target.createTarget", {"url": self.sidebar_url.replace("sidebar.html", "options.html"), "background": True})
+        finally:
+            cdp.detach()
+        options = opened.value
+        options.on("pageerror", lambda error: self.evidence["page_errors"].append(str(error)))
+        expect(options.locator("h1")).to_have_text("InfiniTabs Settings")
+        display = options.get_by_label("Tab display", exact=True)
+        expect(display).to_have_value("compact")
+        self.evidence["tab_row_layouts"] = []
+        for mode in ("compact", "domain", "url"):
+            display.select_option(mode)
+            for page in (self.sidebar, popup):
+                expect(page.locator("body")).to_have_attribute("data-tab-display", mode)
+            expected_description = "" if mode == "compact" else urlparse(target_url).hostname if mode == "domain" else target_url
+            for row in (normal, recent, popup_row):
+                expect(row.locator(".tab-description")).to_have_text(expected_description)
+                assert "Mounted" not in row.inner_text() and "Unmounted" not in row.inner_text()
+                expect(row.locator(".live-indicator-wrapper")).to_be_enabled()
+            recent_style = None
+            for width in (420, 320):
+                self.sidebar.set_viewport_size({"width": width, "height": 780})
+                for dark in (False, True):
+                    self.sidebar.locator("body").evaluate("(body, dark) => body.classList.toggle('dark-mode', dark)", dark)
+                    recent_style = recent.evaluate("row => {const s=getComputedStyle(row); return [s.height,s.padding,s.borderRadius,s.fontSize]}")
+                    recent_button.click()
+                    normal_style = normal.evaluate("row => {const s=getComputedStyle(row); return [s.height,s.padding,s.borderRadius,s.fontSize]}")
+                    assert recent_style == normal_style, f"Row geometry differs for {mode}: {recent_style} != {normal_style}"
+                    recent_button.click()
+                    assert self.sidebar.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"Row overflow at {width}px, {mode}"
+                    self.sidebar.screenshot(path=str(self.artifacts / f"rows-{mode}-{'dark' if dark else 'light'}-{width}.png"))
+            self.evidence["tab_row_layouts"].append({"mode": mode, "description": expected_description, "geometry": recent_style})
+        options.reload()
+        expect(display).to_have_value("url")
+        display.select_option("compact")
+        expect(self.sidebar.locator("body")).to_have_attribute("data-tab-display", "compact")
+        options.close()
+        popup.close()
+        if self.sidebar.locator("body").evaluate("body => body.classList.contains('dark-mode')"):
+            self.sidebar.locator("#theme-toggle-btn").click()
+        self.sidebar.set_viewport_size({"width": 1100, "height": 800})
+        self.ensure_recent_open()
+        self.evidence["flows"].append({"name": "shared-tab-rows-global-display-and-responsive-layout", "status": "pass"})
+
+    def sidebar_header(self):
+        selector = self.sidebar.locator("#session-selector")
+        button_ids = ["rename-session-btn", "refresh-sessions", "theme-toggle-btn", "settings-btn"]
+        original_name = self.session()["name"]
+        long_name = "A long session name that must shrink within the sidebar instead of hiding Rename, Refresh, Theme or Settings"
+        self.sidebar.once("dialog", lambda dialog: dialog.accept(long_name))
+        self.sidebar.locator("#rename-session-btn").click()
+        expect(selector.locator("option:checked")).to_have_text(long_name)
+        expect(self.sidebar).to_have_title("InfiniTabs Sidebar")
+        self.evidence["header_layout"] = []
+        for dark in (False, True):
+            if self.sidebar.locator("body").evaluate("body => body.classList.contains('dark-mode')") != dark:
+                self.sidebar.locator("#theme-toggle-btn").click()
+            wide_selector_width = None
+            button_sizes = None
+            for width in (420, 320, 280, 240):
+                self.sidebar.set_viewport_size({"width": width, "height": 780})
+                boxes = {"session-selector": selector.bounding_box()}
+                boxes.update({button_id: self.sidebar.locator("#" + button_id).bounding_box() for button_id in button_ids})
+                self.evidence["header_layout"].append({"width": width, "dark": dark, "boxes": boxes})
+                right = 0
+                center = boxes["session-selector"]["y"] + boxes["session-selector"]["height"] / 2
+                for control_id, box in boxes.items():
+                    assert box and box["x"] >= right and box["x"] + box["width"] <= width, f"Header control clipped or out of order at {width}px: {control_id} {box}"
+                    assert abs(box["y"] + box["height"] / 2 - center) <= 0.5, f"Header control is not on the selector row: {control_id}"
+                    right = box["x"] + box["width"]
+                assert abs(right - (width - 10)) <= 1, "Settings is not aligned with the header's right edge"
+                sizes = {button_id: (boxes[button_id]["width"], boxes[button_id]["height"]) for button_id in button_ids}
+                if button_sizes is None:
+                    button_sizes = sizes
+                    wide_selector_width = boxes["session-selector"]["width"]
+                assert sizes == button_sizes, "Header buttons shrank while resizing the sidebar"
+                assert abs(wide_selector_width - boxes["session-selector"]["width"] - (420 - width)) <= 1, "Selector does not absorb sidebar width changes"
+                assert boxes["session-selector"]["width"] >= 40, "Selector became unusably narrow"
+                assert self.sidebar.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Header overflows horizontally"
+                self.sidebar.screenshot(path=str(self.artifacts / f"header-{'dark' if dark else 'light'}-{width}.png"))
+
+        # A stale UI-only entry makes the refresh's real response observable without mocking Chrome or depending on a timing delay.
+        selector.evaluate("select => select.add(new Option('Stale session entry', 'stale-header-fixture'))")
+        self.sidebar.locator("#refresh-sessions").click()
+        expect(selector.locator("option[value='stale-header-fixture']")).to_have_count(0)
+        expect(selector.locator("option:checked")).to_have_text(long_name)
+        with self.context.expect_page() as opened:
+            self.sidebar.locator("#settings-btn").click()
+        options = opened.value
+        options.on("pageerror", lambda error: self.evidence["page_errors"].append(str(error)))
+        options.wait_for_url("**/options.html")
+        options.close()
+        self.sidebar.once("dialog", lambda dialog: dialog.accept(original_name))
+        self.sidebar.locator("#rename-session-btn").click()
+        expect(selector.locator("option:checked")).to_have_text(original_name)
+        self.sidebar.locator("#theme-toggle-btn").click()
+        expect(self.sidebar.locator("body")).not_to_have_class("dark-mode")
+        self.sidebar.set_viewport_size({"width": 1100, "height": 800})
+        self.evidence["flows"].append({"name": "responsive-header-controls-and-real-actions", "status": "pass", "widths": [240, 280, 320, 420], "themes": ["light", "dark"]})
+
+    def options_theme(self):
+        toggle = self.sidebar.locator("#theme-toggle-btn")
+        if not self.sidebar.locator("body").evaluate("body => body.classList.contains('dark-mode')"):
+            toggle.click()
+        expect(self.sidebar.locator("body")).to_have_class("dark-mode")
+        with self.context.expect_page() as opened:
+            self.sidebar.locator("#settings-btn").click()
+        options = opened.value
+        options.on("pageerror", lambda error: self.evidence["page_errors"].append(str(error)))
+        options.wait_for_url("**/options.html")
+        expect(options.get_by_role("heading", name="InfiniTabs Settings", exact=True)).to_be_visible()
+        expect(options.locator("#hotkeys-settings button").first).to_be_visible()
+        body = options.locator("body")
+        controls = [
+            options.locator("#hotkeys-settings button").first,
+            options.locator("#tab-display-mode"),
+            options.locator("#active-tab-color-input"),
+            options.locator("#confirm-delete-checkbox"),
+        ]
+        # An opposing browser color scheme proves the extension preference, not the OS preference, drives the page.
+        options.emulate_media(color_scheme="light")
+        options.screenshot(path=str(self.artifacts / "options-dark.png"), full_page=True)
+        expect(body).to_have_css("background-color", "rgb(30, 30, 30)")
+        expect(body).to_have_css("color", "rgb(238, 238, 238)")
+        for control in controls:
+            expect(control).to_have_css("color-scheme", "dark")
+
+        options.emulate_media(color_scheme="dark")
+        toggle.click()
+        expect(body).to_have_css("background-color", "rgb(255, 255, 255)")
+        expect(body).to_have_css("color", "rgb(51, 51, 51)")
+        options.reload()
+        expect(body).to_have_css("background-color", "rgb(255, 255, 255)")
+        for control in controls:
+            expect(control).to_have_css("color-scheme", "light")
+        options.screenshot(path=str(self.artifacts / "options-light.png"), full_page=True)
+        options.close()
+        self.evidence["flows"].append({"name": "options-follows-extension-theme-not-system", "status": "pass"})
+
     def sidebar_mru_ui(self):
         self.ensure_abc_order()
         self.ensure_recent_open()
@@ -486,9 +893,15 @@ class MruCheck(ActiveTabReloadCheck):
         popup.close()
         self.ensure_recent_open()
         expect(row("B")).to_be_visible()
-        assert self.send_message({**self.query()["context"], "type": "MRU_ACTIVATE", "key": "tab:" + self.logical_ids["B"]}).get("success")
-        self.wait_until(lambda: bool(self.node("B")["liveTabIds"]), "B remounted after Live Only")
+        root_before_remount = [item["logicalId"] for item in self.container_items(self.session_ids["source"])]
+        # Transparent popup activation remounts the unmounted logical tab without altering canonical root layout.
+        popup = self.open_popup()
+        popup.locator("[data-key='tab:" + self.logical_ids["B"] + "']").click()
+        self.wait_until(lambda: popup.is_closed() and bool(self.node("B")["liveTabIds"]), "popup remounts unmounted B")
+        self.wait_idle()
         self.refresh_live_ids("B")
+        assert self.active_native_tab()["id"] == self.live_ids["B"]
+        assert [item["logicalId"] for item in self.container_items(self.session_ids["source"])] == root_before_remount, "Mounting from MRU changed canonical logical layout"
         self.select_native("C")
 
         # Visit saved tabs D, E, F (bound saved window already exists from D), then exercise all-session rows.
@@ -556,6 +969,8 @@ class MruCheck(ActiveTabReloadCheck):
         self.logical_ids["E"] = restored["logicalId"]
         self.wait_until(lambda: bool(self.node("E")["liveTabIds"]), "restored E mounted")
         self.refresh_live_ids("E")
+        # Chrome may resolve tabs.create before the restored URL commits; wait for the authoritative active-tab URL rather than sampling once.
+        self.wait_until(lambda: (self.active_native_tab(self.saved_window_id).get("url") or "").endswith("?E"), "restored E navigation committed")
         active = self.active_native_tab(self.saved_window_id)
         assert (active.get("url") or "").endswith("?E"), "Restored logical tab was not mounted/focused"
         self.evidence["flows"].append({"name": "shared-row-controls-confirmation-live-only-and-recovery-append", "status": "pass"})
@@ -577,6 +992,8 @@ class MruCheck(ActiveTabReloadCheck):
         assert result.get("success"), result
         self.wait_until(lambda: bool(self.node("B")["liveTabIds"]), "edited B mounted")
         self.refresh_live_ids("B")
+        # tabs.create can resolve before navigation commits; wait for the exact edited URL without relaxing the assertion to the old URL.
+        self.wait_until(lambda: self.active_native_tab().get("url") == edited_url, "edited B navigation committed")
         active = self.active_native_tab()
         assert active["url"] == edited_url, "MRU mounted stale URL after canonical edit"
         # Move B to the saved session and verify activation mounts/focuses its canonical destination window.
@@ -588,6 +1005,9 @@ class MruCheck(ActiveTabReloadCheck):
         assert result.get("success"), result
         self.wait_until(lambda: bool(self.node("B")["liveTabIds"]), "moved B mounted in saved window")
         self.refresh_live_ids("B")
+        self.wait_until(lambda: (lambda tab: bool(tab) and tab.get("url") == edited_url)(
+            next((tab for tab in self.send_message({"type": "TEST_LIVE_TABS"})["tabs"] if tab["id"] == self.live_ids["B"]), None)),
+            "moved B tab navigation committed")
         tabs = self.send_message({"type": "TEST_LIVE_TABS"})
         moved_tab = next(tab for tab in tabs["tabs"] if tab["id"] == self.live_ids["B"])
         assert moved_tab["url"] == edited_url
@@ -638,8 +1058,31 @@ class MruCheck(ActiveTabReloadCheck):
         assert self.sidebar.evaluate("globalThis.mruInjected === undefined")
         self.send_message({"type": "TEST_UPDATE_TAB", "logicalId": self.logical_ids["A"], "title": "PR40 active tab A"})
         self.ensure_abc_order()
+        self.ensure_recent_open()
+        # Restore base narrow/dark and popup-theme coverage around the worker-restart check.
+        self.sidebar.set_viewport_size({"width": 360, "height": 780})
+        if not self.sidebar.locator("body").evaluate("body => body.classList.contains('dark-mode')"):
+            self.sidebar.locator("#theme-toggle-btn").click()
+        expect(self.sidebar.locator("body")).to_have_class("dark-mode")
+        assert self.sidebar.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Narrow sidebar overflows horizontally"
+        self.sidebar.screenshot(path=str(self.artifacts / "recent-sidebar-dark-narrow.png"))
+        popup = self.open_popup()
+        expect(popup.locator("body")).to_have_class("dark-mode")
         self.cold_worker_mru()
-        self.evidence["flows"].append({"name": "inert-title-and-cold-worker-restart", "status": "pass"})
+        expect(popup.locator("[role=option]")).not_to_have_count(0)
+        popup.screenshot(path=str(self.artifacts / "switcher-popup-dark.png"))
+        try:
+            popup.get_by_role("combobox", name="Search recent tabs").press("Escape")
+        except PlaywrightError:
+            # A native popup can close before CDP acknowledges the key press; closure and the still-responsive source context are the behavior asserted.
+            if not popup.is_closed():
+                raise
+        self.wait_until(lambda: popup.is_closed(), "Escape closes popup")
+        assert self.query()["context"]["sourceSessionId"] == self.session_ids["source"]
+        self.sidebar.locator("#theme-toggle-btn").click()
+        expect(self.sidebar.locator("body")).not_to_have_class("dark-mode")
+        self.sidebar.set_viewport_size({"width": 1100, "height": 800})
+        self.evidence["flows"].append({"name": "inert-title-narrow-dark-worker-restart", "status": "pass"})
 
     def cold_worker_mru(self):
         cdp = self.context.new_cdp_session(self.fixture)
@@ -664,6 +1107,12 @@ class MruCheck(ActiveTabReloadCheck):
         self.restart_source_window = self.window_id
 
     def run(self):
+        # Coverage decision for base flow names against the repository harness: sidebar_toolbar, search_query_highlight, current_navigation, row_layouts (replaces grouped tab_rows without bookmark-folder group assertions), sidebar_header and options_theme are restored here. Group mapping/ungroup remains covered by verify_group_lifecycle.py and verify_move_logical_tabs.py because this MRU worker harness has no LiveTabSync native-group bridge; shared-filter/mount coverage is restored in row_controls_and_recovery with logical-layout assertions instead of bookmark snapshots.
+        self.ensure_abc_order()
+        self.sidebar_toolbar()
+        self.search_query_highlight()
+        self.current_navigation()
+        self.row_layouts()
         self.gesture_transport()
         self.hotkeys()
         self.sidebar_mru_ui()
@@ -676,6 +1125,8 @@ class MruCheck(ActiveTabReloadCheck):
         self.row_controls_and_recovery()
         self.external_canonical_changes()
         self.benchmark_large_history()
+        self.sidebar_header()
+        self.options_theme()
         self.inert_title_and_cold_worker()
         self.prepare_restart_assertions()
         self.assert_zero_bookmark_calls("end of full flow")
@@ -722,8 +1173,8 @@ def main():
             check.evidence.update(extension_path=str(extension), isolated_profile=str(profile.name), chromium=context.browser.version, headless=args.headless)
             check.prepare(f"http://127.0.0.1:{server.server_port}/fixture", names="ABC")
             if args.scenario != "full":
-                {"hotkeys": check.hotkeys, "options-theme": check.hotkeys, "transient": check.transient_popup,
-                 "sidebar": check.sidebar_mru_ui, "tab-rows": check.sidebar_mru_ui,
+                {"hotkeys": check.hotkeys, "options-theme": check.options_theme, "transient": check.transient_popup,
+                 "sidebar": check.sidebar_mru_ui, "tab-rows": check.row_layouts,
                  "recovery": check.row_controls_and_recovery, "tab-controls": check.row_controls_and_recovery,
                  "benchmark": check.benchmark_large_history}[args.scenario]()
                 assert not check.evidence["page_errors"], check.evidence["page_errors"]
