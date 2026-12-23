@@ -1,0 +1,559 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { LogicalRepository } from '../../src/core/logical-repository.js';
+import { MutationPipeline } from '../../src/core/mutation-pipeline.js';
+import { MemoryLogicalDriver } from '../helpers/memory-logical-driver.js';
+import { SessionEventBridge } from '../../src/core/session-event-bridge.js';
+
+const createHarness = async ({ maxPageSize, maxItemsPerCall, windowToSession = {} } = {}) => {
+    const driver = new MemoryLogicalDriver();
+    const pipeline = new MutationPipeline({ store: driver, maxBatchSize: 64 });
+    let counter = 0;
+    const repo = new LogicalRepository({
+        store: driver,
+        pipeline,
+        cacheSize: 32,
+        createUuid: () => `logical-${++counter}`,
+        clock: () => 1000 + (++counter)
+    });
+    await repo.init();
+    const messages = [];
+    const binding = { ...windowToSession };
+    const options = {
+        repository: repo,
+        getWindowToSession: () => ({ ...binding }),
+        sendMessage: async message => { messages.push(structuredClone(message)); }
+    };
+    if (maxPageSize !== undefined) options.maxPageSize = maxPageSize;
+    if (maxItemsPerCall !== undefined) options.maxItemsPerCall = maxItemsPerCall;
+    const bridge = new SessionEventBridge(options);
+    return { driver, pipeline, repo, bridge, messages, binding };
+};
+
+const createSession = async (repo, name) => {
+    const receipt = await repo.createSession({ name });
+    await receipt.materialized;
+    return receipt.value;
+};
+
+const createTab = async (repo, sessionId, url, title, containerId = sessionId, extra = {}) => {
+    const receipt = await repo.createTab({ sessionId, containerId, url, title, ...extra });
+    await receipt.materialized;
+    return receipt.value;
+};
+
+const settle = async () => {
+    await Promise.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+};
+
+test('event bridge routes deltas only to bound windows and maps every repository event type into compact LOGICAL_NODES_CHANGED messages', async () => {
+    const harness = await createHarness();
+    const { repo, bridge, messages, binding } = harness;
+    const sessionA = await createSession(repo, 'Alpha');
+    const sessionB = await createSession(repo, 'Beta');
+    const sessionC = await createSession(repo, 'Unbound');
+    binding['10'] = sessionA.sessionId;
+    binding['20'] = sessionB.sessionId;
+    bridge.start();
+    assert.equal(bridge.isStarted, true);
+
+    // createTab emits node-upsert and session-meta; only window 10 is bound to session A.
+    messages.length = 0;
+    const tabA1 = await createTab(repo, sessionA.sessionId, 'https://a1.test/', 'A1');
+    const tabA2 = await createTab(repo, sessionA.sessionId, 'https://a2.test/', 'A2');
+    assert.ok(messages.length >= 2);
+    assert.ok(messages.every(message => message.type === 'LOGICAL_NODES_CHANGED'));
+    assert.ok(messages.every(message => message.windowId === 10));
+    assert.ok(messages.every(message => message.sessionId === sessionA.sessionId));
+    assert.ok(messages.every(message => message.durabilityState === 'pending-journal'));
+    assert.ok(messages.every(message => !Object.prototype.hasOwnProperty.call(message, 'logicalTabs')));
+    assert.ok(messages.every(message => JSON.stringify(message).length < 4000));
+    const upsertA1 = messages.find(message => message.upserts.some(node => node.logicalId === tabA1.logicalId));
+    assert.ok(upsertA1);
+    assert.equal(upsertA1.upserts.length, 1);
+    assert.equal(upsertA1.upserts[0].title, 'A1');
+    assert.deepEqual(upsertA1.moved, []);
+    assert.deepEqual(upsertA1.deleted, []);
+    assert.deepEqual(upsertA1.liveChanges, []);
+    const sessionMetaA = messages.find(message => message.sessionMeta && message.sessionMeta.logicalTabCount === 2);
+    assert.ok(sessionMetaA);
+    assert.deepEqual(Object.keys(sessionMetaA.sessionMeta).sort(), ['lastActiveLogicalId', 'logicalTabCount', 'name']);
+    assert.ok(messages.every(message => message.windowId !== 20));
+
+    // Session B metadata update reaches only window 20 with one upsert.
+    messages.length = 0;
+    const tabB1 = await createTab(repo, sessionB.sessionId, 'https://b1.test/', 'B1');
+    assert.ok(messages.length >= 2);
+    assert.ok(messages.every(message => message.windowId === 20 && message.sessionId === sessionB.sessionId));
+    messages.length = 0;
+    const updateB = await repo.updateTabMetadata(tabB1.logicalId, { title: 'B1 Updated' });
+    await updateB.materialized;
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].windowId, 20);
+    assert.equal(messages[0].upserts.length, 1);
+    assert.equal(messages[0].upserts[0].title, 'B1 Updated');
+    assert.ok(messages.every(message => message.windowId !== 10));
+
+    // Move emits one compact moved record with anchor/relation/revision.
+    messages.length = 0;
+    const move = await repo.moveNodes([tabA2.logicalId], sessionA.sessionId, { anchorLogicalId: tabA1.logicalId, relation: 'before' });
+    await move.materialized;
+    const moveMessage = messages.find(message => message.moved.length > 0);
+    assert.ok(moveMessage);
+    assert.equal(moveMessage.windowId, 10);
+    assert.equal(moveMessage.moved.length, 1);
+    assert.deepEqual(
+        {
+            logicalId: moveMessage.moved[0].logicalId,
+            containerId: moveMessage.moved[0].containerId,
+            anchorLogicalId: moveMessage.moved[0].anchorLogicalId,
+            relation: moveMessage.moved[0].relation
+        },
+        {
+            logicalId: tabA2.logicalId,
+            containerId: sessionA.sessionId,
+            anchorLogicalId: tabA1.logicalId,
+            relation: 'before'
+        }
+    );
+    assert.ok(Number.isSafeInteger(moveMessage.moved[0].revision) && moveMessage.moved[0].revision >= 2);
+    assert.ok(messages.every(message => !message.upserts.some(node => node.logicalId === tabA1.logicalId && node.title === 'A1' && message === moveMessage)));
+
+    // Live attachment/detachment emit liveChanges with small liveTabIds and the target windowId, no node arrays.
+    messages.length = 0;
+    const attach = await repo.attachLive({
+        nativeTabId: 501,
+        windowId: 10,
+        nativeGroupId: -1,
+        lastKnownIndex: 0,
+        lastKnownUrl: 'https://a1.test/',
+        lastKnownTitle: 'A1'
+    }, tabA1.logicalId);
+    await attach.materialized;
+    const liveMessage = messages.find(message => message.liveChanges.length > 0);
+    assert.ok(liveMessage);
+    assert.equal(liveMessage.windowId, 10);
+    assert.equal(liveMessage.liveChanges.length, 1);
+    assert.equal(liveMessage.liveChanges[0].logicalId, tabA1.logicalId);
+    assert.deepEqual(liveMessage.liveChanges[0].liveTabIds, [501]);
+    assert.equal(liveMessage.liveChanges[0].windowId, 10);
+    assert.deepEqual(liveMessage.upserts, []);
+
+    messages.length = 0;
+    const detach = await repo.detachLive(501, { expectedLogicalId: tabA1.logicalId });
+    await detach.materialized;
+    const detachMessage = messages.find(message => message.liveChanges.length > 0);
+    assert.ok(detachMessage);
+    assert.deepEqual(detachMessage.liveChanges[0].liveTabIds, []);
+
+    // Active change maps to activeLogicalId plus bounded sessionMeta.
+    messages.length = 0;
+    const activeReceipt = await repo.setLastActiveLogical(sessionA.sessionId, tabA1.logicalId);
+    await activeReceipt.materialized;
+    const activeMessage = messages.find(message => message.activeLogicalId === tabA1.logicalId);
+    assert.ok(activeMessage);
+    assert.equal(activeMessage.windowId, 10);
+    assert.equal(activeMessage.sessionId, sessionA.sessionId);
+    assert.equal(activeMessage.sessionMeta.name, 'Alpha');
+    assert.deepEqual(activeMessage.upserts, []);
+
+    // Session metadata update maps to sessionMeta only and reaches only the bound window.
+    messages.length = 0;
+    const rename = await repo.updateSessionMeta(sessionA.sessionId, { name: 'Alpha Renamed' });
+    await rename.materialized;
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].windowId, 10);
+    assert.equal(messages[0].sessionMeta.name, 'Alpha Renamed');
+    assert.equal(messages[0].activeLogicalId, null);
+    assert.deepEqual(messages[0].upserts, []);
+    assert.deepEqual(messages[0].moved, []);
+    assert.deepEqual(messages[0].deleted, []);
+    assert.deepEqual(messages[0].liveChanges, []);
+
+    // Deletion emits compact deleted entry.
+    messages.length = 0;
+    const deleteReceipt = await repo.deleteNodes([tabA2.logicalId]);
+    await deleteReceipt.materialized;
+    const deleteMessage = messages.find(message => message.deleted.length > 0);
+    assert.ok(deleteMessage);
+    assert.equal(deleteMessage.windowId, 10);
+    assert.deepEqual(Object.keys(deleteMessage.deleted[0]).sort(), ['logicalId', 'revision']);
+    assert.equal(deleteMessage.deleted[0].logicalId, tabA2.logicalId);
+
+    // Unbound session events produce no messages at all.
+    messages.length = 0;
+    await createTab(repo, sessionC.sessionId, 'https://unbound.test/', 'Unbound');
+    const renameC = await repo.updateSessionMeta(sessionC.sessionId, { name: 'Still Unbound' });
+    await renameC.materialized;
+    assert.equal(messages.length, 0);
+
+    // Multiple windows bound to one session each receive their own windowId message.
+    binding['30'] = sessionA.sessionId;
+    messages.length = 0;
+    const secondUpdate = await repo.updateTabMetadata(tabA1.logicalId, { title: 'A1 v2' });
+    await secondUpdate.materialized;
+    const targetWindows = messages.map(message => message.windowId).sort((left, right) => left - right);
+    assert.deepEqual(targetWindows, [10, 30]);
+    assert.ok(messages.every(message => message.upserts.length === 1 && message.upserts[0].logicalId === tabA1.logicalId));
+
+    // Stop cleanly silences events; repeated start does not duplicate deliveries.
+    bridge.stop();
+    assert.equal(bridge.isStarted, false);
+    messages.length = 0;
+    const afterStop = await repo.updateTabMetadata(tabA1.logicalId, { title: 'A1 v3' });
+    await afterStop.materialized;
+    assert.equal(messages.length, 0);
+    bridge.start();
+    bridge.start();
+    messages.length = 0;
+    const afterRestart = await repo.updateTabMetadata(tabA1.logicalId, { title: 'A1 v4' });
+    await afterRestart.materialized;
+    assert.ok(messages.length >= 1);
+    assert.ok(messages.every(message => message.windowId === 10 || message.windowId === 30));
+    assert.ok(messages.filter(message => message.upserts.length > 0).every(message => message.upserts.length === 1));
+    assert.equal(messages.filter(message => message.upserts.length > 0).length, 2);
+});
+
+test('event bridge sends only the changed item for a 5,000-node session and tolerates rejecting sendMessage', async () => {
+    const harness = await createHarness();
+    const { driver, repo, bridge, messages, binding } = harness;
+    const receipt = await repo.createSession({ name: 'Big Session' });
+    await receipt.materialized;
+    const session = receipt.value;
+    const total = 5000;
+    for (let offset = 0; offset < total; offset += 500) {
+        await driver.runTransaction(['nodes'], 'readwrite', tx => {
+            for (let index = offset; index < Math.min(total, offset + 500); index += 1) {
+                tx.put('nodes', {
+                    logicalId: `big-${index}`,
+                    sessionId: session.sessionId,
+                    kind: 'tab',
+                    containerId: session.sessionId,
+                    label: (index + 1) * 1000,
+                    revision: 1,
+                    url: `https://big.test/${index}`,
+                    title: `Big ${index}`,
+                    createdAt: 1,
+                    updatedAt: 1
+                });
+            }
+        });
+    }
+    await driver.runTransaction(['sessions'], 'readwrite', tx => {
+        tx.put('sessions', {
+            ...session,
+            rootItemCount: total,
+            logicalTabCount: total
+        });
+    });
+    await repo.reloadCacheFromStore();
+    binding['44'] = session.sessionId;
+    bridge.start();
+    messages.length = 0;
+
+    const changed = await repo.updateTabMetadata('big-2500', { title: 'Only Changed', url: 'https://big.test/2500-changed' });
+    await changed.materialized;
+    assert.equal(messages.length, 1);
+    const message = messages[0];
+    assert.equal(message.type, 'LOGICAL_NODES_CHANGED');
+    assert.equal(message.windowId, 44);
+    assert.equal(message.sessionId, session.sessionId);
+    assert.equal(message.upserts.length, 1);
+    assert.equal(message.upserts[0].logicalId, 'big-2500');
+    assert.equal(message.upserts[0].title, 'Only Changed');
+    assert.ok(!JSON.stringify(message).includes('big-1'));
+    assert.ok(JSON.stringify(message).length < 2000, 'delta payload stays bounded independently of session size');
+
+    // A rejecting sendMessage must not throw or produce unhandled rejections for repository events.
+    let rejections = 0;
+    const onUnhandled = () => { rejections += 1; };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+        bridge.sendMessage = async () => { throw new Error('no runtime listener'); };
+        const another = await repo.updateTabMetadata('big-2500', { title: 'Again' });
+        await another.materialized;
+        await settle();
+        const sessionMeta = await repo.updateSessionMeta(session.sessionId, { name: 'Big Renamed' });
+        await sessionMeta.materialized;
+        await settle();
+    } finally {
+        process.off('unhandledRejection', onUnhandled);
+    }
+    assert.equal(rejections, 0);
+});
+
+test('event bridge query handlers implement bounded Section 12 protocol messages', async () => {
+    const harness = await createHarness({ maxPageSize: 8 });
+    const { repo, bridge, messages, binding } = harness;
+    const sessionA = await createSession(repo, 'Query A');
+    const sessionB = await createSession(repo, 'Query B');
+    binding['7'] = sessionA.sessionId;
+    const created = [];
+    for (let index = 0; index < 30; index += 1) {
+        created.push(await createTab(repo, sessionA.sessionId, `https://page.test/${index}`, `Page ${index}`));
+    }
+    const activeReceipt = await repo.setLastActiveLogical(sessionA.sessionId, created[5].logicalId);
+    await activeReceipt.materialized;
+
+    // GET_SESSION_META
+    const meta = await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 7 });
+    assert.deepEqual(meta, {
+        sessionId: sessionA.sessionId,
+        name: 'Query A',
+        lastActiveLogicalId: created[5].logicalId,
+        logicalTabCount: 30,
+        rootItemCount: 30
+    });
+    assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 999 }), null);
+    assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: null }), null);
+    binding['8'] = 'missing-session';
+    assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 8 }), null);
+    delete binding['8'];
+
+    // GET_CONTAINER_PAGE caps requested limit to maxPageSize and never fetches the full container.
+    const pageCalls = [];
+    const originalGetContainerPage = repo.getContainerPage.bind(repo);
+    repo.getContainerPage = async (containerId, options = {}) => {
+        pageCalls.push({ containerId, ...options });
+        return originalGetContainerPage(containerId, options);
+    };
+    pageCalls.length = 0;
+    const firstPage = await bridge.handleMessage({
+        type: 'GET_CONTAINER_PAGE',
+        sessionId: sessionA.sessionId,
+        containerId: sessionA.sessionId,
+        limit: 100000
+    });
+    assert.equal(firstPage.containerId, sessionA.sessionId);
+    assert.equal(firstPage.items.length, 8);
+    assert.equal(firstPage.childCount, 30);
+    assert.equal(firstPage.hasMoreBefore, false);
+    assert.equal(firstPage.hasMoreAfter, true);
+    assert.equal(pageCalls.length, 1);
+    assert.ok(pageCalls.every(call => call.limit <= 8));
+    assert.deepEqual(firstPage.items.map(node => node.logicalId), created.slice(0, 8).map(node => node.logicalId));
+
+    // Cursor paging after a label and reverse paging from the end.
+    pageCalls.length = 0;
+    const afterPage = await bridge.handleMessage({
+        type: 'GET_CONTAINER_PAGE',
+        sessionId: sessionA.sessionId,
+        containerId: sessionA.sessionId,
+        afterLabel: created[7].label,
+        direction: 'next',
+        limit: 3
+    });
+    assert.deepEqual(afterPage.items.map(node => node.logicalId), created.slice(8, 11).map(node => node.logicalId));
+    assert.equal(afterPage.hasMoreBefore, true);
+    assert.equal(afterPage.hasMoreAfter, true);
+    assert.ok(pageCalls.every(call => call.limit <= 8));
+
+    pageCalls.length = 0;
+    const prevPage = await bridge.handleMessage({
+        type: 'GET_CONTAINER_PAGE',
+        sessionId: sessionA.sessionId,
+        containerId: sessionA.sessionId,
+        direction: 'prev',
+        limit: 4
+    });
+    assert.deepEqual(prevPage.items.map(node => node.logicalId), created.slice(-4).map(node => node.logicalId));
+    assert.equal(prevPage.hasMoreBefore, true);
+    assert.equal(prevPage.hasMoreAfter, false);
+    assert.ok(pageCalls.every(call => call.limit <= 8));
+    assert.ok(pageCalls.length === 1 && pageCalls[0].beforeLabel > 0);
+
+    // anchorLogicalId centers a bounded window around the anchor label and includes the anchor.
+    pageCalls.length = 0;
+    const anchor = created[15];
+    const anchored = await bridge.handleMessage({
+        type: 'GET_CONTAINER_PAGE',
+        sessionId: sessionA.sessionId,
+        containerId: sessionA.sessionId,
+        anchorLogicalId: anchor.logicalId,
+        limit: 9
+    });
+    assert.ok(anchored.items.length <= 8);
+    assert.equal(anchored.items.length, 8);
+    const anchorIndex = anchored.items.findIndex(node => node.logicalId === anchor.logicalId);
+    assert.ok(anchorIndex >= 0);
+    assert.equal(anchored.items.filter(node => node.logicalId === anchor.logicalId).length, 1);
+    assert.deepEqual(anchored.items.map(node => node.logicalId), created.slice(11, 19).map(node => node.logicalId));
+    assert.equal(anchored.hasMoreBefore, true);
+    assert.equal(anchored.hasMoreAfter, true);
+    assert.equal(anchored.childCount, 30);
+    assert.ok(pageCalls.length <= 2);
+    assert.ok(pageCalls.every(call => call.limit <= 8));
+    assert.ok(anchored.items.every((node, index) => index === 0 || anchored.items[index - 1].label < node.label));
+
+    pageCalls.length = 0;
+    const anchorFirst = await bridge.handleMessage({
+        type: 'GET_CONTAINER_PAGE',
+        sessionId: sessionA.sessionId,
+        containerId: sessionA.sessionId,
+        anchorLogicalId: created[0].logicalId,
+        limit: 5
+    });
+    assert.equal(anchorFirst.hasMoreBefore, false);
+    assert.equal(anchorFirst.hasMoreAfter, true);
+    assert.equal(anchorFirst.items[0].logicalId, created[0].logicalId);
+    assert.ok(anchorFirst.items.length <= 5);
+
+    pageCalls.length = 0;
+    const anchorLast = await bridge.handleMessage({
+        type: 'GET_CONTAINER_PAGE',
+        sessionId: sessionA.sessionId,
+        containerId: sessionA.sessionId,
+        anchorLogicalId: created[29].logicalId,
+        limit: 5
+    });
+    assert.equal(anchorLast.hasMoreBefore, true);
+    assert.equal(anchorLast.hasMoreAfter, false);
+    assert.equal(anchorLast.items.at(-1).logicalId, created[29].logicalId);
+    assert.ok(anchorLast.items.length <= 5);
+
+    pageCalls.length = 0;
+    const anchorSingleton = await bridge.handleMessage({
+        type: 'GET_CONTAINER_PAGE',
+        sessionId: sessionA.sessionId,
+        containerId: sessionA.sessionId,
+        anchorLogicalId: anchor.logicalId,
+        limit: 1
+    });
+    assert.deepEqual(anchorSingleton.items.map(node => node.logicalId), [anchor.logicalId]);
+    assert.equal(anchorSingleton.hasMoreBefore, true);
+    assert.equal(anchorSingleton.hasMoreAfter, true);
+
+    // Missing anchor falls back to one bounded directional page without scanning.
+    pageCalls.length = 0;
+    const missingAnchor = await bridge.handleMessage({
+        type: 'GET_CONTAINER_PAGE',
+        sessionId: sessionA.sessionId,
+        containerId: sessionA.sessionId,
+        anchorLogicalId: 'missing-anchor',
+        limit: 50
+    });
+    assert.equal(missingAnchor.items.length, 8);
+    assert.ok(pageCalls.length <= 2 && pageCalls.every(call => call.limit <= 8));
+
+    // GET_SESSIONS_LIST returns summaries only.
+    const sessionList = await bridge.handleMessage({ type: 'GET_SESSIONS_LIST' });
+    assert.ok(Array.isArray(sessionList.sessions));
+    assert.equal(sessionList.sessions.length, 2);
+    const listedA = sessionList.sessions.find(entry => entry.sessionId === sessionA.sessionId);
+    assert.deepEqual(listedA, {
+        sessionId: sessionA.sessionId,
+        name: 'Query A',
+        lastActiveLogicalId: created[5].logicalId,
+        logicalTabCount: 30
+    });
+    assert.ok(!JSON.stringify(sessionList).includes('logicalTabs'));
+    assert.ok(!JSON.stringify(sessionList).includes('https://page.test'));
+
+    // Unrecognized messages return null.
+    assert.equal(await bridge.handleMessage({ type: 'UNKNOWN_MESSAGE' }), null);
+    assert.equal(await bridge.handleMessage(null), null);
+    assert.equal(await bridge.handleMessage({}), null);
+
+    // sessionBound and notifySessionListChanged produce bounded SESSION_META / SESSIONS_LIST_CHANGED messages.
+    messages.length = 0;
+    await bridge.sessionBound(7, sessionA.sessionId);
+    const boundMessage = messages.find(message => message.type === 'SESSION_META');
+    assert.ok(boundMessage);
+    assert.equal(boundMessage.windowId, 7);
+    assert.equal(boundMessage.sessionId, sessionA.sessionId);
+    assert.deepEqual(boundMessage.sessionMeta, {
+        sessionId: sessionA.sessionId,
+        name: 'Query A',
+        lastActiveLogicalId: created[5].logicalId,
+        logicalTabCount: 30,
+        rootItemCount: 30
+    });
+    assert.ok(!JSON.stringify(boundMessage).includes('https://page.test'));
+
+    messages.length = 0;
+    await bridge.notifySessionListChanged();
+    const listMessage = messages.find(message => message.type === 'SESSIONS_LIST_CHANGED');
+    assert.ok(listMessage);
+    assert.equal(listMessage.sessions.length, 2);
+    assert.ok(listMessage.sessions.every(entry => !Object.prototype.hasOwnProperty.call(entry, 'logicalTabs')));
+    repo.getContainerPage = originalGetContainerPage;
+    void sessionB;
+});
+
+test('GET_LOGICAL_ITEMS chunks repository reads into at most maxItemsPerCall and merges flat results', async () => {
+    const harness = await createHarness();
+    const { driver, repo, bridge } = harness;
+    // Seed 1,201 nodes directly so the test can verify exact ordering across three default-size batches.
+    const total = 1201;
+    for (let offset = 0; offset < total; offset += 500) {
+        await driver.runTransaction(['nodes'], 'readwrite', tx => {
+            for (let index = offset; index < Math.min(total, offset + 500); index += 1) {
+                tx.put('nodes', {
+                    logicalId: `bulk-${String(index).padStart(4, '0')}`,
+                    sessionId: 'bulk-session',
+                    kind: 'tab',
+                    containerId: 'bulk-session',
+                    label: (index + 1) * 1000,
+                    revision: 1,
+                    url: `https://bulk.test/${index}`,
+                    title: `Bulk ${index}`,
+                    createdAt: 1,
+                    updatedAt: 1
+                });
+            }
+        });
+    }
+    const chunkSizes = [];
+    const originalGetNodesByIds = repo.getNodesByIds.bind(repo);
+    repo.getNodesByIds = async logicalIds => {
+        chunkSizes.push(logicalIds.length);
+        return originalGetNodesByIds(logicalIds);
+    };
+    const logicalIds = Array.from({ length: total }, (_, index) => `bulk-${String(index).padStart(4, '0')}`);
+    const result = await bridge.handleMessage({ type: 'GET_LOGICAL_ITEMS', logicalIds });
+    assert.deepEqual(chunkSizes, [500, 500, 201]);
+    assert.ok(chunkSizes.every(size => size <= 500));
+    assert.equal(result.items.length, total);
+    assert.equal(result.items[0].logicalId, 'bulk-0000');
+    assert.equal(result.items.at(-1).logicalId, 'bulk-1200');
+    assert.deepEqual(result.items.map(item => item.logicalId), logicalIds);
+
+    // Custom maxItemsPerCall is respected and capped at 500 even when a larger value is configured.
+    const customHarness = await createHarness({ maxItemsPerCall: 3 });
+    const customChunks = [];
+    const customOriginal = customHarness.repo.getNodesByIds.bind(customHarness.repo);
+    customHarness.repo.getNodesByIds = async ids => {
+        customChunks.push(ids.length);
+        return customOriginal(ids);
+    };
+    const customResult = await customHarness.bridge.handleMessage({
+        type: 'GET_LOGICAL_ITEMS',
+        logicalIds: ['missing-1', 'missing-2', 'missing-3', 'missing-4', 'missing-5', 'missing-6', 'missing-7']
+    });
+    assert.deepEqual(customChunks, [3, 3, 1]);
+    assert.deepEqual(customResult.items, []);
+
+    const cappedHarness = await createHarness({ maxItemsPerCall: 9999 });
+    assert.equal(cappedHarness.bridge.maxItemsPerCall, 500);
+    const cappedChunks = [];
+    const cappedOriginal = cappedHarness.repo.getNodesByIds.bind(cappedHarness.repo);
+    cappedHarness.repo.getNodesByIds = async ids => {
+        cappedChunks.push(ids.length);
+        return cappedOriginal(ids);
+    };
+    const manyIds = Array.from({ length: 501 }, (_, index) => `none-${index}`);
+    await cappedHarness.bridge.handleMessage({ type: 'GET_LOGICAL_ITEMS', logicalIds: manyIds });
+    assert.deepEqual(cappedChunks, [500, 1]);
+
+    // Empty list avoids repository work; invalid input rejects.
+    await assert.rejects(
+        () => customHarness.bridge.handleMessage({ type: 'GET_LOGICAL_ITEMS', logicalIds: 'not-an-array' }),
+        /array/i
+    );
+    const emptyChunks = [];
+    customHarness.repo.getNodesByIds = async ids => { emptyChunks.push(ids.length); return []; };
+    assert.deepEqual(await customHarness.bridge.handleMessage({ type: 'GET_LOGICAL_ITEMS', logicalIds: [] }), { items: [] });
+    assert.deepEqual(emptyChunks, []);
+});
