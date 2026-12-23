@@ -148,6 +148,20 @@ export class LogicalSearch {
         if (decodedStack && requestedContainerId !== null && stack[0].containerId !== requestedContainerId) {
             throw new TypeError('Logical search cursor does not match the requested containerId');
         }
+        // Ownership check: both an explicit containerId and every cursor traversal frame must resolve to
+        // this session's root container or a group container belonging to the same session. Validate before
+        // any page scan so foreign-session traversal attempts do no storage work.
+        if (requestedContainerId !== null) {
+            await this.#assertContainerBelongsToSession(sessionId, requestedContainerId, 'containerId');
+        }
+        if (decodedStack) {
+            const checked = new Set();
+            for (const frame of decodedStack) {
+                if (checked.has(frame.containerId)) continue;
+                checked.add(frame.containerId);
+                await this.#assertContainerBelongsToSession(sessionId, frame.containerId, 'Logical search cursor container');
+            }
+        }
 
         // liveOnly membership uses the repository's O(M) live map when available; otherwise the
         // small liveLinks table is read once through the session-scoped repository query.
@@ -213,6 +227,27 @@ export class LogicalSearch {
 
         const nextCursor = stack.length > 0 ? encodeCursor(sessionId, stack) : null;
         return { matches, nextCursor, searchToken };
+    }
+
+    /**
+     * Resolves that containerId either is this session's root (containerId === sessionId) or names a group
+     * node belonging to sessionId. A single getNode read per unique container keeps cursor validation
+     * bounded by nesting depth rather than item count.
+     */
+    async #assertContainerBelongsToSession(sessionId, containerId, label) {
+        if (containerId === sessionId) return;
+        if (typeof this.repository.getNode !== 'function') {
+            throw new TypeError(`${label} ownership cannot be verified without repository.getNode`);
+        }
+        let node = null;
+        try {
+            node = await this.repository.getNode(containerId);
+        } catch {
+            node = null;
+        }
+        if (!node || node.kind !== 'group' || node.sessionId !== sessionId) {
+            throw new TypeError(`${label} does not belong to session ${sessionId}`);
+        }
     }
 
     /**

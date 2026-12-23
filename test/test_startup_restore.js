@@ -382,7 +382,9 @@ class StartupFixture {
         this.runtime = new BackgroundRuntime({
             chrome,
             store: this.store,
-            logger
+            logger,
+            // Startup fixture's sessionSnapshot helper asserts the legacy full logicalTabs view.
+            legacyFullStateCompatibility: true
         });
         this.runtime.attachChromeListeners(chrome);
         return this.runtime;

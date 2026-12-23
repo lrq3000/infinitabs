@@ -198,7 +198,8 @@ async function main() {
         windowToSession[check.windowId] = check.sessionId;
     }
     await chrome.storage.local.set({ windowToSession });
-    const runtime = await startBackgroundForTest({ store });
+    // Legacy full-state snapshot assertions are opt-in behind the explicit non-default flag.
+    const runtime = await startBackgroundForTest({ store, legacyFullStateCompatibility: true });
     await runtime.init({ isInstallation: true });
     for (const check of checks) check.runtime = runtime;
     resetBookmarkCallCounts();

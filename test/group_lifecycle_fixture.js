@@ -297,7 +297,8 @@ class GroupLifecycleFixture {
             warn: (...args) => this.logs.push(['warn', ...args]),
             error: (...args) => this.logs.push(['error', ...args])
         };
-        this.runtime = new BackgroundRuntime({ chrome, store: this.store, logger: this.logger });
+        // Fixture asserts legacy full-session snapshots; default runtime returns bounded metadata only.
+        this.runtime = new BackgroundRuntime({ chrome, store: this.store, logger: this.logger, legacyFullStateCompatibility: true });
         this.runtime.attachChromeListeners(chrome);
         await this.runtime.init({ isInstallation: true });
         await this.drain();

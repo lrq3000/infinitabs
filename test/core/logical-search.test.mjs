@@ -213,3 +213,58 @@ test('cursor validation rejects malformed or cross-session cursors and empty que
     await assert.rejects(() => h.search.search({ sessionId: 'other-session', query: 'a', cursor: JSON.stringify({ v: 1, sessionId: session.sessionId, stack: [{ containerId: session.sessionId, afterLabel: null }] }) }), /another session/);
     await assert.rejects(() => h.search.search({ sessionId: session.sessionId, query: 'a', limit: 0 }), /limit/);
 });
+
+test('search validates explicit containerId and cursor frame ownership by session', async () => {
+    const h = await createHarness();
+    const sessionA = await h.createSession('Ownership A');
+    const sessionB = await h.createSession('Ownership B');
+    const groupA = await h.createGroup(sessionA.sessionId, 'Group A', 'blue');
+    const groupB = await h.createGroup(sessionB.sessionId, 'Group B', 'red');
+    await h.createTab(sessionB.sessionId, 'Foreign Needle', 'https://foreign.test/needle', null, groupB.logicalId);
+    await h.createTab(sessionA.sessionId, 'Own Needle', 'https://own.test/needle', null, groupA.logicalId);
+
+    // Explicit foreign group/root container is rejected before any container page scan.
+    h.resetPageRequests();
+    await assert.rejects(
+        () => h.search.search({ sessionId: sessionA.sessionId, query: 'needle', containerId: groupB.logicalId }),
+        /does not belong to session/
+    );
+    await assert.rejects(
+        () => h.search.search({ sessionId: sessionA.sessionId, query: 'needle', containerId: sessionB.sessionId }),
+        /does not belong to session/
+    );
+    assert.equal(h.pageRequests.length, 0, 'foreign container rejection happens before scanning pages');
+
+    // Same-session group container and a tab logical ID passed as container are handled correctly.
+    const ownGroup = await h.search.search({ sessionId: sessionA.sessionId, query: 'needle', containerId: groupA.logicalId });
+    assert.deepEqual(ownGroup.matches.map(match => match.title), ['Own Needle']);
+    await assert.rejects(
+        () => h.search.search({ sessionId: sessionA.sessionId, query: 'needle', containerId: 'missing-container' }),
+        /does not belong to session/
+    );
+
+    // Forged cursor claiming the same session but traversing another session's group is rejected.
+    const forgedCursor = JSON.stringify({
+        v: 1,
+        sessionId: sessionA.sessionId,
+        stack: [{ containerId: groupB.logicalId, afterLabel: null }]
+    });
+    h.resetPageRequests();
+    await assert.rejects(
+        () => h.search.search({ sessionId: sessionA.sessionId, query: 'needle', containerId: groupB.logicalId, cursor: forgedCursor }),
+        /does not belong to session/
+    );
+    assert.equal(h.pageRequests.length, 0, 'foreign cursor frame is rejected before scanning pages');
+
+    // Cursor traversal frames legitimately include nested same-session group containers.
+    let page = await h.search.search({ sessionId: sessionA.sessionId, query: 'needle', limit: 1, containerId: groupA.logicalId });
+    assert.equal(page.matches.length, 1);
+    const second = await h.search.search({
+        sessionId: sessionA.sessionId,
+        query: 'needle',
+        limit: 1,
+        containerId: groupA.logicalId,
+        cursor: page.nextCursor
+    });
+    assert.equal(second.matches.length, 0);
+});

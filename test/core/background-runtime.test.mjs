@@ -8,7 +8,9 @@ import { MemoryLogicalDriver } from '../helpers/memory-logical-driver.js';
 import {
     BackgroundRuntime,
     constructMruAdapter,
-    createFallbackMruAdapter
+    createFallbackMruAdapter,
+    loadMruWiringModule,
+    loadLegacyMigrationModule
 } from '../../src/core/background-runtime.js';
 import { DEFAULT_BOOKMARK_SHADOW_SETTINGS } from '../../src/core/bookmark-shadow.js';
 
@@ -83,7 +85,7 @@ class FakeChrome {
         this.nextGroupId = 500;
         this.groups = new Map();
         this.bookmarkCalls = {};
-        this.bookmarkEvents = {};
+        this.bookmarkEventListenerAdds = {};
         this.sentMessages = [];
         this.tabOperations = [];
         this.removedTabIds = [];
@@ -178,7 +180,13 @@ class FakeChrome {
             };
         }
         for (const eventName of ['onCreated', 'onChanged', 'onMoved', 'onRemoved', 'onChildrenReordered', 'onImportBegan', 'onImportEnded']) {
-            bookmarks[eventName] = createEvent();
+            const bookmarkEvent = createEvent();
+            const originalAddListener = bookmarkEvent.addListener.bind(bookmarkEvent);
+            bookmarkEvent.addListener = listener => {
+                self.bookmarkEventListenerAdds[eventName] = (self.bookmarkEventListenerAdds[eventName] || 0) + 1;
+                return originalAddListener(listener);
+            };
+            bookmarks[eventName] = bookmarkEvent;
         }
 
         const tabs = {
@@ -418,7 +426,8 @@ const createRuntime = ({
     bookmarkShadow = null,
     gateway = null,
     importer = null,
-    logger = null
+    logger = null,
+    runtimeOptions = {}
 }) => {
     const logs = [];
     const runtimeLogger = logger ?? {
@@ -444,12 +453,71 @@ const createRuntime = ({
         bookmarkShadow,
         logger: runtimeLogger,
         importMruWiring,
-        importLegacyMigration
+        importLegacyMigration,
+        ...runtimeOptions
     });
     return { runtime, store, logs };
 };
 
 const sumBookmarkCalls = chrome => Object.values(chrome.bookmarkCalls).reduce((total, count) => total + count, 0);
+const sumBookmarkEventAdds = chrome => Object.values(chrome.bookmarkEventListenerAdds).reduce((total, count) => total + count, 0);
+
+const waitUntil = async (condition, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (await condition()) return;
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    throw new Error('Timed out waiting for condition');
+};
+
+const createShadowStatus = (enabled = false) => ({
+    enabled: Boolean(enabled),
+    pendingOutboxCount: 0,
+    pendingInboxCount: 0,
+    unresolvedConflictCount: 0,
+    lastSuccessfulExportAt: null,
+    lastError: null,
+    missingFolderCount: 0
+});
+
+const createFakeShadowCoordinator = ({ enabled = false, onResolve = null } = {}) => {
+    const state = { ...DEFAULT_BOOKMARK_SHADOW_SETTINGS, enabled: Boolean(enabled) };
+    const calls = [];
+    let initCalls = 0;
+    return {
+        calls,
+        get initCalls() { return initCalls; },
+        async init() {
+            initCalls += 1;
+            calls.push(['init']);
+        },
+        getSettings() { return { ...state }; },
+        setSettings(partial) {
+            calls.push(['setSettings', clone(partial)]);
+            Object.assign(state, partial);
+        },
+        async setEnabled(value) {
+            calls.push(['setEnabled', Boolean(value)]);
+            state.enabled = Boolean(value);
+        },
+        async refreshStatus() {
+            calls.push(['refreshStatus']);
+            return createShadowStatus(state.enabled);
+        },
+        scheduleFlush() { calls.push(['scheduleFlush']); },
+        async flushNow() {
+            calls.push(['flushNow']);
+            return createShadowStatus(state.enabled);
+        },
+        async resolveConflict(conflictId, choice, options) {
+            calls.push(['resolveConflict', conflictId, choice, clone(options)]);
+            if (typeof onResolve === 'function') return onResolve({ conflictId, choice, options });
+            return { conflictId, choice, status: 'resolved' };
+        },
+        async dispose() { calls.push(['dispose']); }
+    };
+};
 
 test('boot shares one ready()/init() promise, uses fallback seams with zero bookmark calls, and merges stored shadow settings', async () => {
     const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { quietDelayMs: 300000 } } });
@@ -1152,10 +1220,49 @@ test('shadow runtime messages honor Section 3.5 envelopes, non-enabled ordering,
 });
 
 test('static guard: background.js and core contain no legacy bookmark reload calls or hot-path getSubTree calls', () => {
-    const stripComments = source => source
-        .replace(/\/\*[\s\S]*?\*\//g, '')
-        .replace(/^[ \t]*\/\/.*$/gm, '')
-        .replace(/\/\/.*$/gm, '');
+    // String-aware comment stripping avoids treating "//" inside URLs/strings as comment starts and
+    // removes both line and block comments before matching legacy hot-path identifiers.
+    const stripComments = source => {
+        let output = '';
+        let index = 0;
+        let quote = null;
+        while (index < source.length) {
+            const char = source[index];
+            const next = source[index + 1];
+            if (quote) {
+                output += char;
+                if (char === '\\' && index + 1 < source.length) {
+                    output += source[index + 1];
+                    index += 2;
+                    continue;
+                }
+                if (char === quote) quote = null;
+                index += 1;
+                continue;
+            }
+            if (char === '"' || char === "'" || char === '`') {
+                quote = char;
+                output += char;
+                index += 1;
+                continue;
+            }
+            if (char === '/' && next === '/') {
+                while (index < source.length && source[index] !== '\n') index += 1;
+                continue;
+            }
+            if (char === '/' && next === '*') {
+                index += 2;
+                while (index < source.length && !(source[index] === '*' && source[index + 1] === '/')) index += 1;
+                index = Math.min(source.length, index + 2);
+                continue;
+            }
+            output += char;
+            index += 1;
+        }
+        return output;
+    };
+    assert.equal(stripComments("const url = 'https://example.test//path'; // loadSessionFromBookmarks()\n"), "const url = 'https://example.test//path'; \n");
+    assert.equal(stripComments('/* reloadSessionAndPreserveState() */ const value = 1;'), ' const value = 1;');
     const backgroundSource = fs.readFileSync(path.join(ROOT_DIR, 'src/background.js'), 'utf8');
     const coreDir = path.join(ROOT_DIR, 'src/core');
     const coreSources = fs.readdirSync(coreDir).filter(name => name.endsWith('.js')).map(name => [name, fs.readFileSync(path.join(coreDir, name), 'utf8')]);
@@ -1170,5 +1277,535 @@ test('static guard: background.js and core contain no legacy bookmark reload cal
     }
     const backgroundRuntimeSource = fs.readFileSync(path.join(coreDir, 'background-runtime.js'), 'utf8');
     assert.match(backgroundRuntimeSource, /import\('\.\.\/mru\/wiring\.js'\)\.catch\(/, 'MRU dynamic import seam must remain present');
-    assert.match(backgroundRuntimeSource, /import\('\.\/legacy-migration\.js'\)\.catch\(/, 'legacy migration dynamic import seam must remain present');
+    assert.match(backgroundRuntimeSource, /import\('\.\/legacy-migration\.js'\)\.catch\(/, 'legacy dynamic import seam must remain present');
+});
+
+test('windows.onRemoved calls mru.windowRemoved first, skips session cleanup for internal popups, and cleans normal/undefined/fallback windows', async () => {
+    const makeBoundRuntime = async () => {
+        const chrome = new FakeChrome({ windows: [] });
+        const { runtime } = createRuntime({ chrome });
+        await runtime.init({ isInstallation: true });
+        const receipt = await runtime.repository.createSession({ name: 'Window Removal' });
+        await receipt.materialized;
+        const sessionId = receipt.value.sessionId;
+        await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false, scheduleShadow: false });
+        return { chrome, runtime, sessionId };
+    };
+
+    // Internal switcher popup: mru.windowRemoved returns true, so session cleanup must be skipped.
+    {
+        const { runtime, sessionId } = await makeBoundRuntime();
+        const events = [];
+        runtime.mru.windowRemoved = windowId => {
+            events.push(['windowRemoved', windowId]);
+            return true;
+        };
+        const originalClose = runtime.sessionService.handleNativeWindowClosed.bind(runtime.sessionService);
+        runtime.sessionService.handleNativeWindowClosed = async windowId => {
+            events.push(['handleNativeWindowClosed', windowId]);
+            return originalClose(windowId);
+        };
+        await runtime.handleWindowRemoved(1);
+        assert.deepEqual(events, [['windowRemoved', 1]]);
+        assert.equal(runtime.sessionService.getWindowSession(1), sessionId);
+    }
+
+    // Normal window: mru.windowRemoved returns false, session binding is cleared and persisted.
+    {
+        const { chrome, runtime } = await makeBoundRuntime();
+        const events = [];
+        runtime.mru.windowRemoved = windowId => {
+            events.push(`windowRemoved:${windowId}`);
+            return false;
+        };
+        const originalClose = runtime.sessionService.handleNativeWindowClosed.bind(runtime.sessionService);
+        runtime.sessionService.handleNativeWindowClosed = async windowId => {
+            events.push(`handleNativeWindowClosed:${windowId}`);
+            return originalClose(windowId);
+        };
+        await runtime.handleWindowRemoved(1);
+        assert.deepEqual(events, ['windowRemoved:1', 'handleNativeWindowClosed:1']);
+        assert.equal(runtime.sessionService.getWindowSession(1), null);
+        const stored = await chrome.storage.local.get('windowToSession');
+        assert.equal(Object.prototype.hasOwnProperty.call(stored.windowToSession ?? {}, '1'), false);
+    }
+
+    // Undefined return and the null-safe fallback adapter are both treated as non-internal.
+    for (const mode of ['undefined', 'fallback']) {
+        const { chrome, runtime } = await makeBoundRuntime();
+        if (mode === 'undefined') {
+            runtime.mru.windowRemoved = () => undefined;
+        } else {
+            const fallback = createFallbackMruAdapter(chrome);
+            assert.notEqual(fallback.windowRemoved(1), true);
+            runtime.mru = fallback;
+        }
+        let closedWindowId = null;
+        const originalClose = runtime.sessionService.handleNativeWindowClosed.bind(runtime.sessionService);
+        runtime.sessionService.handleNativeWindowClosed = async windowId => {
+            closedWindowId = windowId;
+            return originalClose(windowId);
+        };
+        await runtime.handleWindowRemoved(1);
+        assert.equal(closedWindowId, 1, `${mode} must still clean the normal window binding`);
+        assert.equal(runtime.sessionService.getWindowSession(1), null);
+    }
+});
+
+test('disabled shadow boot makes zero bookmark calls/listeners and enabling initializes before setEnabled for both message paths', async () => {
+    // Real coordinator: disabled boot skips init and every bookmark API/event subscription.
+    {
+        const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { enabled: false } } });
+        const { runtime } = createRuntime({ chrome });
+        await runtime.init({ isInstallation: true });
+        assert.equal(runtime.shadowCoordinator.getSettings().enabled, false);
+        assert.equal(sumBookmarkCalls(chrome), 0, 'disabled boot must make zero bookmark API calls');
+        assert.equal(sumBookmarkEventAdds(chrome), 0, 'disabled boot must subscribe zero bookmark events');
+        const order = [];
+        const originalInit = runtime.shadowCoordinator.init.bind(runtime.shadowCoordinator);
+        const originalSetEnabled = runtime.shadowCoordinator.setEnabled.bind(runtime.shadowCoordinator);
+        runtime.shadowCoordinator.init = async () => {
+            order.push('init');
+            return originalInit();
+        };
+        runtime.shadowCoordinator.setEnabled = async enabled => {
+            order.push(`setEnabled:${enabled}`);
+            return originalSetEnabled(enabled);
+        };
+        const response = await runtime.handleMessage({ type: 'SET_BOOKMARK_SHADOW_ENABLED', enabled: true });
+        assert.equal(response.ok, true);
+        assert.equal(response.settings.enabled, true);
+        assert.ok(order.includes('init'));
+        assert.ok(order.indexOf('init') < order.indexOf('setEnabled:true'), 'init must precede setEnabled(true)');
+        assert.ok(sumBookmarkEventAdds(chrome) > 0, 'enabled transition registers bookmark listeners');
+    }
+
+    // Fake coordinator isolates the exact init-before-enable ordering for both enabling messages.
+    for (const message of [
+        { type: 'SET_BOOKMARK_SHADOW_ENABLED', enabled: true },
+        { type: 'SET_BOOKMARK_SHADOW_SETTINGS', settings: { enabled: true, batchSize: 25 } }
+    ]) {
+        const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { enabled: false } } });
+        const coordinator = createFakeShadowCoordinator({ enabled: false });
+        const { runtime } = createRuntime({ chrome, bookmarkShadow: coordinator });
+        await runtime.init({ isInstallation: true });
+        assert.deepEqual(coordinator.calls, [], 'disabled boot must not invoke coordinator init');
+        const response = await runtime.handleMessage(message);
+        assert.equal(response.ok, true);
+        assert.equal(response.settings.enabled, true);
+        const initCalls = coordinator.calls.filter(entry => entry[0] === 'init');
+        const enableIndex = coordinator.calls.findIndex(entry => entry[0] === 'setEnabled' && entry[1] === true);
+        const initIndex = coordinator.calls.findIndex(entry => entry[0] === 'init');
+        assert.equal(initCalls.length, 1);
+        assert.ok(initIndex >= 0 && enableIndex > initIndex, JSON.stringify(coordinator.calls));
+        assert.equal(sumBookmarkCalls(chrome), 0);
+    }
+});
+
+test('dynamic import seams log module-not-found/evaluation failures and missing exports/factories while preserving fallbacks', async () => {
+    const makeLogger = () => {
+        const entries = [];
+        return {
+            entries,
+            logger: {
+                log() {},
+                error(...args) { entries.push(['error', ...args]); },
+                warn(...args) { entries.push(['warn', ...args]); }
+            }
+        };
+    };
+
+    // Module-not-found and evaluation-throw logging for both loader functions.
+    for (const [label, loader, expectedMissing, expectedEval] of [
+        ['MRU', loadMruWiringModule, /MRU wiring module is not present yet/, /Failed to load MRU wiring module/],
+        ['legacy', loadLegacyMigrationModule, /Legacy migration module is not present yet/, /Failed to load legacy migration module/]
+    ]) {
+        const missing = Object.assign(new Error('Cannot find module'), { code: 'ERR_MODULE_NOT_FOUND' });
+        const missingLog = makeLogger();
+        assert.equal(await loader(missingLog.logger, async () => { throw missing; }), null, `${label} missing module fallback`);
+        assert.equal(missingLog.entries.length, 1);
+        assert.equal(missingLog.entries[0][0], 'warn');
+        assert.match(String(missingLog.entries[0][1]), expectedMissing);
+        assert.equal(missingLog.entries[0][2], missing, `${label} missing warning includes the error object`);
+
+        const evalError = new Error(`${label} module evaluation exploded`);
+        const evalLog = makeLogger();
+        assert.equal(await loader(evalLog.logger, async () => { throw evalError; }), null, `${label} evaluation failure fallback`);
+        assert.equal(evalLog.entries.length, 1);
+        assert.equal(evalLog.entries[0][0], 'warn');
+        assert.match(String(evalLog.entries[0][1]), expectedEval);
+        assert.match(String(evalLog.entries[0][1]), /module evaluation exploded/);
+        assert.equal(evalLog.entries[0][2], evalError);
+
+        const successLog = makeLogger();
+        const successModule = label === 'MRU'
+            ? { createMruChromeAdapter() {} }
+            : { async runLegacyMigration() { return { ran: true }; } };
+        assert.equal(await loader(successLog.logger, async () => successModule), successModule);
+        assert.equal(successLog.entries.length, 0, `${label} success path logs no warnings`);
+    }
+
+    // Injected runtime loaders that reject still leave safe fallback services and log warnings with errors.
+    {
+        const chrome = new FakeChrome({ windows: [] });
+        const { runtime, logs } = createRuntime({
+            chrome,
+            mruWiring: async () => { throw new Error('mru evaluation boom'); },
+            legacyMigration: async () => { throw new Error('legacy evaluation boom'); }
+        });
+        await runtime.init({ isInstallation: true });
+        assert.equal(runtime.mru.fallback, true);
+        assert.ok(logs.some(([level, message, error]) => level === 'warn' && /Failed to load MRU wiring module/.test(String(message)) && error?.message === 'mru evaluation boom'));
+        assert.ok(logs.some(([level, message, error]) => level === 'warn' && /Failed to load legacy migration module/.test(String(message)) && error?.message === 'legacy evaluation boom'));
+    }
+
+    // Missing factory/export, factory returning null, and factory throw warnings.
+    {
+        const chrome = new FakeChrome({ windows: [] });
+        const { runtime, logs } = createRuntime({ chrome, mruWiring: {}, legacyMigration: {} });
+        await runtime.init({ isInstallation: true });
+        assert.equal(runtime.mru.fallback, true);
+        assert.ok(logs.some(([level, message]) => level === 'warn' && /does not export createMruChromeAdapter/.test(String(message))));
+        assert.ok(logs.some(([level, message]) => level === 'warn' && /does not export runLegacyMigration/.test(String(message))));
+    }
+    {
+        const chrome = new FakeChrome({ windows: [] });
+        const { runtime, logs } = createRuntime({ chrome, mruWiring: { createMruChromeAdapter: () => null } });
+        await runtime.init({ isInstallation: true });
+        assert.equal(runtime.mru.fallback, true);
+        assert.ok(logs.some(([level, message]) => level === 'warn' && /did not return an adapter/.test(String(message))));
+    }
+    {
+        const chrome = new FakeChrome({ windows: [] });
+        const { runtime, logs } = createRuntime({
+            chrome,
+            mruWiring: { createMruChromeAdapter() { throw new Error('factory boom'); } }
+        });
+        await runtime.init({ isInstallation: true });
+        assert.equal(runtime.mru.fallback, true);
+        assert.ok(logs.some(([level, message, error]) => level === 'warn' && /Failed to construct MRU adapter/.test(String(message)) && error?.message === 'factory boom'));
+    }
+});
+
+test('RESOLVE_BOOKMARK_CONFLICT delete-logical captures MRU before resolve and closes tab/group/session native tabs with cleanup', async () => {
+    const seedConflictSession = async (runtime, name) => {
+        const receipt = await runtime.repository.createSession({ name });
+        await receipt.materialized;
+        return receipt.value.sessionId;
+    };
+
+    // Tab (delete) conflict: MRU capture -> coordinator resolve -> native tab close.
+    {
+        const chrome = new FakeChrome({ windows: [] });
+        const { runtime } = createRuntime({ chrome });
+        await runtime.init({ isInstallation: true });
+        runtime.liveSync.stop();
+        const sessionId = await seedConflictSession(runtime, 'Tab Conflict');
+        const tabReceipt = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: 'https://conflict.test/', title: 'Conflict Tab' });
+        await tabReceipt.materialized;
+        const logicalId = tabReceipt.value.logicalId;
+        chrome.addWindow({ id: 1 });
+        const native = chrome.addTab({ id: 701, windowId: 1, url: 'https://conflict.test/', title: 'Conflict Tab', active: true });
+        const linkReceipt = await runtime.repository.attachLive({ nativeTabId: native.id, windowId: 1, nativeGroupId: -1, lastKnownIndex: 0, lastKnownUrl: native.url, lastKnownTitle: native.title }, logicalId);
+        await linkReceipt.materialized;
+        await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+            tx.put('shadowConflicts', { conflictId: 'tab-conflict', type: 'delete', logicalId, bookmarkId: 'bm-tab', status: 'pending', createdAt: 1 });
+        });
+        const events = [];
+        runtime.mru.captureLogicalDeletion = async snapshots => { events.push(['capture', clone(snapshots)]); };
+        runtime.shadowCoordinator.resolveConflict = async (conflictId, choice, options) => {
+            events.push(['resolve', conflictId, choice, options]);
+            return { conflictId, choice, status: 'resolved' };
+        };
+        const originalRemove = chrome.tabs.remove;
+        chrome.tabs.remove = async ids => {
+            events.push(['remove', clone(ids)]);
+            return originalRemove(ids);
+        };
+        const response = await runtime.handleMessage({ type: 'RESOLVE_BOOKMARK_CONFLICT', conflictId: 'tab-conflict', choice: 'delete-logical', confirmed: true });
+        assert.equal(response.ok, true);
+        assert.deepEqual(response.result, { conflictId: 'tab-conflict', choice: 'delete-logical', status: 'resolved' });
+        assert.ok(response.settings && response.status, 'envelope keeps settings/status');
+        assert.deepEqual(events.map(entry => entry[0]), ['capture', 'resolve', 'remove']);
+        assert.deepEqual(events[0][1], [{ logicalId, title: 'Conflict Tab', url: 'https://conflict.test/', sessionId }]);
+        assert.deepEqual(events[1], ['resolve', 'tab-conflict', 'delete-logical', { confirmed: true }]);
+        assert.deepEqual(events[2][1], [701]);
+        assert.ok(chrome.removedTabIds.includes(701));
+    }
+
+    // Unconfirmed delete-logical is rejected without capture, tab closure, or cleanup.
+    {
+        const chrome = new FakeChrome({ windows: [] });
+        const coordinator = createFakeShadowCoordinator({
+            enabled: false,
+            onResolve: ({ choice, options }) => {
+                if (choice === 'delete-logical' && options.confirmed !== true) {
+                    const error = new Error('delete-logical requires confirmed: true');
+                    error.code = 'CONFIRMATION_REQUIRED';
+                    throw error;
+                }
+                return { conflictId: 'unconfirmed', choice, status: 'resolved' };
+            }
+        });
+        const { runtime } = createRuntime({ chrome, bookmarkShadow: coordinator });
+        await runtime.init({ isInstallation: true });
+        runtime.liveSync.stop();
+        const sessionId = await seedConflictSession(runtime, 'Unconfirmed');
+        const tabReceipt = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: 'https://keep.test/', title: 'Keep Tab' });
+        await tabReceipt.materialized;
+        chrome.addTab({ id: 702, windowId: 1, url: 'https://keep.test/', title: 'Keep Tab', active: true });
+        await runtime.repository.attachLive({ nativeTabId: 702, windowId: 1, nativeGroupId: -1, lastKnownIndex: 0, lastKnownUrl: 'https://keep.test/', lastKnownTitle: 'Keep Tab' }, tabReceipt.value.logicalId);
+        await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+            tx.put('shadowConflicts', { conflictId: 'unconfirmed', type: 'delete', logicalId: tabReceipt.value.logicalId, bookmarkId: 'bm-keep', status: 'pending', createdAt: 1 });
+        });
+        let captures = 0;
+        runtime.mru.captureLogicalDeletion = async () => { captures += 1; };
+        const response = await runtime.handleMessage({ type: 'RESOLVE_BOOKMARK_CONFLICT', conflictId: 'unconfirmed', choice: 'delete-logical' });
+        assert.equal(response.ok, false);
+        assert.equal(response.code, 'CONFIRMATION_REQUIRED');
+        assert.equal(captures, 0);
+        assert.equal(chrome.removedTabIds.includes(702), false);
+        assert.ok(chrome._tabs.has(702), 'unconfirmed rejection leaves native tab open');
+        assert.ok(await runtime.repository.getNode(tabReceipt.value.logicalId), 'unconfirmed rejection leaves logical node intact');
+    }
+
+    // Group/folder conflict: capture live native tabs from all nested group descendants.
+    {
+        const chrome = new FakeChrome({ windows: [] });
+        const coordinator = createFakeShadowCoordinator({ enabled: false });
+        const { runtime } = createRuntime({ chrome, bookmarkShadow: coordinator });
+        await runtime.init({ isInstallation: true });
+        runtime.liveSync.stop();
+        const sessionId = await seedConflictSession(runtime, 'Group Conflict');
+        const outer = await runtime.repository.createGroup({ sessionId, containerId: sessionId, name: 'Outer', color: 'blue' });
+        await outer.materialized;
+        const inner = await runtime.repository.createGroup({ sessionId, containerId: outer.value.logicalId, name: 'Inner', color: 'red' });
+        await inner.materialized;
+        const childA = await runtime.repository.createTab({ sessionId, containerId: inner.value.logicalId, url: 'https://child-a.test/', title: 'Child A' });
+        await childA.materialized;
+        const childB = await runtime.repository.createTab({ sessionId, containerId: outer.value.logicalId, url: 'https://child-b.test/', title: 'Child B' });
+        await childB.materialized;
+        chrome.addWindow({ id: 1 });
+        chrome.addTab({ id: 711, windowId: 1, url: 'https://child-a.test/', title: 'Child A', active: true });
+        chrome.addTab({ id: 712, windowId: 1, url: 'https://child-b.test/', title: 'Child B', active: false });
+        await runtime.repository.attachLive({ nativeTabId: 711, windowId: 1, nativeGroupId: -1, lastKnownIndex: 0, lastKnownUrl: 'https://child-a.test/', lastKnownTitle: 'Child A' }, childA.value.logicalId);
+        await runtime.repository.attachLive({ nativeTabId: 712, windowId: 1, nativeGroupId: -1, lastKnownIndex: 1, lastKnownUrl: 'https://child-b.test/', lastKnownTitle: 'Child B' }, childB.value.logicalId);
+        await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+            tx.put('shadowConflicts', { conflictId: 'folder-conflict', type: 'folder', logicalId: outer.value.logicalId, bookmarkId: 'bm-folder', status: 'pending', createdAt: 1 });
+        });
+        const response = await runtime.handleMessage({ type: 'RESOLVE_BOOKMARK_CONFLICT', conflictId: 'folder-conflict', choice: 'delete-logical', confirmed: true });
+        assert.equal(response.ok, true);
+        assert.ok(chrome.removedTabIds.includes(711) && chrome.removedTabIds.includes(712));
+    }
+
+    // Session-folder conflict: deletes session, closes regular native tab, retains protected/internal tabs,
+    // clears bound windows in memory + storage, and notifies session list/meta.
+    {
+        const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { enabled: false } } });
+        const { runtime } = createRuntime({ chrome });
+        await runtime.init({ isInstallation: true });
+        runtime.liveSync.stop();
+        const sessionId = await seedConflictSession(runtime, 'Session Conflict');
+        const otherSessionId = await seedConflictSession(runtime, 'Other Session');
+        const makeLiveTab = async (id, url, title, session = sessionId) => {
+            const receipt = await runtime.repository.createTab({ sessionId: session, containerId: session, url, title });
+            await receipt.materialized;
+            chrome.addTab({ id, windowId: 1, url, title, active: id === 801 });
+            const link = await runtime.repository.attachLive({ nativeTabId: id, windowId: 1, nativeGroupId: -1, lastKnownIndex: 0, lastKnownUrl: url, lastKnownTitle: title }, receipt.value.logicalId);
+            await link.materialized;
+            return receipt.value.logicalId;
+        };
+        await makeLiveTab(801, 'https://regular.test/', 'Regular');
+        await makeLiveTab(802, 'https://protected.test/', 'Protected');
+        const internalUrl = chrome.runtime.getURL('mru/popup.html?bridge=workspace');
+        await makeLiveTab(803, internalUrl, 'Internal');
+        runtime.sessionService.protectedBridgeTabIds.add(802);
+        runtime.liveSync.addProtectedTabId(802);
+        chrome.addWindow({ id: 1 });
+        chrome.addWindow({ id: 2 });
+        chrome.addWindow({ id: 3 });
+        await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false, scheduleShadow: false });
+        await runtime.sessionService.bindWindowToSession(2, sessionId, { syncLive: false, scheduleShadow: false });
+        await runtime.sessionService.bindWindowToSession(3, otherSessionId, { syncLive: false, scheduleShadow: false });
+        await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+            tx.put('shadowConflicts', { conflictId: 'session-conflict', type: 'session-folder', logicalId: sessionId, bookmarkId: 'bm-session', status: 'pending', createdAt: 1 });
+        });
+        chrome.sentMessages.length = 0;
+        const response = await runtime.handleMessage({ type: 'RESOLVE_BOOKMARK_CONFLICT', conflictId: 'session-conflict', choice: 'delete-logical', confirmed: true });
+        assert.equal(response.ok, true);
+        assert.equal(response.result.status, 'resolved');
+        assert.equal(await runtime.repository.getSession(sessionId), null, 'coordinator deletes the conflicted session');
+        assert.ok(chrome.removedTabIds.includes(801), 'regular native tab closed');
+        assert.equal(chrome.removedTabIds.includes(802), false, 'protected bridge tab retained');
+        assert.equal(chrome.removedTabIds.includes(803), false, 'internal MRU tab retained');
+        assert.ok(chrome._tabs.has(802) && chrome._tabs.has(803));
+        assert.equal(runtime.sessionService.getWindowSession(1), null);
+        assert.equal(runtime.sessionService.getWindowSession(2), null);
+        assert.equal(runtime.sessionService.getWindowSession(3), otherSessionId);
+        const stored = await chrome.storage.local.get('windowToSession');
+        assert.deepEqual(stored.windowToSession, { 3: otherSessionId });
+        assert.ok(chrome.sentMessages.some(message => message.type === 'SESSIONS_LIST_CHANGED'));
+        const sessionMetaMessages = chrome.sentMessages.filter(message => message.type === 'SESSION_META');
+        assert.ok(sessionMetaMessages.some(message => message.windowId === 1 && message.sessionMeta === null));
+        assert.ok(sessionMetaMessages.some(message => message.windowId === 2 && message.sessionMeta === null));
+        assert.equal(sumBookmarkCalls(chrome), 0, 'disabled shadow conflict resolution makes zero bookmark calls');
+    }
+});
+
+test('GET_CURRENT_SESSION_STATE default returns bounded metadata with no container walk; legacy flag retains full snapshot', async () => {
+    const setup = async runtimeOptions => {
+        const chrome = new FakeChrome({ windows: [] });
+        const { runtime } = createRuntime({ chrome, runtimeOptions });
+        await runtime.init({ isInstallation: true });
+        const receipt = await runtime.repository.createSession({ name: 'Bounded Session' });
+        await receipt.materialized;
+        const sessionId = receipt.value.sessionId;
+        const tab = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: 'https://bounded.test/', title: 'Bounded Tab' });
+        await tab.materialized;
+        const group = await runtime.repository.createGroup({ sessionId, containerId: sessionId, name: 'Bounded Group', color: 'blue' });
+        await group.materialized;
+        await runtime.sessionService.bindWindowToSession(5, sessionId, { syncLive: false, scheduleShadow: false });
+        const pageRequests = [];
+        const originalPage = runtime.repository.getContainerPage.bind(runtime.repository);
+        runtime.repository.getContainerPage = async (...args) => {
+            pageRequests.push(args);
+            return originalPage(...args);
+        };
+        return { runtime, sessionId, pageRequests };
+    };
+
+    const { runtime, sessionId, pageRequests } = await setup();
+    const response = await runtime.handleMessage({ type: 'GET_CURRENT_SESSION_STATE', windowId: 5 });
+    assert.equal(response.session.sessionId, sessionId);
+    assert.equal(response.session.name, 'Bounded Session');
+    assert.equal(response.session.windowId, 5);
+    assert.equal(response.session.logicalTabCount, 1);
+    assert.equal(response.session.rootItemCount, 2);
+    assert.equal(response.session.lastActiveLogicalId, null);
+    assert.equal(Object.prototype.hasOwnProperty.call(response.session, 'logicalTabs'), false, 'default response has no full logicalTabs');
+    assert.equal(Object.prototype.hasOwnProperty.call(response.session, 'groups'), false, 'default response has no full group map');
+    assert.equal(pageRequests.length, 0, 'default GET_CURRENT_SESSION_STATE never walks containers');
+    assert.deepEqual(await runtime.handleMessage({ type: 'GET_CURRENT_SESSION_STATE', windowId: 99 }), { session: null });
+
+    const legacy = await setup({ legacyFullStateCompatibility: true });
+    const legacyResponse = await legacy.runtime.handleMessage({ type: 'GET_CURRENT_SESSION_STATE', windowId: 5 });
+    assert.equal(legacyResponse.session.sessionId, legacy.sessionId);
+    assert.ok(Array.isArray(legacyResponse.session.logicalTabs));
+    assert.equal(legacyResponse.session.logicalTabs.length, 1);
+    assert.ok(legacyResponse.session.groups && typeof legacyResponse.session.groups === 'object');
+    assert.ok(legacy.pageRequests.length > 0, 'explicit legacy flag retains full walk for legacy fixtures');
+});
+
+test('ADD_NEW_TAB trims URL, honors anchor placement, and falls back to direct logical creation if natural import misses', async () => {
+    // Anchor + URL trimming path.
+    {
+        const chrome = new FakeChrome({
+            windows: [{ id: 1 }],
+            tabs: [
+                { id: 11, windowId: 1, url: 'https://one.test/', title: 'One', active: true, groupId: -1 },
+                { id: 12, windowId: 1, url: 'https://two.test/', title: 'Two', active: false, groupId: -1 }
+            ]
+        });
+        const { runtime } = createRuntime({ chrome });
+        await runtime.init({ isInstallation: true });
+        const sessionId = runtime.sessionService.getWindowSession(1);
+        const anchorLogicalId = runtime.repository.liveByNativeTabId.get(12);
+        assert.ok(anchorLogicalId);
+        const created = await runtime.handleMessage({
+            type: 'ADD_NEW_TAB',
+            windowId: 1,
+            url: '  https://anchored.test/path  ',
+            anchorLogicalId
+        });
+        assert.equal(created.success, true);
+        assert.ok(created.logicalId);
+        const createOp = chrome.tabOperations.filter(operation => operation.op === 'create').at(-1);
+        assert.equal(createOp.data.url, 'https://anchored.test/path');
+        const anchorTab = await chrome.tabs.get(12);
+        const createdTab = await chrome.tabs.get(created.tabId);
+        assert.equal(createdTab.index, anchorTab.index + 1);
+        const node = await runtime.repository.getNode(created.logicalId);
+        assert.equal(node.url, 'https://anchored.test/path');
+        assert.equal(node.containerId, sessionId);
+        const page = await runtime.repository.getContainerPage(sessionId, { limit: 20 });
+        const order = page.items.map(item => item.logicalId);
+        assert.equal(order.indexOf(created.logicalId), order.indexOf(anchorLogicalId) + 1);
+        assert.equal(sumBookmarkCalls(chrome), 0);
+    }
+
+    // Fallback path: LiveTabSync stopped so mapping never appears; direct logical create + attachLive.
+    {
+        const chrome = new FakeChrome({
+            windows: [{ id: 1 }],
+            tabs: [{ id: 21, windowId: 1, url: 'https://base.test/', title: 'Base', active: true, groupId: -1 }]
+        });
+        let clockTicks = 0;
+        const { runtime } = createRuntime({
+            chrome,
+            runtimeOptions: { clock: () => { clockTicks += 5000; return clockTicks; } }
+        });
+        await runtime.init({ isInstallation: true });
+        const sessionId = runtime.sessionService.getWindowSession(1);
+        runtime.liveSync.stop();
+        const fallback = await runtime.handleMessage({
+            type: 'ADD_NEW_TAB',
+            windowId: 1,
+            url: 'https://fallback.test/',
+            title: 'Fallback Tab'
+        });
+        assert.equal(fallback.success, true);
+        assert.ok(fallback.logicalId, 'fallback returns a real logicalId');
+        assert.equal(runtime.repository.liveByNativeTabId.get(fallback.tabId), fallback.logicalId);
+        const node = await runtime.repository.getNode(fallback.logicalId);
+        assert.equal(node.url, 'https://fallback.test/');
+        assert.equal(node.title, 'Fallback Tab');
+        assert.equal(node.containerId, sessionId);
+        assert.equal(sumBookmarkCalls(chrome), 0);
+    }
+});
+
+test('handleTabCreated skips bridge cleanup while sessionService.switchingWindows owns the window', async () => {
+    const chrome = new FakeChrome({ windows: [] });
+    const bridgeUrl = 'chrome-extension://fixture/mru/popup.html?bridge=workspace';
+    chrome.addWindow({ id: 1 });
+    const bridgeTab = chrome.addTab({ id: 901, windowId: 1, url: bridgeUrl, title: 'Bridge', active: true });
+    const userTab = chrome.addTab({ id: 902, windowId: 1, url: 'https://user.test/', title: 'User', active: false });
+    const { runtime } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    runtime.sessionService.switchingWindows.add(1);
+    await runtime.handleTabCreated({ ...userTab });
+    assert.equal(chrome.removedTabIds.includes(bridgeTab.id), false, 'bridge retained while session switch owns windows');
+    assert.ok(chrome._tabs.has(bridgeTab.id));
+    runtime.sessionService.switchingWindows.delete(1);
+    await runtime.handleTabCreated({ ...userTab });
+    assert.ok(chrome.removedTabIds.includes(bridgeTab.id), 'ordinary user tab replaces bridge after switch ownership clears');
+});
+
+test('onMessage listener returns true immediately, shares one core init across concurrent messages, and responds once when handler throws', async () => {
+    const chrome = new FakeChrome({ windows: [] });
+    const coordinator = createFakeShadowCoordinator({ enabled: true });
+    const { runtime, logs } = createRuntime({ chrome, bookmarkShadow: coordinator });
+    runtime.attachChromeListeners(chrome);
+    const listener = [...chrome.events.onMessage.listeners][0];
+    assert.equal(typeof listener, 'function');
+    const responses = [];
+    const firstReturn = listener({ type: 'GET_SESSION_LIST' }, {}, response => responses.push(['first', response]));
+    const secondReturn = listener({ type: 'GET_SESSIONS_LIST' }, {}, response => responses.push(['second', response]));
+    assert.equal(firstReturn, true);
+    assert.equal(secondReturn, true);
+    await waitUntil(() => responses.length === 2);
+    assert.equal(responses.length, 2, 'each response delivered once');
+    assert.equal(coordinator.initCalls, 1, 'concurrent messages share one core initialization');
+    assert.equal(responses.find(([label]) => label === 'first')[1].sessions.length, 0);
+    assert.equal(responses.find(([label]) => label === 'second')[1].sessions.length, 0);
+
+    runtime.handleMessage = async () => { throw new Error('listener boom'); };
+    const thrownResponses = [];
+    const thrownReturn = listener({ type: 'ANY_MESSAGE' }, {}, response => thrownResponses.push(response));
+    assert.equal(thrownReturn, true);
+    await waitUntil(() => thrownResponses.length === 1);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(thrownResponses.length, 1, 'throwing handler calls sendResponse exactly once');
+    assert.deepEqual(thrownResponses[0], { error: 'listener boom' });
+    assert.ok(logs.some(([level, message, error]) => level === 'error' && /Message handler error/.test(String(message)) && error?.message === 'listener boom'));
 });

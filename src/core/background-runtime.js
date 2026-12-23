@@ -80,16 +80,49 @@ const makeCodedError = (code, message) => {
  * the lead can verify this branch works before `src/mru/wiring.js` exists and automatically
  * constructs the real `createMruChromeAdapter` after the MRU lane merges.
  */
-export async function loadMruWiringModule() {
-    return import('../mru/wiring.js').catch(() => ({}));
+export async function loadMruWiringModule(logger = console, importModule = null) {
+    const report = error => {
+        const missing = error?.code === 'ERR_MODULE_NOT_FOUND';
+        const message = missing
+            ? '[InfiniTabs] MRU wiring module is not present yet; using null-safe MRU shim'
+            : '[InfiniTabs] Failed to load MRU wiring module; using null-safe MRU shim';
+        logger?.warn?.(missing ? message : `${message}: ${error?.message ?? error}`, error);
+        return null;
+    };
+    // Optional importer seam keeps failure-path tests deterministic after the MRU lane merges.
+    if (typeof importModule === 'function') {
+        try {
+            return await importModule().catch(report);
+        } catch (error) {
+            return report(error);
+        }
+    }
+    return import('../mru/wiring.js').catch(report);
 }
 
 /**
  * Default legacy-migration loader seam (contract Section 6). Returns a null-safe module shape so
- * fresh installs and branch-local tests proceed when the migration lane is not merged yet.
+ * fresh installs and branch-local tests proceed when the migration lane is not merged yet. Load
+ * failures are logged instead of silently swallowed.
  */
-export async function loadLegacyMigrationModule() {
-    return import('./legacy-migration.js').catch(() => ({ runLegacyMigration: null }));
+export async function loadLegacyMigrationModule(logger = console, importModule = null) {
+    const report = error => {
+        const missing = error?.code === 'ERR_MODULE_NOT_FOUND';
+        const message = missing
+            ? '[InfiniTabs] Legacy migration module is not present yet; continuing without legacy migration'
+            : '[InfiniTabs] Failed to load legacy migration module; continuing without legacy migration';
+        logger?.warn?.(missing ? message : `${message}: ${error?.message ?? error}`, error);
+        return null;
+    };
+    // Optional importer seam keeps failure-path tests deterministic after the migration lane merges.
+    if (typeof importModule === 'function') {
+        try {
+            return await importModule().catch(report);
+        } catch (error) {
+            return report(error);
+        }
+    }
+    return import('./legacy-migration.js').catch(report);
 }
 
 /**
@@ -191,9 +224,13 @@ export class BackgroundRuntime {
         importer = null,
         bookmarkShadow = null,
         mru = null,
-        importMruWiring = loadMruWiringModule,
-        importLegacyMigration = loadLegacyMigrationModule,
+        importMruWiring = null,
+        loadMruWiring = null,
+        importLegacyMigration = null,
+        loadLegacyMigration = null,
         createMruAdapter = constructMruAdapter,
+        legacyFullStateCompatibility = false,
+        enableLegacyFullState = false,
         timers = createDefaultTimers(),
         clock = () => Date.now(),
         createUuid = null,
@@ -204,9 +241,14 @@ export class BackgroundRuntime {
         this.logger = logger && typeof logger === 'object' ? logger : console;
         this.timers = timers;
         this.clock = typeof clock === 'function' ? clock : () => Date.now();
-        this.importMruWiring = typeof importMruWiring === 'function' ? importMruWiring : loadMruWiringModule;
-        this.importLegacyMigration = typeof importLegacyMigration === 'function' ? importLegacyMigration : loadLegacyMigrationModule;
+        const mruLoader = importMruWiring ?? loadMruWiring ?? loadMruWiringModule;
+        const legacyLoader = importLegacyMigration ?? loadLegacyMigration ?? loadLegacyMigrationModule;
+        this.importMruWiring = typeof mruLoader === 'function' ? mruLoader : loadMruWiringModule;
+        this.importLegacyMigration = typeof legacyLoader === 'function' ? legacyLoader : loadLegacyMigrationModule;
         this.createMruAdapter = typeof createMruAdapter === 'function' ? createMruAdapter : constructMruAdapter;
+        // Legacy N-item GET_CURRENT_SESSION_STATE compatibility exists only behind this non-default
+        // flag; default routing never walks all containers to return a full logicalTabs array.
+        this.legacyFullStateCompatibility = Boolean(legacyFullStateCompatibility || enableLegacyFullState);
         this.indexedDBFactory = indexedDBFactory;
         this.#injectedServices = new Set();
         // Optional injected foundation services keep the lifecycle unit-testable in Node without IndexedDB.
@@ -241,6 +283,7 @@ export class BackgroundRuntime {
         this.mountedState = new Map();
         this.#startupRestorePending = false;
         this.#mruStarted = false;
+        this.#shadowInitialized = false;
         this.#workspaceTimer = null;
         this.#storageChangeHandler = null;
     }
@@ -249,6 +292,7 @@ export class BackgroundRuntime {
     #listenersAttached = false;
     #startupRestorePending;
     #mruStarted;
+    #shadowInitialized = false;
     #workspaceTimer;
     #storageChangeHandler;
     #moveQueue = Promise.resolve();
@@ -281,6 +325,7 @@ export class BackgroundRuntime {
                 await this.#restoreStartupWorkspace();
                 this.#startupRestorePending = false;
             }
+            await this.#ensureMruStarted();
             const browserSession = this.chrome.storage?.session;
             if (browserSession && typeof browserSession.set === 'function') {
                 try {
@@ -391,7 +436,7 @@ export class BackgroundRuntime {
             if (typeof this.sessionService.setEventBridge === 'function') this.sessionService.setEventBridge(this.eventBridge);
 
             if (!this.mru) {
-                const wiringModule = await this.importMruWiring();
+                const wiringModule = await this.#loadIntegrationModule('MRU wiring module', this.importMruWiring);
                 const dependencies = {
                     chrome: this.chrome,
                     repository: this.repository,
@@ -402,10 +447,19 @@ export class BackgroundRuntime {
                     logger: this.logger
                 };
                 let built = null;
-                try {
-                    built = this.createMruAdapter(wiringModule, dependencies);
-                } catch (error) {
-                    this.logger.warn('InfiniTabs: Failed to construct MRU adapter; using null-safe shim', error);
+                if (wiringModule === null) {
+                    // The default loader already logged why the optional module is unavailable.
+                } else if (wiringModule && typeof wiringModule.createMruChromeAdapter === 'function') {
+                    try {
+                        built = this.createMruAdapter(wiringModule, dependencies);
+                    } catch (error) {
+                        this.logger.warn('[InfiniTabs] Failed to construct MRU adapter; using null-safe shim', error);
+                    }
+                    if (!built) {
+                        this.logger.warn('[InfiniTabs] MRU wiring factory did not return an adapter; using null-safe shim');
+                    }
+                } else {
+                    this.logger.warn('[InfiniTabs] MRU wiring module does not export createMruChromeAdapter; using null-safe shim');
                 }
                 this.mru = built ?? createFallbackMruAdapter(this.chrome, this.logger);
             }
@@ -431,7 +485,7 @@ export class BackgroundRuntime {
             // legacy bookmark folder bindings/workspaces before hot-path switches are accepted.
             // A failure logs a warning and never bricks IndexedDB startup for fresh users.
             try {
-                const legacyModule = await this.importLegacyMigration();
+                const legacyModule = await this.#loadIntegrationModule('legacy migration module', this.importLegacyMigration);
                 if (legacyModule && typeof legacyModule.runLegacyMigration === 'function') {
                     // Legacy migration runs after repository/session init and before startup window
                     // binding and hot-path session switching are served. It receives sessionService
@@ -444,24 +498,22 @@ export class BackgroundRuntime {
                         mru: this.mru,
                         logger: this.logger
                     });
+                } else if (legacyModule !== null && legacyModule !== undefined) {
+                    this.logger.warn('[InfiniTabs] Legacy migration module does not export runLegacyMigration; continuing without legacy migration');
                 }
             } catch (error) {
                 this.logger.warn('[InfiniTabs] Legacy migration deferred:', error);
             }
 
-            await this.shadowCoordinator.init();
-
             // Start bridge then live sync synchronously back-to-back to minimize the MV3 event gap.
             this.eventBridge.start();
             if (typeof this.liveSync.start === 'function') this.liveSync.start();
-            if (!this.#mruStarted) {
-                try {
-                    await this.mru.start?.();
-                } catch (error) {
-                    this.logger.warn('InfiniTabs: MRU listener startup failed', error);
-                }
-                this.#mruStarted = true;
-            }
+
+            // Shadow coordinator initialization registers bookmark event listeners, so it runs only
+            // when the merged stored settings enable shadow; a disabled boot performs zero bookmark
+            // API calls (including bookmark event subscriptions).
+            this.#shadowInitialized = false;
+            if (this.#shadowEnabled()) await this.#ensureShadowInitialized();
 
             this.logicalSearch = new LogicalSearch({ repository: this.repository });
             this.#installStorageChangeListener();
@@ -517,6 +569,48 @@ export class BackgroundRuntime {
         this.mru = clearIfInternal('mru', this.mru);
         this.logicalSearch = null;
         this.#mruStarted = false;
+        this.#shadowInitialized = false;
+    }
+
+    /** Invokes an injected/default module loader and logs rejections instead of swallowing them. */
+    async #loadIntegrationModule(label, loader) {
+        try {
+            return await loader(this.logger);
+        } catch (error) {
+            this.logger.warn?.(`[InfiniTabs] Failed to load ${label}; using fallback`, error);
+            return null;
+        }
+    }
+
+    #shadowEnabled() {
+        if (!this.shadowCoordinator) return false;
+        if (typeof this.shadowCoordinator.getSettings === 'function') {
+            return Boolean(this.shadowCoordinator.getSettings().enabled);
+        }
+        return true;
+    }
+
+    /**
+     * Runs BookmarkShadowCoordinator.init() lazily at most once. The coordinator's init always
+     * subscribes bookmark event listeners even when enabled is false, so boot skips it while
+     * disabled; enabling transitions initialize before calling setEnabled(true).
+     */
+    async #ensureShadowInitialized() {
+        if (this.#shadowInitialized) return;
+        if (this.shadowCoordinator && typeof this.shadowCoordinator.init === 'function') {
+            await this.shadowCoordinator.init();
+        }
+        this.#shadowInitialized = true;
+    }
+
+    async #ensureMruStarted() {
+        if (this.#mruStarted) return;
+        try {
+            await this.mru?.start?.();
+        } catch (error) {
+            this.logger.warn('InfiniTabs: MRU listener startup failed', error);
+        }
+        this.#mruStarted = true;
     }
 
     #applyPreferences(stored) {
@@ -728,14 +822,17 @@ export class BackgroundRuntime {
 
     async handleWindowRemoved(windowId) {
         if (!this.#initialized) await this.init();
+        let removedInternal = false;
         try {
-            if (this.mru.isInternalWindowId?.(Number(windowId))) return;
-            this.tabHistory.delete(Number(windowId));
-            const removedInternal = Boolean(this.mru.windowRemoved?.(windowId));
-            if (removedInternal) return;
+            // MRU windowRemoved removes internalWindows/popupWindowId/popupContext state and
+            // reports whether the removed window was an internal switcher popup. Call it first:
+            // checking isInternalWindowId before windowRemoved would return early and leak state.
+            removedInternal = Boolean(this.mru.windowRemoved?.(windowId));
         } catch (error) {
-            this.logger.warn('[InfiniTabs] MRU window removal check failed', error);
+            this.logger.warn('[InfiniTabs] MRU window removal cleanup failed', error);
         }
+        this.tabHistory.delete(Number(windowId));
+        if (removedInternal) return;
         await this.sessionService.handleNativeWindowClosed(windowId);
         const remainingBindings = Object.values(this.sessionService.windowToSession ?? {});
         if (remainingBindings.length === 0) {
@@ -790,7 +887,7 @@ export class BackgroundRuntime {
         if (this.mru?.isInternalTab?.(tab)) return;
         // A user-created ordinary tab in a bridge-only window replaces the temporary workspace
         // bridge. This is background-specific lifecycle cleanup outside LiveTabSync ownership.
-        if (this.switchingWindows?.has?.(Number(tab.windowId))) return;
+        if (this.sessionService?.switchingWindows?.has?.(Number(tab.windowId))) return;
         const windowId = Number(tab.windowId);
         if (!Number.isSafeInteger(windowId)) return;
         const tabs = await this.chrome.tabs?.query?.({ windowId }).catch(() => []);
@@ -862,7 +959,7 @@ export class BackgroundRuntime {
             case 'SEARCH_LOGICAL_NODES':
                 return this.logicalSearch.search(message);
             case 'GET_CURRENT_SESSION_STATE':
-                return { session: await this.#legacySessionState(message.windowId) };
+                return this.#handleGetCurrentSessionState(message);
             case 'GET_SESSION_LIST': {
                 const sessions = await this.repository.listSessions();
                 return { sessions };
@@ -958,15 +1055,42 @@ export class BackgroundRuntime {
         throw error;
     }
 
+    /**
+     * GET_CURRENT_SESSION_STATE compatibility boundary. The default response carries only bounded session
+     * metadata (counts, activeLogicalId, name) and never walks N logical containers into a logicalTabs array.
+     * The legacy full snapshot remains available only through the explicit non-default constructor flag
+     * `legacyFullStateCompatibility` / `enableLegacyFullState` used by legacy regression fixtures.
+     */
+    async #handleGetCurrentSessionState(message = {}) {
+        const windowId = message.windowId;
+        if (windowId === undefined || windowId === null) return { session: null };
+        if (this.legacyFullStateCompatibility) {
+            return { session: await this.#legacySessionState(windowId) };
+        }
+        const sessionId = this.sessionService.getWindowSession(windowId);
+        if (!sessionId) return { session: null };
+        const session = await this.repository.getSession(sessionId);
+        if (!session) return { session: null };
+        return {
+            session: {
+                sessionId: session.sessionId,
+                name: session.name,
+                windowId: Number(windowId),
+                lastActiveLogicalTabId: session.lastActiveLogicalId ?? null,
+                lastActiveLogicalId: session.lastActiveLogicalId ?? null,
+                logicalTabCount: Number.isSafeInteger(session.logicalTabCount) ? session.logicalTabCount : 0,
+                rootItemCount: Number.isSafeInteger(session.rootItemCount) ? session.rootItemCount : 0
+            }
+        };
+    }
+
     async #legacySessionState(windowId) {
         if (windowId === undefined || windowId === null) return null;
         const sessionId = this.sessionService.getWindowSession(windowId);
         if (!sessionId) return null;
         const session = await this.repository.getSession(sessionId);
         if (!session) return null;
-        // Deprecated compatibility read used only by explicit GET_CURRENT_SESSION_STATE requests
-        // from legacy sidebar revisions during migration. New sidebar code uses GET_SESSION_META,
-        // GET_CONTAINER_PAGE, GET_LOGICAL_ITEMS and LOGICAL_NODES_CHANGED deltas.
+        // Deprecated compatibility read used only behind the explicit non-default full-state flag.
         const logicalTabs = [];
         const groups = {};
         const visitedGroups = new Set();
@@ -1081,13 +1205,36 @@ export class BackgroundRuntime {
     }
 
     async #handleAddNewTab(message) {
-        const windowId = message.windowId;
+        const windowId = Number(message.windowId);
+        if (!Number.isSafeInteger(windowId)) {
+            throw makeCodedError('INVALID_ARGUMENT', 'ADD_NEW_TAB requires an integer windowId');
+        }
+        const sessionId = this.sessionService.getWindowSession(windowId);
+        const rawUrl = typeof message.url === 'string' ? message.url.trim() : '';
+        const url = rawUrl.length > 0 ? rawUrl : 'chrome://newtab/';
         const ctrlKey = Boolean(message.ctrlKey);
+        const placement = await this.#resolveAddNewTabLogicalPlacement(message, sessionId);
         const activeTabs = await this.chrome.tabs.query({ windowId, active: true });
         const activeTab = activeTabs.length > 0 ? activeTabs[0] : null;
         let insertIndex;
         let groupId;
-        if (activeTab) {
+        let anchoredNative = false;
+        if (placement.anchorLogicalId) {
+            // Anchor placement is bounded: prefer the anchor's live native tab in this window so the
+            // native insertion and resulting logical import both land directly after the anchor.
+            const anchorNativeId = await this.#firstLiveNativeTabIdForLogical(placement.anchorLogicalId);
+            if (anchorNativeId !== null) {
+                try {
+                    const anchorTab = await this.chrome.tabs.get(anchorNativeId);
+                    if (anchorTab && anchorTab.windowId === windowId && Number.isInteger(anchorTab.index)) {
+                        insertIndex = anchorTab.index + 1;
+                        if (anchorTab.groupId !== undefined && anchorTab.groupId !== -1) groupId = anchorTab.groupId;
+                        anchoredNative = true;
+                    }
+                } catch { /* Anchor may be unmounted; fall back to active-tab placement and logical repositioning. */ }
+            }
+        }
+        if (!anchoredNative && activeTab) {
             if (!ctrlKey) {
                 insertIndex = activeTab.index + 1;
                 groupId = activeTab.groupId !== undefined && activeTab.groupId !== -1 ? activeTab.groupId : undefined;
@@ -1102,27 +1249,164 @@ export class BackgroundRuntime {
                 groupId = activeTab.groupId;
             }
         }
-        const createProps = {
-            windowId,
-            url: typeof message.url === 'string' && message.url.length > 0 ? message.url : 'chrome://newtab/',
-            active: true
-        };
+        const createProps = { windowId, url, active: true };
         if (insertIndex !== undefined) createProps.index = insertIndex;
         const newTab = await this.chrome.tabs.create(createProps);
-        if (groupId !== undefined && newTab?.id !== undefined) {
+        if (!newTab || newTab.id === undefined || newTab.id === null) {
+            throw makeCodedError('TAB_CREATE_FAILED', 'chrome.tabs.create did not return a native tab id');
+        }
+        if (groupId !== undefined) {
             await this.chrome.tabs.group({ tabIds: newTab.id, groupId });
         }
-        const logicalId = await this.#waitForNativeLogicalMapping(newTab?.id);
-        return { success: true, logicalId, tabId: newTab?.id };
+        let logicalId = await this.#waitForNativeLogicalMapping(newTab.id);
+        if (!logicalId && sessionId) {
+            // Robust fallback when LiveTabSync's onCreated import did not materialize within the bounded
+            // wait: create the logical tab directly at the requested anchor/container and attach the
+            // native tab so ADD_NEW_TAB never resolves with a null logicalId for a live native tab.
+            const title = typeof message.title === 'string' && message.title.trim().length > 0
+                ? message.title.trim()
+                : (url || 'New Tab');
+            const createReceipt = await this.repository.createTab({
+                sessionId,
+                containerId: placement.targetContainerId,
+                url,
+                title,
+                anchorLogicalId: placement.position.anchorLogicalId ?? null,
+                relation: placement.position.relation ?? 'after'
+            });
+            if (createReceipt?.materialized) await createReceipt.materialized;
+            const createdLogicalId = createReceipt?.value?.logicalId ?? null;
+            // Re-check after the create await: a slow LiveTabSync onCreated import may have completed
+            // concurrently. If it mapped the native tab, discard our duplicate node and use its id.
+            const existingMapping = this.repository.liveByNativeTabId?.get?.(newTab.id) ?? null;
+            if (existingMapping) {
+                if (createdLogicalId && createdLogicalId !== existingMapping) {
+                    const deleteReceipt = await this.repository.deleteNodes([createdLogicalId]).catch(() => null);
+                    if (deleteReceipt?.materialized) await deleteReceipt.materialized;
+                }
+                logicalId = existingMapping;
+            } else if (createdLogicalId) {
+                logicalId = createdLogicalId;
+                const latestTab = await this.chrome.tabs.get(newTab.id).catch(() => newTab);
+                const linkReceipt = await this.repository.attachLive({
+                    nativeTabId: newTab.id,
+                    windowId: latestTab?.windowId ?? windowId,
+                    nativeGroupId: Number.isInteger(latestTab?.groupId) ? latestTab.groupId : (groupId ?? -1),
+                    lastKnownIndex: Number.isInteger(latestTab?.index) ? latestTab.index : 0,
+                    lastKnownUrl: url,
+                    lastKnownTitle: typeof latestTab?.title === 'string' ? latestTab.title : '',
+                    unmountPending: false
+                }, logicalId);
+                if (linkReceipt?.materialized) await linkReceipt.materialized;
+            }
+        } else if (logicalId && placement.shouldReposition) {
+            await this.#ensureNewTabLogicalPlacement(logicalId, placement);
+        }
+        return { success: true, logicalId, tabId: newTab.id };
+    }
+
+    /**
+     * Resolves optional ADD_NEW_TAB anchor/container targeting without loading a session. Only the
+     * named anchor/container node is read (O(1)); absent anchor keeps the legacy active-tab behavior.
+     */
+    async #resolveAddNewTabLogicalPlacement(message, sessionId) {
+        const anchorLogicalId = typeof message.anchorLogicalId === 'string' && message.anchorLogicalId.length > 0
+            ? message.anchorLogicalId
+            : null;
+        const explicitContainer = typeof message.containerId === 'string' && message.containerId.length > 0
+            ? message.containerId
+            : (typeof message.targetContainerId === 'string' && message.targetContainerId.length > 0 ? message.targetContainerId : null);
+        let anchorNode = null;
+        if (anchorLogicalId) {
+            anchorNode = await this.repository.getNode(anchorLogicalId).catch(() => null);
+            if (!anchorNode) throw makeCodedError('NODE_NOT_FOUND', `Anchor logical node not found: ${anchorLogicalId}`);
+            if (sessionId && anchorNode.sessionId !== sessionId) {
+                throw makeCodedError('NODE_NOT_FOUND', `Anchor logical node does not belong to the current session: ${anchorLogicalId}`);
+            }
+        }
+        let targetContainerId = explicitContainer ?? anchorNode?.containerId ?? sessionId;
+        if (!targetContainerId) throw makeCodedError('SESSION_NOT_FOUND', `No session bound for window ${message.windowId}`);
+        if (sessionId && targetContainerId !== sessionId) {
+            const containerNode = await this.repository.getNode(targetContainerId).catch(() => null);
+            if (!containerNode || containerNode.kind !== 'group' || containerNode.sessionId !== sessionId) {
+                throw makeCodedError('CONTAINER_NOT_FOUND', `Target container does not belong to the current session: ${targetContainerId}`);
+            }
+        }
+        const relation = message.relation === 'before' ? 'before' : 'after';
+        const anchorApplies = Boolean(anchorLogicalId && anchorNode && anchorNode.containerId === targetContainerId);
+        const position = anchorApplies
+            ? { anchorLogicalId, relation }
+            : { endOfContainer: true };
+        return {
+            anchorLogicalId,
+            anchorNode,
+            targetContainerId,
+            position,
+            shouldReposition: Boolean(anchorLogicalId || explicitContainer)
+        };
+    }
+
+    async #firstLiveNativeTabIdForLogical(logicalId) {
+        const liveSet = this.repository.liveByLogicalId?.get?.(logicalId);
+        if (liveSet) {
+            const ids = [...liveSet].filter(id => Number.isSafeInteger(id)).sort((a, b) => a - b);
+            return ids[0] ?? null;
+        }
+        try {
+            const links = await this.repository.getLiveLinksForLogical(logicalId);
+            const link = (Array.isArray(links) ? links : []).find(entry => Number.isSafeInteger(entry?.nativeTabId));
+            return link?.nativeTabId ?? null;
+        } catch {
+            return null;
+        }
+    }
+
+    async #ensureNewTabLogicalPlacement(logicalId, placement) {
+        const node = await this.repository.getNode(logicalId).catch(() => null);
+        if (!node) return;
+        const targetContainerId = placement.targetContainerId;
+        let needsMove = node.containerId !== targetContainerId;
+        if (!needsMove) {
+            if (placement.position.anchorLogicalId) {
+                const relation = placement.position.relation === 'before' ? 'before' : 'after';
+                const direction = relation === 'after' ? 'prev' : 'next';
+                try {
+                    const adjacent = await this.repository.getAdjacentInContainer(
+                        targetContainerId,
+                        node.label,
+                        direction,
+                        new Set([logicalId])
+                    );
+                    needsMove = adjacent?.logicalId !== placement.position.anchorLogicalId;
+                } catch {
+                    needsMove = false;
+                }
+            } else {
+                try {
+                    const adjacent = await this.repository.getAdjacentInContainer(
+                        targetContainerId,
+                        node.label,
+                        'next',
+                        new Set([logicalId])
+                    );
+                    needsMove = adjacent !== null && adjacent !== undefined;
+                } catch {
+                    needsMove = false;
+                }
+            }
+        }
+        if (!needsMove) return;
+        const receipt = await this.repository.moveNodes([logicalId], targetContainerId, placement.position);
+        if (receipt?.materialized) await receipt.materialized;
     }
 
     async #waitForNativeLogicalMapping(nativeTabId) {
         if (nativeTabId === undefined || nativeTabId === null) return null;
-        const deadline = Date.now() + 2000;
+        const deadline = this.clock() + 2000;
         for (;;) {
             const mapped = this.repository.liveByNativeTabId?.get?.(nativeTabId);
             if (mapped) return mapped;
-            if (Date.now() > deadline) return null;
+            if (this.clock() > deadline) return null;
             await new Promise(resolve => this.timers.setTimeout(resolve, 5));
         }
     }
@@ -1654,6 +1938,9 @@ export class BackgroundRuntime {
         }
         if (enabledRequested !== undefined) {
             const nextEnabled = Boolean(enabledRequested);
+            // Boot skips coordinator.init() while disabled so no bookmark subscriptions exist. Any later
+            // enabling transition must establish those subscriptions before invoking setEnabled(true).
+            if (nextEnabled) await this.#ensureShadowInitialized();
             if (nextEnabled !== Boolean(current.enabled)) {
                 await this.shadowCoordinator.setEnabled(nextEnabled);
             }
@@ -1812,6 +2099,167 @@ export class BackgroundRuntime {
         return { ok: true, conflicts };
     }
 
+    /**
+     * Collects bounded conflict-deletion effects before the coordinator mutates IDB:
+     * - MRU snapshot(s) for a deleted tab conflict (captured before deleteNodes)
+     * - live native tab IDs for tab, group subtree, and session-folder conflicts so native tabs can be
+     *   closed only after resolveConflict succeeds.
+     */
+    async #collectConflictResolutionDetails(conflict) {
+        const nativeTabIds = new Set();
+        const mruSnapshots = [];
+        let deletedSessionId = null;
+        if (!conflict || typeof conflict !== 'object') {
+            return { nativeTabIds, mruSnapshots, deletedSessionId };
+        }
+        if (conflict.type === 'session-folder') {
+            deletedSessionId = typeof conflict.logicalId === 'string' && conflict.logicalId.length > 0
+                ? conflict.logicalId
+                : null;
+            if (deletedSessionId) {
+                // The coordinator materializes pending moves before reading the deleted session tree;
+                // do the same here so a pending move-in live link is captured before deleteSession.
+                if (typeof this.repository.materializePending === 'function') {
+                    await this.repository.materializePending().catch(() => {});
+                }
+                await this.#addSessionNativeTabIds(deletedSessionId, nativeTabIds);
+            }
+            return { nativeTabIds, mruSnapshots, deletedSessionId };
+        }
+        const logicalId = typeof conflict.logicalId === 'string' && conflict.logicalId.length > 0
+            ? conflict.logicalId
+            : null;
+        if (!logicalId) return { nativeTabIds, mruSnapshots, deletedSessionId };
+        const node = await this.repository.getNode(logicalId).catch(() => null);
+        if (!node) return { nativeTabIds, mruSnapshots, deletedSessionId };
+        if (node.kind === 'tab') {
+            mruSnapshots.push({
+                logicalId: node.logicalId,
+                title: node.title,
+                url: node.url,
+                sessionId: node.sessionId
+            });
+            await this.#addLogicalNativeTabIds(node.logicalId, nativeTabIds);
+        } else if (node.kind === 'group') {
+            // deleteNodes([group]) preserves children in the parent container, but all live native tabs in
+            // the resolved folder conflict's subtree still belong to the affected group being deleted.
+            const { tabNodes } = await this.#collectGroupSubtree(node.logicalId);
+            for (const tabNode of tabNodes) {
+                await this.#addLogicalNativeTabIds(tabNode.logicalId, nativeTabIds);
+            }
+        }
+        return { nativeTabIds, mruSnapshots, deletedSessionId };
+    }
+
+    async #addLogicalNativeTabIds(logicalId, target) {
+        if (!logicalId) return;
+        const liveView = this.repository.liveByLogicalId;
+        if (liveView && typeof liveView.get === 'function') {
+            const liveSet = liveView.get(logicalId);
+            if (liveSet) {
+                for (const nativeTabId of liveSet) {
+                    if (Number.isSafeInteger(nativeTabId)) target.add(nativeTabId);
+                }
+            }
+            return;
+        }
+        try {
+            const links = await this.repository.getLiveLinksForLogical(logicalId);
+            for (const link of Array.isArray(links) ? links : []) {
+                if (Number.isSafeInteger(link?.nativeTabId)) target.add(link.nativeTabId);
+            }
+        } catch { /* Native tab cleanup remains best effort after a successful conflict resolution. */ }
+    }
+
+    async #addSessionNativeTabIds(sessionId, target) {
+        if (!sessionId) return;
+        if (typeof this.repository.getLiveLogicalIdsForSession === 'function') {
+            const logicalIds = await this.repository.getLiveLogicalIdsForSession(sessionId).catch(() => new Set());
+            for (const logicalId of logicalIds) await this.#addLogicalNativeTabIds(logicalId, target);
+            return;
+        }
+        try {
+            const rows = await this.repository.store?.getAllByIndex?.('liveLinks', 'bySessionId', sessionId);
+            for (const row of Array.isArray(rows) ? rows : []) {
+                if (Number.isSafeInteger(row?.nativeTabId)) target.add(row.nativeTabId);
+            }
+        } catch { /* Fallback store index unavailable; no native ids captured. */ }
+    }
+
+    #shouldPreserveNativeTab(tab, tabId) {
+        const id = tab?.id ?? tabId;
+        if (this.sessionService?.isProtectedBridgeTab?.(id)) return true;
+        if (this.liveSync?.isProtectedTabId?.(id)) return true;
+        if (tab && typeof tab === 'object') {
+            if (this.liveSync?.isInternalTab?.(tab) === true) return true;
+            if (this.mru?.isInternalTab?.(tab) === true) return true;
+            if (this.mru?.isWorkspaceBridgeTab?.(tab) === true) return true;
+        }
+        return false;
+    }
+
+    async #closeCapturedNativeTabs(nativeTabIds) {
+        const ids = [...new Set([...(nativeTabIds ?? [])].filter(id => Number.isSafeInteger(id)))];
+        if (ids.length === 0) return;
+        const closeIds = [];
+        for (const id of ids) {
+            let tab = { id };
+            if (typeof this.chrome.tabs?.get === 'function') {
+                try {
+                    tab = await this.chrome.tabs.get(id);
+                } catch {
+                    // The native tab already vanished; nothing left to close.
+                    continue;
+                }
+            }
+            if (!tab || typeof tab !== 'object') tab = { id };
+            if (this.#shouldPreserveNativeTab(tab, id)) continue;
+            closeIds.push(id);
+        }
+        if (closeIds.length === 0) return;
+        try {
+            await this.chrome.tabs.remove(closeIds);
+        } catch (error) {
+            this.logger.warn('[InfiniTabs] Failed to close native tabs for resolved bookmark conflict', closeIds, error);
+        }
+    }
+
+    async #clearDeletedSessionBindings(sessionId) {
+        if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+        const map = this.sessionService?.windowToSession;
+        const clearedWindowIds = [];
+        if (map && typeof map === 'object') {
+            for (const [key, value] of Object.entries(map)) {
+                if (String(value) !== String(sessionId)) continue;
+                delete map[key];
+                const numeric = Number(key);
+                clearedWindowIds.push(Number.isSafeInteger(numeric) ? numeric : key);
+            }
+            if (clearedWindowIds.length > 0) {
+                try {
+                    const persist = this.sessionService?.storage?.set
+                        ? this.sessionService.storage.set.bind(this.sessionService.storage)
+                        : this.chrome.storage?.local?.set?.bind(this.chrome.storage.local);
+                    await persist?.({ windowToSession: { ...map } });
+                } catch (error) {
+                    this.logger.warn('[InfiniTabs] Failed to persist windowToSession after deleting conflicted session', error);
+                }
+            }
+        }
+        try {
+            await this.eventBridge?.notifySessionListChanged?.();
+        } catch (error) {
+            this.logger.warn('[InfiniTabs] Failed to notify session list after deleting conflicted session', error);
+        }
+        for (const windowId of clearedWindowIds) {
+            try {
+                await this.eventBridge?.sessionBound?.(windowId, sessionId);
+            } catch (error) {
+                this.logger.warn('[InfiniTabs] Failed to notify cleared window session meta', windowId, error);
+            }
+        }
+    }
+
     async #handleResolveConflict(message) {
         if (typeof message.conflictId !== 'string' || message.conflictId.length === 0) {
             throw makeCodedError('INVALID_ARGUMENT', 'conflictId must be a non-empty string');
@@ -1819,25 +2267,25 @@ export class BackgroundRuntime {
         if (typeof message.choice !== 'string' || message.choice.length === 0) {
             throw makeCodedError('INVALID_ARGUMENT', 'choice must be a non-empty string');
         }
-        if (message.choice === 'delete-logical' && message.confirmed === true) {
-            // Capture MRU deletion recovery before the coordinator removes the logical node. Session
-            // folder conflicts delete a session and capture skips non-tab conflicts below.
+        const deletingLogical = message.choice === 'delete-logical' && message.confirmed === true;
+        let details = null;
+        if (deletingLogical) {
+            // Read conflict metadata and capture MRU snapshots/native tab effects before the coordinator
+            // durably deletes logical nodes or the whole session. Unconfirmed delete-logical skips this
+            // and is rejected by the coordinator without closing native tabs.
             const conflict = await this.repository.store.read('shadowConflicts', message.conflictId);
-            if (conflict && conflict.type !== 'session-folder' && conflict.logicalId) {
-                const node = await this.repository.getNode(conflict.logicalId);
-                if (node && node.kind === 'tab') {
-                    await this.mru.captureLogicalDeletion?.([{
-                        logicalId: node.logicalId,
-                        title: node.title,
-                        url: node.url,
-                        sessionId: node.sessionId
-                    }]);
-                }
+            details = await this.#collectConflictResolutionDetails(conflict);
+            if (details.mruSnapshots.length > 0 && conflict?.status !== 'resolved') {
+                await this.mru.captureLogicalDeletion?.(details.mruSnapshots);
             }
         }
         const result = await this.shadowCoordinator.resolveConflict(message.conflictId, message.choice, {
             confirmed: message.confirmed === true
         });
+        if (deletingLogical && result?.alreadyResolved !== true) {
+            await this.#closeCapturedNativeTabs(details.nativeTabIds);
+            if (details.deletedSessionId) await this.#clearDeletedSessionBindings(details.deletedSessionId);
+        }
         const snapshot = await this.#shadowSnapshot();
         return { ok: true, result, ...snapshot };
     }
