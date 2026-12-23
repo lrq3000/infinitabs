@@ -1720,3 +1720,384 @@ test('getNodesByIds enforces the 500-id bound, omits missing ids and preserves d
     await assert.rejects(() => repo.getNodesByIds('not-an-array'), TypeError);
     await assert.rejects(() => repo.getNodesByIds(['']), TypeError);
 });
+
+test('deleteSession success path materializes tombstones for mapped nodes, removes unmapped outbox rows and live links, preserves other sessions and resolves after materialized', async () => {
+    const { repo, driver } = await createHarness({ createUuid: createUuidFactory('delsession') });
+    const s1 = await createSessionAndFlush(repo, 'Delete S1');
+    const s2 = await createSessionAndFlush(repo, 'Delete S2');
+    const mapped = await repo.createTab({ sessionId: s1.sessionId, containerId: s1.sessionId, url: 'https://mapped.test', title: 'Mapped' });
+    await mapped.materialized;
+    const unmapped = await repo.createTab({ sessionId: s1.sessionId, containerId: s1.sessionId, url: 'https://unmapped.test', title: 'Unmapped' });
+    await unmapped.materialized;
+    const other = await repo.createTab({ sessionId: s2.sessionId, containerId: s2.sessionId, url: 'https://other.test', title: 'Other' });
+    await other.materialized;
+    await driver.runTransaction(['shadowLinks'], 'readwrite', tx => {
+        tx.put('shadowLinks', {
+            bookmarkId: 'bm-mapped', logicalId: mapped.value.logicalId, kind: 'tab',
+            baseTitle: 'Mapped', baseUrl: 'https://mapped.test', baseParentBookmarkId: 'bm-folder',
+            lastExportedRevision: 1, updatedAt: 1
+        });
+        tx.put('shadowLinks', {
+            bookmarkId: 'bm-other', logicalId: other.value.logicalId, kind: 'tab',
+            baseTitle: 'Other', baseUrl: 'https://other.test', baseParentBookmarkId: 'bm-other-folder',
+            lastExportedRevision: 1, updatedAt: 1
+        });
+    });
+    for (const [nativeTabId, logicalId] of [[201, mapped.value.logicalId], [202, mapped.value.logicalId], [203, other.value.logicalId]]) {
+        const attach = await repo.attachLive({ id: nativeTabId, windowId: 1, groupId: -1, url: 'https://live.test', title: 'Live', index: 0 }, logicalId);
+        await attach.materialized;
+    }
+    await driver.runTransaction(['exportOutbox'], 'readwrite', tx => {
+        // Existing dirty upsert on a mapped node coalesces into a delete tombstone preserving the mapped bookmark ID.
+        tx.put('exportOutbox', {
+            logicalId: mapped.value.logicalId, seq: 50, operation: 'upsert', nodeKind: 'tab', bookmarkId: 'bm-mapped',
+            dirtyContent: true, dirtyPosition: false, dirtyGroupMeta: false, anchorLogicalId: null, positionRelation: null,
+            tombstone: null, revision: mapped.value.revision
+        });
+        // Pending upsert on an unmapped node simply disappears because nothing was ever exported.
+        tx.put('exportOutbox', {
+            logicalId: unmapped.value.logicalId, seq: 51, operation: 'upsert', nodeKind: 'tab', bookmarkId: null,
+            dirtyContent: true, dirtyPosition: true, dirtyGroupMeta: false, anchorLogicalId: null, positionRelation: null,
+            tombstone: null, revision: unmapped.value.revision
+        });
+        // Other-session outbox row must stay untouched.
+        tx.put('exportOutbox', {
+            logicalId: other.value.logicalId, seq: 52, operation: 'upsert', nodeKind: 'tab', bookmarkId: 'bm-other',
+            dirtyContent: true, dirtyPosition: false, dirtyGroupMeta: false, anchorLogicalId: null, positionRelation: null,
+            tombstone: null, revision: other.value.revision
+        });
+    });
+    const gate = armTransactionGate(driver, info => info.mode === 'readwrite' && info.storeNames.includes('nodes') && info.storeNames.includes('exportOutbox'));
+    let resolved = false;
+    const deletion = repo.deleteSession(s1.sessionId).then(() => { resolved = true; });
+    await gate.entered;
+    await flushMicrotasks();
+    assert.equal(resolved, false, 'deleteSession resolves only after its materialization barrier');
+    gate.release();
+    gate.clear();
+    await deletion;
+    assert.equal(resolved, true);
+    assert.equal(await repo.getSession(s1.sessionId), null);
+    assert.equal(await driver.read('nodes', mapped.value.logicalId), undefined);
+    assert.equal(await driver.read('nodes', unmapped.value.logicalId), undefined);
+    assert.equal(await driver.read('liveLinks', 201), undefined);
+    assert.equal(await driver.read('liveLinks', 202), undefined);
+    const tombstone = await driver.read('exportOutbox', mapped.value.logicalId);
+    assert.equal(tombstone.operation, 'delete');
+    assert.equal(tombstone.bookmarkId, 'bm-mapped');
+    assert.equal(tombstone.tombstone.title, 'Mapped');
+    assert.equal(tombstone.tombstone.url, 'https://mapped.test');
+    assert.equal(tombstone.tombstone.parentBookmarkId, 'bm-folder');
+    assert.equal(tombstone.revision, mapped.value.revision + 1);
+    assert.equal(await driver.read('exportOutbox', unmapped.value.logicalId), undefined, 'unmapped pending upsert removed');
+    const others = await driver.read('exportOutbox', other.value.logicalId);
+    assert.equal(others.seq, 52);
+    assert.equal(others.operation, 'upsert');
+    assert.equal((await driver.readAll('nodes')).some(node => node.sessionId === s1.sessionId), false);
+    assert.equal((await repo.getNode(other.value.logicalId)).title, 'Other');
+    const otherLive = await driver.read('liveLinks', 203);
+    assert.equal(otherLive.logicalId, other.value.logicalId);
+    assert.equal(otherLive.sessionId, s2.sessionId);
+});
+
+test('materialization-stage failure rejects materialized while durable recovery replays the committed journal row', async () => {
+    const { repo, driver } = await createHarness({ createUuid: createUuidFactory('matfail') });
+    const session = await createSessionAndFlush(repo, 'MaterializeFail');
+    const tab = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://before.test', title: 'Before' });
+    await tab.materialized;
+    await flush(repo);
+    driver.failNextTransaction('injected materialization failure', info => info.mode === 'readwrite'
+        && info.storeNames.includes('nodes')
+        && info.storeNames.includes('exportOutbox')
+        && info.operations.some(operation => operation.store === 'nodes' && operation.op === 'put'));
+    const receipt = await repo.updateTabMetadata(tab.value.logicalId, { title: 'After mat failure', url: 'https://after-mat-failure.test' });
+    // Documented behavior: the journal row committed, so durable resolves while materialized rejects after the repository
+    // replays retained durable journal rows through a fresh pipeline during failure recovery.
+    await receipt.durable;
+    await assert.rejects(receipt.materialized, /injected materialization failure/);
+    const committedNode = await driver.read('nodes', tab.value.logicalId);
+    assert.equal(committedNode.title, 'After mat failure');
+    assert.equal(committedNode.url, 'https://after-mat-failure.test');
+    const committedOutbox = await driver.read('exportOutbox', tab.value.logicalId);
+    assert.equal(committedOutbox.dirtyContent, true);
+    assert.equal(committedOutbox.revision, committedNode.revision);
+    assert.equal((await driver.readAll('opJournal')).length, 0, 'recovery replay deleted the durable journal row atomically');
+    assert.equal((await repo.getNode(tab.value.logicalId)).title, 'After mat failure');
+});
+
+test('importBookmarkPlan clears stale reused-bookmark delete tombstones with one outbox readAll and preserves other sessions', async () => {
+    const { repo, driver } = await createHarness({ createUuid: createUuidFactory('stale-import') });
+    const subtree = {
+        id: 'import-root-folder',
+        title: 'Imported',
+        children: [
+            { id: 'bm-reused', title: 'Reused tab', url: 'https://reused.test' },
+            { id: 'bm-second', title: 'Second tab', url: 'https://second.test' }
+        ]
+    };
+    const plan = buildSessionImportPlan(subtree, { createUuid: createUuidFactory('imported') });
+    const first = await repo.importBookmarkPlan(plan);
+    assert.equal(first.nodeCount, 2);
+    const importedLogicalId = plan.tabNodes[0].logicalId;
+    await driver.runTransaction(['exportOutbox'], 'readwrite', tx => {
+        // Stale tombstone from an already deleted logical node still references the bookmark ID reused by this import.
+        tx.put('exportOutbox', {
+            logicalId: 'old-deleted-marker', seq: 10, operation: 'delete', nodeKind: 'tab', bookmarkId: 'bm-reused',
+            dirtyContent: false, dirtyPosition: false, dirtyGroupMeta: false, anchorLogicalId: null, positionRelation: null,
+            tombstone: { title: 'Reused tab', url: 'https://reused.test', parentBookmarkId: 'old-folder' }, revision: 4
+        });
+        // Row belonging to the replaced session's previous logical node must also be removed.
+        tx.put('exportOutbox', {
+            logicalId: importedLogicalId, seq: 11, operation: 'upsert', nodeKind: 'tab', bookmarkId: 'bm-reused',
+            dirtyContent: true, dirtyPosition: false, dirtyGroupMeta: false, anchorLogicalId: null, positionRelation: null,
+            tombstone: null, revision: 1
+        });
+        // Unrelated session row must survive.
+        tx.put('exportOutbox', {
+            logicalId: 'other-session-node', seq: 12, operation: 'delete', nodeKind: 'tab', bookmarkId: 'bm-other',
+            dirtyContent: false, dirtyPosition: false, dirtyGroupMeta: false, anchorLogicalId: null, positionRelation: null,
+            tombstone: { title: 'Other', url: 'https://other.test', parentBookmarkId: 'other-folder' }, revision: 2
+        });
+    });
+    const originalRead = driver.read.bind(driver);
+    const originalReadAll = driver.readAll.bind(driver);
+    let outboxPerKeyReads = 0;
+    let outboxReadAllCalls = 0;
+    driver.read = async (storeName, key) => {
+        if (storeName === 'exportOutbox') outboxPerKeyReads += 1;
+        return originalRead(storeName, key);
+    };
+    driver.readAll = async storeName => {
+        if (storeName === 'exportOutbox') outboxReadAllCalls += 1;
+        return originalReadAll(storeName);
+    };
+    const second = await repo.importBookmarkPlan(plan);
+    driver.read = originalRead;
+    driver.readAll = originalReadAll;
+    assert.equal(second.sessionId, first.sessionId);
+    assert.equal(outboxPerKeyReads, 0, 'import performs no unbounded per-node outbox reads');
+    assert.ok(outboxReadAllCalls <= 2, `import uses one cleanup readAll plus final reload readAll, got ${outboxReadAllCalls}`);
+    assert.equal(await driver.read('exportOutbox', 'old-deleted-marker'), undefined, 'stale reused-bookmark tombstone cleared inside import fence');
+    assert.equal(await driver.read('exportOutbox', importedLogicalId), undefined, 'replaced session outbox row cleared');
+    const preserved = await driver.read('exportOutbox', 'other-session-node');
+    assert.ok(preserved, 'unrelated session outbox row preserved');
+    assert.equal(preserved.seq, 12);
+    const storedNodes = await driver.getAllByIndex('nodes', 'bySessionId', second.sessionId);
+    assert.equal(storedNodes.length, 2);
+});
+
+test('commitLiveMetadataCheckpoint writes one strict journal row; durable precedes materialized and unmountPending appears only after materialization; clearUnmountPending clears it', async () => {
+    const { repo, driver, pipeline } = await createHarness({ createUuid: createUuidFactory('checkpoint') });
+    const session = await createSessionAndFlush(repo, 'Checkpoint');
+    const tab = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://before.test', title: 'Before' });
+    await tab.materialized;
+    await flush(repo);
+    const attach = await repo.attachLive({ id: 700, windowId: 1, groupId: -1, url: 'https://before.test', title: 'Before', index: 0 }, tab.value.logicalId);
+    await attach.materialized;
+    assert.equal(repo.supportsStrictUnmountCheckpoint, true);
+    await driver.runTransaction(['exportOutbox'], 'readwrite', tx => {
+        tx.put('exportOutbox', {
+            logicalId: tab.value.logicalId, seq: 5, operation: 'upsert', nodeKind: 'tab', bookmarkId: 'bm-checkpoint',
+            dirtyContent: false, dirtyPosition: true, dirtyGroupMeta: false, anchorLogicalId: null, positionRelation: null,
+            tombstone: null, revision: tab.value.revision
+        });
+    });
+    const calls = [];
+    const originalEnqueue = pipeline.enqueueWrites.bind(pipeline);
+    pipeline.enqueueWrites = (writes, options) => {
+        const receipt = originalEnqueue(writes, options);
+        calls.push({ writes, options, seq: receipt.seq });
+        return receipt;
+    };
+    const gate = armTransactionGate(driver, info => info.mode === 'readwrite' && info.storeNames.includes('nodes') && info.storeNames.includes('exportOutbox'));
+    const checkpointTransactionStart = driver.transactionLog.length;
+    let durableResolved = false;
+    let materializedResolved = false;
+    const receipt = await repo.commitLiveMetadataCheckpoint([{ nativeTabId: 700, logicalId: tab.value.logicalId }], {
+        url: 'https://checkpoint.test/',
+        title: 'Checkpoint'
+    });
+    receipt.durable.then(() => { durableResolved = true; });
+    receipt.materialized.then(() => { materializedResolved = true; });
+    await receipt.durable;
+    await gate.entered;
+    await flushMicrotasks();
+    assert.equal(durableResolved, true, 'strict journal durable barrier resolves while materialization is blocked');
+    assert.equal(materializedResolved, false, 'materialized waits for the blocked materialization transaction');
+    assert.equal(calls.length, 1, 'checkpoint submits all writes through exactly one enqueueWrites call');
+    assert.equal(calls[0].options.strict, true, 'checkpoint journal request is strict');
+    const stores = new Set(calls[0].writes.map(write => write.store));
+    assert.deepEqual([...stores].sort(), ['exportOutbox', 'liveLinks', 'meta', 'nodes']);
+    const checkpointTransactions = driver.transactionLog.slice(checkpointTransactionStart);
+    const journalEntry = checkpointTransactions.find(info => info.storeNames.includes('opJournal') && info.operations.some(operation => operation.store === 'opJournal' && operation.op === 'put'));
+    assert.ok(journalEntry, 'checkpoint journal transaction recorded');
+    assert.equal(journalEntry.durability, 'strict');
+    // Journal-only progress: committed domain/live rows are still old while materialization is blocked.
+    assert.equal((await driver.read('nodes', tab.value.logicalId)).url, 'https://before.test');
+    assert.equal((await driver.read('liveLinks', 700)).unmountPending, false, 'unmountPending only becomes true after materialization');
+    gate.release();
+    gate.clear();
+    await receipt.materialized;
+    await flushMicrotasks();
+    assert.equal(materializedResolved, true);
+    const nodeAfter = await repo.getNode(tab.value.logicalId);
+    assert.equal(nodeAfter.url, 'https://checkpoint.test/');
+    assert.equal(nodeAfter.title, 'Checkpoint');
+    assert.equal(nodeAfter.revision, tab.value.revision + 1);
+    const linkRow = await driver.read('liveLinks', 700);
+    assert.equal(linkRow.unmountPending, true);
+    assert.equal(linkRow.lastKnownUrl, 'https://checkpoint.test/');
+    assert.equal(linkRow.lastKnownTitle, 'Checkpoint');
+    assert.equal(linkRow.lastPersistedUrl, 'https://checkpoint.test/');
+    assert.equal(linkRow.lastPersistedTitle, 'Checkpoint');
+    assert.equal(linkRow.windowId, 1);
+    assert.equal(linkRow.sessionId, session.sessionId);
+    assert.equal(linkRow.logicalId, tab.value.logicalId);
+    const outbox = await driver.read('exportOutbox', tab.value.logicalId);
+    assert.equal(outbox.operation, 'upsert');
+    assert.equal(outbox.dirtyContent, true);
+    assert.equal(outbox.dirtyPosition, true, 'position flag preserved by merge');
+    assert.equal(outbox.dirtyGroupMeta, false);
+    assert.equal(outbox.bookmarkId, 'bm-checkpoint');
+    assert.equal(outbox.revision, nodeAfter.revision);
+    assert.equal((await driver.readAll('opJournal')).length, 0);
+    // clearUnmountPending clears existing rows and returns a materialized normal receipt, or a seq 0 no-op when nothing changes.
+    const cleared = await repo.clearUnmountPending([700, 999]);
+    await cleared.materialized;
+    assert.ok(cleared.seq > 0);
+    assert.deepEqual(cleared.value, [700]);
+    assert.equal((await driver.read('liveLinks', 700)).unmountPending, false);
+    assert.equal(await driver.read('liveLinks', 999), undefined);
+    const noop = await repo.clearUnmountPending([700, 999]);
+    await noop.materialized;
+    assert.equal(noop.seq, 0, 'clearing already-clear/missing rows is a no-op receipt');
+    pipeline.enqueueWrites = originalEnqueue;
+});
+
+test('commitLiveMetadataCheckpoint journal failure rejects durable/materialized and recovers repository caches without losing unmount safety', async () => {
+    const { repo, driver } = await createHarness({ createUuid: createUuidFactory('checkpoint-fail') });
+    const session = await createSessionAndFlush(repo, 'CheckpointFail');
+    const tab = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://before.test', title: 'Before' });
+    await tab.materialized;
+    await flush(repo);
+    const attach = await repo.attachLive({ id: 701, windowId: 1, groupId: -1, url: 'https://before.test', title: 'Before', index: 0 }, tab.value.logicalId);
+    await attach.materialized;
+    driver.failNextTransaction('strict checkpoint journal failure', info => info.mode === 'readwrite'
+        && info.storeNames.includes('opJournal')
+        && info.operations.some(operation => operation.store === 'opJournal' && operation.op === 'put'));
+    const receipt = await repo.commitLiveMetadataCheckpoint([{ nativeTabId: 701, logicalId: tab.value.logicalId }], {
+        url: 'https://failed-checkpoint.test/',
+        title: 'Failed checkpoint'
+    });
+    const [durableResult, materializedResult] = await Promise.allSettled([receipt.durable, receipt.materialized]);
+    assert.equal(durableResult.status, 'rejected');
+    assert.match(String(durableResult.reason?.message ?? durableResult.reason), /strict checkpoint journal failure/);
+    assert.equal(materializedResult.status, 'rejected');
+    const recoveredNode = await repo.getNode(tab.value.logicalId);
+    assert.equal(recoveredNode.url, 'https://before.test', 'failed strict checkpoint never advances the node');
+    assert.equal(recoveredNode.title, 'Before');
+    const liveRow = await driver.read('liveLinks', 701);
+    assert.equal(liveRow.unmountPending, false, 'failed checkpoint never leaves unmountPending true');
+    assert.equal(liveRow.lastKnownUrl, 'https://before.test');
+    assert.equal(liveRow.lastPersistedUrl, 'https://before.test');
+    assert.equal((await driver.readAll('opJournal')).length, 0, 'failed journal transaction leaves no partial journal row');
+});
+
+test('updateTabMetadata supports optional strict and unmountPending options while staying backward-compatible with two-argument callers', async () => {
+    const { repo, driver, pipeline } = await createHarness({ createUuid: createUuidFactory('metadata-options') });
+    const session = await createSessionAndFlush(repo, 'MetadataOptions');
+    const tab = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://before.test', title: 'Before' });
+    await tab.materialized;
+    await flush(repo);
+    const attach = await repo.attachLive({ id: 710, windowId: 1, groupId: -1, url: 'https://before.test', title: 'Before', index: 0 }, tab.value.logicalId);
+    await attach.materialized;
+    const calls = [];
+    const originalEnqueue = pipeline.enqueueWrites.bind(pipeline);
+    pipeline.enqueueWrites = (writes, options) => {
+        const receipt = originalEnqueue(writes, options);
+        calls.push({ writes, options });
+        return receipt;
+    };
+    const strictReceipt = await repo.updateTabMetadata(tab.value.logicalId, {
+        url: 'https://strict-options.test/',
+        title: 'Strict options'
+    }, { strict: true, unmountPending: true });
+    await strictReceipt.materialized;
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options.strict, true);
+    const linkAfterStrict = await driver.read('liveLinks', 710);
+    assert.equal(linkAfterStrict.unmountPending, true);
+    assert.equal(linkAfterStrict.lastKnownUrl, 'https://strict-options.test/');
+    assert.equal(linkAfterStrict.lastPersistedUrl, 'https://strict-options.test/');
+    const cleared = await repo.clearUnmountPending([710]);
+    await cleared.materialized;
+    assert.equal((await driver.read('liveLinks', 710)).unmountPending, false);
+    // Unchanged content with unmountPending requested still emits a strict liveLinks checkpoint write.
+    calls.length = 0;
+    const unchangedPending = await repo.updateTabMetadata(tab.value.logicalId, {
+        url: 'https://strict-options.test/',
+        title: 'Strict options'
+    }, { strict: true, unmountPending: true });
+    await unchangedPending.materialized;
+    assert.equal(calls.length, 1, 'unchanged content with unmountPending still writes a strict journal row');
+    assert.equal(calls[0].options.strict, true);
+    assert.equal((await driver.read('liveLinks', 710)).unmountPending, true);
+    // Backward-compatible two-argument callers never receive a forced strict option.
+    calls.length = 0;
+    const normalReceipt = await repo.updateTabMetadata(tab.value.logicalId, { url: 'https://normal.test/', title: 'Normal' });
+    await normalReceipt.materialized;
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options, undefined, 'non-strict metadata writes keep prior enqueueWrites call shape');
+    assert.equal((await repo.getNode(tab.value.logicalId)).title, 'Normal');
+    assert.equal((await driver.read('liveLinks', 710)).lastPersistedUrl, 'https://normal.test/');
+    pipeline.enqueueWrites = originalEnqueue;
+});
+
+test('attachLive refreshes windowId and sessionId on an existing liveLinks row and cross-session moveNodes keeps live session consistent', async () => {
+    const { repo, driver } = await createHarness({ createUuid: createUuidFactory('attach-refresh') });
+    const s1 = await createSessionAndFlush(repo, 'WindowOne');
+    const s2 = await createSessionAndFlush(repo, 'WindowTwo');
+    const tabA = await repo.createTab({ sessionId: s1.sessionId, containerId: s1.sessionId, url: 'https://a.test', title: 'A' });
+    await tabA.materialized;
+    const tabB = await repo.createTab({ sessionId: s2.sessionId, containerId: s2.sessionId, url: 'https://b.test', title: 'B' });
+    await tabB.materialized;
+    const firstAttach = await repo.attachLive({ id: 720, windowId: 1, groupId: -1, url: 'https://a.test', title: 'A', index: 0 }, tabA.value.logicalId);
+    await firstAttach.materialized;
+    let row = await driver.read('liveLinks', 720);
+    assert.equal(row.windowId, 1);
+    assert.equal(row.sessionId, s1.sessionId);
+    assert.equal(row.logicalId, tabA.value.logicalId);
+    // Re-attaching the SAME nativeTabId to a logical tab in another session/window refreshes both fields on the existing row.
+    const crossWindowAttach = await repo.attachLive({ id: 720, windowId: 2, groupId: -1, url: 'https://b.test', title: 'B', index: 0 }, tabB.value.logicalId);
+    await crossWindowAttach.materialized;
+    row = await driver.read('liveLinks', 720);
+    assert.equal(row.windowId, 2, 'existing liveLinks row windowId updated');
+    assert.equal(row.sessionId, s2.sessionId, 'existing liveLinks row sessionId updated to target node session');
+    assert.equal(row.logicalId, tabB.value.logicalId);
+    assert.equal(row.lastKnownUrl, 'https://b.test');
+    assert.equal(row.unmountPending, false);
+    assert.equal((await repo.getLiveLinksForLogical(tabA.value.logicalId)).length, 0);
+    assert.equal((await repo.getLiveLinksForLogical(tabB.value.logicalId)).map(link => link.nativeTabId).join(','), '720');
+    // Cross-session moveNodes carries liveLinks sessionId with the moved tab while retaining its native windowId.
+    const moveB = await repo.moveNodes([tabB.value.logicalId], s1.sessionId, { endOfContainer: true });
+    await moveB.materialized;
+    row = await driver.read('liveLinks', 720);
+    assert.equal(row.sessionId, s1.sessionId, 'liveLinks sessionId follows cross-session moveNodes');
+    assert.equal(row.windowId, 2, 'windowId is preserved by logical move');
+    assert.equal((await repo.getNode(tabB.value.logicalId)).sessionId, s1.sessionId);
+    // Subsequent attachLive refresh still succeeds after the move.
+    const refreshAttach = await repo.attachLive({ id: 720, windowId: 3, groupId: -1, url: 'https://refreshed.test', title: 'Refreshed', index: 0 }, tabB.value.logicalId);
+    await refreshAttach.materialized;
+    row = await driver.read('liveLinks', 720);
+    assert.equal(row.windowId, 3);
+    assert.equal(row.sessionId, s1.sessionId);
+    assert.equal(row.lastKnownUrl, 'https://refreshed.test');
+    // Moving another attached tab across sessions likewise updates its live row sessionId.
+    const attachA = await repo.attachLive({ id: 721, windowId: 1, groupId: -1, url: 'https://a.test', title: 'A', index: 0 }, tabA.value.logicalId);
+    await attachA.materialized;
+    const moveA = await repo.moveNodes([tabA.value.logicalId], s2.sessionId, { endOfContainer: true });
+    await moveA.materialized;
+    const rowA = await driver.read('liveLinks', 721);
+    assert.equal(rowA.sessionId, s2.sessionId);
+    assert.equal(rowA.windowId, 1);
+});

@@ -229,6 +229,11 @@ export class LogicalRepository {
         return this.#pipeline;
     }
 
+    /** Capability flag consumed by LiveTabSync to select the strict journal-first unmount checkpoint path. */
+    get supportsStrictUnmountCheckpoint() {
+        return true;
+    }
+
     /** Small dynamic read-only nativeTabId -> logicalId Map view used by live placement; size scales with M live tabs. */
     get liveByNativeTabId() {
         return this.#liveByNativeTabIdView;
@@ -1100,7 +1105,7 @@ export class LogicalRepository {
      * Enqueues a plan's precomputed write set, splitting large plans into synchronous consecutive chunks of at most MAX_WRITE_SET_CHUNK_SIZE writes.
      * All chunks are enqueued in one synchronous loop so their journal sequences stay ordered and the pipeline may group-commit/materialize them together.
      */
-    async #commitPlan(plan, { value = undefined, strict = false } = {}) {
+    async #commitPlan(plan, { value = undefined, strict = false, singleBatch = false } = {}) {
         const writes = this.#finalizeWriteSet(plan);
         if (writes.length === 0) return makeNoopReceipt(value);
         const rawReceipts = [];
@@ -1111,7 +1116,8 @@ export class LogicalRepository {
                 : this.#pipeline.enqueueWrites(chunk);
         };
         try {
-            if (writes.length <= MAX_WRITE_SET_CHUNK_SIZE) {
+            if (singleBatch || writes.length <= MAX_WRITE_SET_CHUNK_SIZE) {
+                // singleBatch is used by the unmount checkpoint so every write lands in ONE atomic strict journal row.
                 rawReceipts.push(enqueue(writes));
             } else {
                 for (let offset = 0; offset < writes.length; offset += MAX_WRITE_SET_CHUNK_SIZE) {
@@ -2077,11 +2083,14 @@ export class LogicalRepository {
         });
     }
 
-    async updateTabMetadata(logicalId, { url, title, favIconUrl = undefined } = {}) {
+    async updateTabMetadata(logicalId, { url, title, favIconUrl = undefined } = {}, options = {}) {
         assertNonEmptyString(logicalId, 'logicalId');
         if (url !== undefined) assertString(url, 'url');
         if (title !== undefined) assertString(title, 'title');
         if (favIconUrl !== undefined && favIconUrl !== null) assertString(favIconUrl, 'favIconUrl');
+        if (!isRecordObject(options)) throw new TypeError('updateTabMetadata options must be an object');
+        const strict = Boolean(options.strict);
+        const unmountPending = Boolean(options.unmountPending);
         return this.#withMutationLock(async () => {
             const plan = this.#newPlan();
             await this.#ensureStoreConsistent();
@@ -2092,22 +2101,26 @@ export class LogicalRepository {
             const newFavIconUrl = favIconUrl === undefined ? current.favIconUrl : favIconUrl;
             const contentChanged = newUrl !== current.url || newTitle !== current.title;
             const favChanged = newFavIconUrl !== current.favIconUrl;
-            if (!contentChanged && !favChanged) return makeNoopReceipt(current);
-            const updated = clone(current);
-            if (url !== undefined) updated.url = url;
-            if (title !== undefined) updated.title = title;
-            if (favIconUrl !== undefined) {
-                if (favIconUrl === null) delete updated.favIconUrl;
-                else updated.favIconUrl = favIconUrl;
-            }
-            updated.revision = current.revision + 1;
-            updated.updatedAt = this.#clock();
-            plan.nodeChanges.set(logicalId, updated);
-            if (contentChanged) {
-                await this.#mergeOutboxUpsert(plan, updated, { dirtyContent: true });
-            } else {
-                // Favicon-only changes revise the logical node but do not dirty bookmark content.
-                await this.#mergeExternalOutboxTouch(plan, updated);
+            // With unmountPending requested even unchanged content still needs a strict liveLinks checkpoint write set.
+            if (!contentChanged && !favChanged && !unmountPending) return makeNoopReceipt(current);
+            let updated = current;
+            if (contentChanged || favChanged) {
+                updated = clone(current);
+                if (url !== undefined) updated.url = url;
+                if (title !== undefined) updated.title = title;
+                if (favIconUrl !== undefined) {
+                    if (favIconUrl === null) delete updated.favIconUrl;
+                    else updated.favIconUrl = favIconUrl;
+                }
+                updated.revision = current.revision + 1;
+                updated.updatedAt = this.#clock();
+                plan.nodeChanges.set(logicalId, updated);
+                if (contentChanged) {
+                    await this.#mergeOutboxUpsert(plan, updated, { dirtyContent: true });
+                } else {
+                    // Favicon-only changes revise the logical node but do not dirty bookmark content.
+                    await this.#mergeExternalOutboxTouch(plan, updated);
+                }
             }
             const nativeIds = this.#liveLogicalToNatives.get(logicalId);
             if (nativeIds) {
@@ -2115,14 +2128,124 @@ export class LogicalRepository {
                     const currentLink = await this.#getPlanLive(plan, nativeTabId);
                     if (!currentLink) continue;
                     const updatedLink = clone(currentLink);
+                    if (unmountPending) {
+                        updatedLink.lastKnownUrl = updated.url ?? '';
+                        updatedLink.lastKnownTitle = updated.title ?? '';
+                        updatedLink.unmountPending = true;
+                    }
                     updatedLink.lastPersistedUrl = updated.url ?? '';
                     updatedLink.lastPersistedTitle = updated.title ?? '';
                     updatedLink.updatedAt = this.#clock();
                     plan.liveChanges.set(nativeTabId, updatedLink);
                 }
             }
-            this.#planNodeEvent(plan, 'node-upsert', logicalId);
-            return this.#commitPlan(plan, { value: updated });
+            if (contentChanged || favChanged) this.#planNodeEvent(plan, 'node-upsert', logicalId);
+            return this.#commitPlan(plan, { value: updated, strict, singleBatch: strict && unmountPending });
+        });
+    }
+
+    /**
+     * Strict journal-first unmount checkpoint for one logical tab and its liveLinks rows.
+     * Runs the normal serialized planning lock and submits ONE strict journal write set containing the updated node
+     * content, merged dirtyContent outbox row (preserving position/group flags), and each linked liveLinks row with
+     * lastKnown/lastPersisted content plus unmountPending:true. Callers await receipt.durable before closing native tabs.
+     */
+    async commitLiveMetadataCheckpoint(links, { url, title } = {}) {
+        if (!Array.isArray(links)) throw new TypeError('links must be an array');
+        if (url !== undefined) assertString(url, 'url');
+        if (title !== undefined) assertString(title, 'title');
+        const inputs = [];
+        const seenNativeIds = new Set();
+        for (const entry of links) {
+            if (!isRecordObject(entry)) throw new TypeError('Each live link must be an object');
+            const nativeTabId = entry.nativeTabId ?? entry.id;
+            assertSafeInteger(nativeTabId, 'links[].nativeTabId');
+            if (entry.logicalId !== undefined && entry.logicalId !== null) assertNonEmptyString(entry.logicalId, 'links[].logicalId');
+            if (seenNativeIds.has(nativeTabId)) continue;
+            seenNativeIds.add(nativeTabId);
+            inputs.push({ nativeTabId, logicalIdHint: entry.logicalId ?? null });
+        }
+        if (inputs.length === 0) return makeNoopReceipt(null);
+        return this.#withMutationLock(async () => {
+            const plan = this.#newPlan();
+            await this.#ensureStoreConsistent();
+            const resolved = [];
+            let logicalId = null;
+            for (const input of inputs) {
+                const currentRow = await this.#getPlanLive(plan, input.nativeTabId);
+                let rowLogicalId = input.logicalIdHint;
+                if (currentRow) {
+                    if (rowLogicalId && currentRow.logicalId !== rowLogicalId) {
+                        throw new Error(`Live link ${input.nativeTabId} belongs to logical ${currentRow.logicalId}, not ${rowLogicalId}`);
+                    }
+                    rowLogicalId = currentRow.logicalId;
+                } else if (!rowLogicalId) {
+                    // A descriptor for an already-detached native tab contributes no liveLinks write.
+                    continue;
+                }
+                if (logicalId === null) logicalId = rowLogicalId;
+                else if (rowLogicalId !== logicalId) {
+                    throw new RangeError('commitLiveMetadataCheckpoint links must all belong to one logicalId');
+                }
+                if (currentRow) resolved.push({ nativeTabId: input.nativeTabId, row: currentRow });
+            }
+            if (logicalId === null) return makeNoopReceipt(null);
+            const current = await this.#getPlanNode(plan, logicalId);
+            if (!current || current.kind !== 'tab') throw new Error(`Tab node not found: ${logicalId}`);
+            const newUrl = url !== undefined ? url : current.url;
+            const newTitle = title !== undefined ? title : current.title;
+            const now = this.#clock();
+            let updatedNode = current;
+            if (newUrl !== current.url || newTitle !== current.title) {
+                updatedNode = clone(current);
+                updatedNode.url = newUrl;
+                updatedNode.title = newTitle;
+                updatedNode.revision = current.revision + 1;
+                updatedNode.updatedAt = now;
+                plan.nodeChanges.set(logicalId, updatedNode);
+                await this.#mergeOutboxUpsert(plan, updatedNode, { dirtyContent: true });
+                this.#planNodeEvent(plan, 'node-upsert', logicalId);
+            }
+            for (const { nativeTabId, row } of resolved) {
+                const updatedLink = clone(row);
+                updatedLink.sessionId = updatedNode.sessionId ?? updatedLink.sessionId;
+                updatedLink.lastKnownUrl = newUrl ?? '';
+                updatedLink.lastKnownTitle = newTitle ?? '';
+                updatedLink.lastPersistedUrl = newUrl ?? '';
+                updatedLink.lastPersistedTitle = newTitle ?? '';
+                updatedLink.unmountPending = true;
+                updatedLink.updatedAt = now;
+                plan.liveChanges.set(nativeTabId, updatedLink);
+            }
+            if (plan.nodeChanges.size === 0 && plan.outboxChanges.size === 0 && plan.liveChanges.size === 0) {
+                return makeNoopReceipt(updatedNode);
+            }
+            return this.#commitPlan(plan, { value: updatedNode, strict: true, singleBatch: true });
+        });
+    }
+
+    /** Clears unmountPending on existing liveLinks rows after native closure is confirmed; no-op when none exist/change. */
+    async clearUnmountPending(nativeTabIds) {
+        if (!Array.isArray(nativeTabIds)) throw new TypeError('nativeTabIds must be an array');
+        for (const nativeTabId of nativeTabIds) assertSafeInteger(nativeTabId, 'nativeTabIds[]');
+        return this.#withMutationLock(async () => {
+            const plan = this.#newPlan();
+            await this.#ensureStoreConsistent();
+            const cleared = [];
+            const seen = new Set();
+            for (const nativeTabId of nativeTabIds) {
+                if (seen.has(nativeTabId)) continue;
+                seen.add(nativeTabId);
+                const current = await this.#getPlanLive(plan, nativeTabId);
+                if (!current || current.unmountPending === false) continue;
+                const updated = clone(current);
+                updated.unmountPending = false;
+                updated.updatedAt = this.#clock();
+                plan.liveChanges.set(nativeTabId, updated);
+                cleared.push(nativeTabId);
+            }
+            if (plan.liveChanges.size === 0) return makeNoopReceipt([]);
+            return this.#commitPlan(plan, { value: cleared });
         });
     }
 
@@ -2177,6 +2300,8 @@ export class LogicalRepository {
             const node = await this.#getPlanNode(plan, logicalId);
             if (!node) throw new Error(`Logical node not found: ${logicalId}`);
             const existing = await this.#getPlanLive(plan, snapshot.nativeTabId);
+            // Always construct the full row for both new and existing nativeTabId attachments so a cross-window move
+            // refreshes windowId and the target logical node's current sessionId on the existing liveLinks record too.
             const link = {
                 nativeTabId: snapshot.nativeTabId,
                 logicalId,
@@ -2466,12 +2591,15 @@ export class LogicalRepository {
             if (!session && nodes.length === 0 && liveLinks.length === 0) return null;
             const nodeById = new Map(nodes.map(node => [node.logicalId, node]));
             const liveLogicalIds = new Set(liveLinks.map(link => link.logicalId));
+            // Build the first-link lookup once (O(L)) instead of scanning liveLinks inside the loop over live logical IDs (O(L^2)).
+            const liveLinkByLogicalId = new Map();
             for (const link of liveLinks) {
                 plan.liveChanges.set(link.nativeTabId, null);
+                if (!liveLinkByLogicalId.has(link.logicalId)) liveLinkByLogicalId.set(link.logicalId, link);
             }
             for (const logicalId of liveLogicalIds) {
                 const node = nodeById.get(logicalId) ?? await this.#getPlanNode(plan, logicalId);
-                const link = liveLinks.find(candidate => candidate.logicalId === logicalId);
+                const link = liveLinkByLogicalId.get(logicalId);
                 this.#recordLiveEvent(plan, logicalId, {
                     sessionId: node?.sessionId ?? link?.sessionId ?? sessionId,
                     revision: node?.revision ?? 0
@@ -2879,11 +3007,27 @@ export class LogicalRepository {
             previousNodes = await this.#store.getAllByIndex('nodes', 'bySessionId', sessionId);
             previousLiveLinks = await this.#store.getAllByIndex('liveLinks', 'bySessionId', sessionId);
             replacedLogicalIds = previousNodes.map(node => node.logicalId);
-            const oldOutboxKeys = (await Promise.all(replacedLogicalIds.map(async logicalId => (
-                (await this.#store.read('exportOutbox', logicalId)) ? logicalId : null
-            )))).filter(Boolean);
-            // Remove old outbox rows first: if a later cleanup batch fails after some nodes were deleted, a retry cannot rediscover those nodes' outbox keys from bySessionId and stale rows would resurrect.
-            await this.#deleteKeysInBatches('exportOutbox', oldOutboxKeys);
+            const replacedLogicalIdSet = new Set(replacedLogicalIds);
+            const importedBookmarkIds = new Set(
+                [plan.sessionPlan?.bookmarkContainerId, ...plan.links.map(link => link?.bookmarkId)].filter(Boolean)
+            );
+            // One bounded readAll of the (small) outbox replaces an unbounded per-node Promise.all read fan-out:
+            // remove every row belonging to replaced session nodes plus any stale operation:'delete' tombstone whose
+            // bookmarkId is reused by this import (C-INT defense so fresh bookmarks are never deleted later).
+            const allOutboxRows = await this.#store.readAll('exportOutbox');
+            const staleOutboxKeys = [];
+            const seenOutboxKeys = new Set();
+            for (const row of allOutboxRows) {
+                if (!row || seenOutboxKeys.has(row.logicalId)) continue;
+                const belongsToReplacedSession = replacedLogicalIdSet.has(row.logicalId);
+                const isStaleReusedBookmarkTombstone = row.operation === 'delete'
+                    && row.bookmarkId != null && importedBookmarkIds.has(row.bookmarkId);
+                if (!belongsToReplacedSession && !isStaleReusedBookmarkTombstone) continue;
+                seenOutboxKeys.add(row.logicalId);
+                staleOutboxKeys.push(row.logicalId);
+            }
+            // Remove old/stale outbox rows first: if a later cleanup batch fails after some nodes were deleted, a retry cannot rediscover those nodes' outbox keys from bySessionId and stale rows would resurrect.
+            await this.#deleteKeysInBatches('exportOutbox', staleOutboxKeys);
             await this.#store.runTransaction(['sessions'], 'readwrite', tx => {
                 tx.delete('sessions', sessionId);
             });

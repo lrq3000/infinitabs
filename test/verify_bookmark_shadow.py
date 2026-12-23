@@ -817,7 +817,7 @@ async () => {
             await freshCoordinator.init();
             resetCounts();
             await freshCoordinator.flushNow();
-            check('flush immediately after import performs zero bookmark API calls', totalCalls() === 0, counts);
+            check('flush immediately after import performs zero bookmark writes (only per-session mirror get checks are allowed)', writeCalls() === 0, counts);
             await freshCoordinator.dispose();
             evidence.importBack = imported;
         });

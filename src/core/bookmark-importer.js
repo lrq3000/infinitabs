@@ -436,13 +436,28 @@ export class BookmarkImporter {
         }
     }
 
-    /** Captures only the target session's previous shadow mappings and outbox seqs so other sessions stay untouched. */
-    async _collectExistingSessionShadowState(sessionId, folderBookmarkId = null) {
-        const oldSessionNodes = await this._readNodesForSession(sessionId);
+    /**
+     * Captures the target session's previous shadow mappings and outbox seqs so other sessions stay untouched.
+     * For a confirmed takeover, conflictingSessionIds names the session(s) already bound to the target folder, so ALL
+     * of their nested group containers and links are captured too (not just the top folder mapping) and cleaned only
+     * after the domain import succeeds.
+     */
+    async _collectExistingSessionShadowState(sessionId, folderBookmarkId = null, conflictingSessionIds = []) {
+        const affectedSessionIds = new Set([sessionId, ...conflictingSessionIds].filter(Boolean));
+        const oldSessionNodes = [];
+        const seenNodeIds = new Set();
+        for (const affectedSessionId of affectedSessionIds) {
+            const nodes = await this._readNodesForSession(affectedSessionId);
+            for (const node of nodes) {
+                if (!node || seenNodeIds.has(node.logicalId)) continue;
+                seenNodeIds.add(node.logicalId);
+                oldSessionNodes.push(node);
+            }
+        }
         const oldLogicalIds = new Set(oldSessionNodes.map(node => node.logicalId));
         const oldGroupLogicalIds = new Set(oldSessionNodes.filter(node => node.kind === 'group').map(node => node.logicalId));
         const allContainers = await this._shadowStore.readAll('shadowContainers');
-        const oldContainers = allContainers.filter(container => container.containerId === sessionId
+        const oldContainers = allContainers.filter(container => affectedSessionIds.has(container.containerId)
             || oldGroupLogicalIds.has(container.containerId)
             || (folderBookmarkId !== null && container.bookmarkContainerId === folderBookmarkId));
         const oldContainerIds = new Set(oldContainers.map(container => container.containerId));
@@ -459,6 +474,36 @@ export class BookmarkImporter {
             if (oldLogicalIds.has(row.logicalId) && Number.isFinite(row.seq)) outboxSeqByLogicalId.set(row.logicalId, row.seq);
         }
         return { oldLogicalIds, oldContainers, oldContainerIds, oldLinks, outboxSeqByLogicalId };
+    }
+
+    /**
+     * C-INT defense: removes stale operation:'delete' outbox rows whose bookmarkId is contained in the freshly imported
+     * plan's links. Called inside the domain exclusive gate (or pipeline exclusive fence) after a successful import and
+     * before the importer returns, so a flushNow immediately after import can never delete newly re-imported bookmarks.
+     */
+    async _clearStaleDeleteTombstonesForPlan(plan, { batchSize = 200 } = {}) {
+        const reusedBookmarkIds = new Set();
+        if (plan?.sessionPlan?.bookmarkContainerId) reusedBookmarkIds.add(plan.sessionPlan.bookmarkContainerId);
+        for (const link of plan?.links ?? []) {
+            if (link?.bookmarkId) reusedBookmarkIds.add(link.bookmarkId);
+        }
+        const cleanup = async () => {
+            const outboxRows = await this._shadowStore.readAll('exportOutbox');
+            const staleLogicalIds = [];
+            for (const row of outboxRows) {
+                if (!row || row.operation !== 'delete') continue;
+                if (row.bookmarkId && reusedBookmarkIds.has(row.bookmarkId)) staleLogicalIds.push(row.logicalId);
+            }
+            for (let offset = 0; offset < staleLogicalIds.length; offset += batchSize) {
+                const slice = staleLogicalIds.slice(offset, offset + batchSize);
+                await this._shadowStore.runTransaction(['exportOutbox'], 'readwrite', tx => {
+                    for (const logicalId of slice) tx.delete('exportOutbox', logicalId);
+                });
+            }
+            return staleLogicalIds.length;
+        };
+        if (typeof this._domain.runExclusive === 'function') return this._domain.runExclusive(cleanup);
+        return cleanup();
     }
 
     /** Removes stale target-session shadowLinks/shadowContainers and conditionally clears superseded old outbox rows. */
@@ -572,6 +617,9 @@ export class BookmarkImporter {
             if (result && result.sessionId !== undefined && result.sessionId !== plan.sessionPlan.sessionId) {
                 throw new Error(`Domain import returned unexpected sessionId ${result.sessionId}`);
             }
+            // Defense in depth even when the domain implementation did not clear reused-bookmark tombstones inside its
+            // own import fence: clear them before new shadow mappings/flush can observe them.
+            await this._clearStaleDeleteTombstonesForPlan(plan);
             await this._replaceSessionShadowMappings(plan, previousState, { cleanupOutbox: !forceNewSession });
             if (forceNewSession && existingContainer) {
                 // Explicit forceNewSession replaces the old folder binding record; old session nodes remain saved but detached.
@@ -605,18 +653,30 @@ export class BookmarkImporter {
         // Fence pending journal rows before reading target session nodes/links; importBookmarkPlan owns its own pipeline exclusive fence.
         if (typeof this._domain.materializePending === 'function') await this._domain.materializePending();
         const containersBefore = await this._shadowStore.readAll('shadowContainers');
-        const conflictingContainer = containersBefore.find(container => container.bookmarkContainerId === bookmarkFolderId && container.containerId !== sessionId);
+        const conflictingContainers = containersBefore.filter(container => container.bookmarkContainerId === bookmarkFolderId && container.containerId !== sessionId);
+        const conflictingContainer = conflictingContainers[0] ?? null;
         if (conflictingContainer && allowTakeover !== true) {
             const error = new Error(`Bookmark folder ${bookmarkFolderId} is already bound to session ${conflictingContainer.containerId}`);
             error.code = 'BOOKMARK_FOLDER_ALREADY_BOUND';
             throw error;
         }
+        // Resolve every conflicting container (root or nested group) to its owning session so the takeover captures
+        // ALL of that session's group containers and shadow links before domain import replaces its nodes.
+        const conflictingSessionIds = new Set();
+        for (const container of conflictingContainers) {
+            let ownerSessionId = container.containerId;
+            try {
+                const containerNode = await this._shadowStore.read('nodes', container.containerId);
+                if (containerNode?.sessionId) ownerSessionId = containerNode.sessionId;
+            } catch { /* fall back to the container id itself */ }
+            conflictingSessionIds.add(ownerSessionId);
+        }
         // A confirmed takeover must NOT delete the conflicting session's container mapping before the subtree read,
         // plan validation and domain import all succeed. _collectExistingSessionShadowState captures the conflicting
-        // container in previousState (matched by bookmarkFolderId), and _replaceSessionShadowMappings removes it only
-        // while committing the final shadow mapping replacement after importBookmarkPlan succeeds. If getSubTree or
+        // session's containers/links in previousState, and _replaceSessionShadowMappings removes them only while
+        // committing the final shadow mapping replacement after importBookmarkPlan succeeds. If getSubTree or
         // importBookmarkPlan fails, the other session's shadowContainers mapping stays intact and unchanged.
-        const previousState = await this._collectExistingSessionShadowState(sessionId, bookmarkFolderId);
+        const previousState = await this._collectExistingSessionShadowState(sessionId, bookmarkFolderId, [...conflictingSessionIds]);
         const subtree = await this._gateway.getSubTree(bookmarkFolderId);
         let uuidAllocated = false;
         const createUuid = () => {
@@ -639,6 +699,8 @@ export class BookmarkImporter {
         if (result && result.sessionId !== undefined && result.sessionId !== sessionId) {
             throw new Error(`Domain restore returned unexpected sessionId ${result.sessionId}`);
         }
+        // Clear stale delete tombstones referencing reused bookmark IDs before returning from restore.
+        await this._clearStaleDeleteTombstonesForPlan(plan);
         await this._replaceSessionShadowMappings(plan, previousState);
         return {
             sessionId,
