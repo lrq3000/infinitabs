@@ -26,14 +26,33 @@ export class MutationRingBuffer {
     }
 
     /**
-     * Removes at most maxItems entries from the head in one slice and advances the head pointer.
-     * When stopBefore matches an entry, slicing stops before it so a normal journal batch can never span across an exclusive unit boundary.
+     * Removes entries from the head in one slice and advances the head pointer.
+     * Normal ungrouped entries take at most maxItems and stop before an exclusive unit or before an atomic batch group so grouped entries always start their own contiguous slice.
+     * When the head belongs to a batch group, every consecutive entry sharing that group key is returned regardless of maxItems so one plan's interdependent label writes stay in a single journal/materialization transaction.
      */
-    dequeueBatch(maxItems, stopBefore = null) {
+    dequeueBatch(maxItems, stopBefore = null, groupKeyOf = null) {
         if (this.length === 0 || maxItems <= 0) return [];
         let end = this.#head;
-        const limit = Math.min(this.#head + maxItems, this.#buffer.length);
-        while (end < limit && !(stopBefore && stopBefore(this.#buffer[end]))) end += 1;
+        const first = this.#buffer[this.#head];
+        if (stopBefore && stopBefore(first)) return [];
+        const firstGroup = groupKeyOf ? groupKeyOf(first) : null;
+        if (firstGroup !== null && firstGroup !== undefined) {
+            while (end < this.#buffer.length) {
+                const candidate = this.#buffer[end];
+                if (stopBefore && stopBefore(candidate)) break;
+                if (groupKeyOf(candidate) !== firstGroup) break;
+                end += 1;
+            }
+        } else {
+            const limit = Math.min(this.#head + maxItems, this.#buffer.length);
+            while (end < limit) {
+                const candidate = this.#buffer[end];
+                if (stopBefore && stopBefore(candidate)) break;
+                const candidateGroup = groupKeyOf ? groupKeyOf(candidate) : null;
+                if (candidateGroup !== null && candidateGroup !== undefined) break;
+                end += 1;
+            }
+        }
         const batch = this.#buffer.slice(this.#head, end);
         this.#head = end;
         this.#compactIfNeeded();
@@ -284,6 +303,10 @@ export class MutationPipeline {
                 if (!Array.isArray(row.writes)) {
                     throw new Error(`opJournal row at seq ${row.seq} is missing its writes array`);
                 }
+                if (row.batchGroup !== undefined && row.batchGroup !== null
+                    && (typeof row.batchGroup !== 'string' || row.batchGroup.length === 0)) {
+                    throw new Error(`opJournal row at seq ${row.seq} has an invalid batchGroup`);
+                }
                 highestPendingSeq = Math.max(highestPendingSeq, row.seq);
             }
             const metaAllocatedSeq = readSeqValue(allocatedRecord);
@@ -316,14 +339,29 @@ export class MutationPipeline {
         if (pendingRows.length > 0) {
             this.#replaying = true;
             try {
-                for (let offset = 0; offset < pendingRows.length; offset += this.#maxBatchSize) {
-                    const batchRows = pendingRows.slice(offset, offset + this.#maxBatchSize);
+                for (let offset = 0; offset < pendingRows.length;) {
+                    const firstRow = pendingRows[offset];
+                    const group = firstRow.batchGroup ?? null;
+                    let end = offset + 1;
+                    if (group !== null) {
+                        // All rows persisted for one atomic plan group replay in a single transaction even when the group exceeds maxBatchSize, because splitting label permutations would collide on the unique byContainerLabel index.
+                        while (end < pendingRows.length && (pendingRows[end].batchGroup ?? null) === group) end += 1;
+                    } else {
+                        // Legacy or ordinary rows stay in maxBatchSize replay batches and stop before a grouped plan so no group starts mid-batch.
+                        while (end < pendingRows.length
+                            && end - offset < this.#maxBatchSize
+                            && (pendingRows[end].batchGroup ?? null) === null) {
+                            end += 1;
+                        }
+                    }
+                    const batchRows = pendingRows.slice(offset, end);
                     const entries = batchRows.map(row => ({
                         seq: row.seq,
                         writes: prepareWrites(row.writes)
                     }));
                     const materializedThrough = await this.#materializeEntries(entries);
                     this.#lastMaterializedSeq = Math.max(this.#lastMaterializedSeq, materializedThrough);
+                    offset = end;
                 }
             } catch (error) {
                 this.#replaying = false;
@@ -356,6 +394,10 @@ export class MutationPipeline {
         if (options === null || typeof options !== 'object' || Array.isArray(options)) {
             throw new TypeError('enqueueWrites options must be an object');
         }
+        const batchGroup = options.batchGroup ?? null;
+        if (batchGroup !== null && (typeof batchGroup !== 'string' || batchGroup.length === 0)) {
+            throw new TypeError('batchGroup must be a non-empty string when provided');
+        }
         const strict = options.strict === undefined ? this.#strictByDefault : Boolean(options.strict);
         const validatedWrites = prepareWrites(writes);
         const seq = this.#nextSeq;
@@ -366,6 +408,8 @@ export class MutationPipeline {
             seq,
             order: ++this.#nextOrder,
             writes: validatedWrites,
+            // Optional shared group id lets the consumer and replay keep every chunk of one atomic plan in the same materialization transaction.
+            batchGroup,
             strict,
             createdAt: Date.now(),
             durable: createDeferred(),
@@ -502,8 +546,8 @@ export class MutationPipeline {
                         this.#inFlight = [];
                         continue;
                     }
-                    // Normal batches stop at the first exclusive unit so a group journal/materialization transaction never crosses it.
-                    const batch = this.#ring.dequeueBatch(this.#maxBatchSize, entry => entry.exclusive === true);
+                    // Normal batches stop at the first exclusive unit or atomic batch group so one group never mixes with unrelated entries and journal/materialization transactions stay bounded per plan.
+                    const batch = this.#ring.dequeueBatch(this.#maxBatchSize, entry => entry.exclusive === true, entry => entry.batchGroup ?? null);
                     if (batch.length === 0) break;
                     this.#inFlight = batch;
                     await this.#processBatch(batch);
@@ -552,12 +596,17 @@ export class MutationPipeline {
         // Only seqs actually included in this journal transaction may advance the durable watermark; later enqueued-but-unjournaled entries belong to future serial batches.
         const journaledMaxSeq = batch.reduce((maxSeq, entry) => Math.max(maxSeq, entry.seq), 0);
         const durability = batch.some(entry => entry.strict) ? 'strict' : 'default';
-        const journalRows = batch.map(entry => ({
-            seq: entry.seq,
-            kind: 'write-set',
-            writes: entry.writes,
-            createdAt: entry.createdAt
-        }));
+        const journalRows = batch.map(entry => {
+            const row = {
+                seq: entry.seq,
+                kind: 'write-set',
+                writes: entry.writes,
+                createdAt: entry.createdAt
+            };
+            // Ordinary rows keep the historical row shape; atomic plan group rows persist their shared id so crash replay can reconstruct the whole transaction.
+            if (entry.batchGroup !== null && entry.batchGroup !== undefined) row.batchGroup = entry.batchGroup;
+            return row;
+        });
         try {
             await this.#store.runTransaction(['opJournal', 'meta'], 'readwrite', tx => {
                 for (const row of journalRows) tx.put('opJournal', row);

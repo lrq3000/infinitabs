@@ -850,3 +850,196 @@ test('enqueueWrites rejects reserved journal and meta writes plus invalid node l
     assert.equal((await driver.read('meta', 'lastAllocatedSeq')).value, 2);
     await pipeline.close();
 });
+
+test('batchGroup keeps a multi-entry plan in one materialization transaction beyond maxBatchSize', async () => {
+    const driver = new MemoryLogicalDriver();
+    await seed(driver, 'nodes', [
+        nodeRecord('group-a', 1),
+        nodeRecord('group-b', 2),
+        nodeRecord('group-c', 3)
+    ]);
+    const pipeline = new MutationPipeline({ store: driver, maxBatchSize: 1 });
+    await pipeline.init();
+
+    assert.throws(
+        () => pipeline.enqueueWrites([put('meta', 'bad-group-empty', { key: 'bad-group-empty', value: 1 })], { batchGroup: '' }),
+        /batchGroup/
+    );
+    assert.throws(
+        () => pipeline.enqueueWrites([put('meta', 'bad-group-type', { key: 'bad-group-type', value: 1 })], { batchGroup: 7 }),
+        /batchGroup/
+    );
+
+    const group = 'atomic-label-swap';
+    const receipts = [
+        pipeline.enqueueWrites([put('nodes', 'group-a', nodeRecord('group-a', 2))], { batchGroup: group }),
+        pipeline.enqueueWrites([put('nodes', 'group-b', nodeRecord('group-b', 3))], { batchGroup: group }),
+        pipeline.enqueueWrites([put('nodes', 'group-c', nodeRecord('group-c', 1))], { batchGroup: group })
+    ];
+    assert.deepEqual(receipts.map(receipt => receipt.seq), [1, 2, 3], 'invalid batchGroup options must not consume sequences');
+    await Promise.all(receipts.map(receipt => receipt.materialized));
+
+    assert.equal((await driver.read('nodes', 'group-a')).label, 2);
+    assert.equal((await driver.read('nodes', 'group-b')).label, 3);
+    assert.equal((await driver.read('nodes', 'group-c')).label, 1);
+    assert.equal((await driver.readAll('opJournal')).length, 0);
+    const journals = journalTransactions(driver);
+    assert.equal(journals.length, 1, 'grouped entries must share one journal transaction');
+    assert.equal(journals[0].operations.filter(operation => operation.store === 'opJournal' && operation.op === 'put').length, 3);
+    const materializations = materializationTransactions(driver);
+    assert.equal(materializations.length, 1, 'grouped entries must share one materialization transaction despite maxBatchSize=1');
+    assert.equal(materializations[0].operations.filter(operation => operation.store === 'opJournal' && operation.op === 'delete').length, 3);
+    await pipeline.close();
+});
+
+test('batchGroup batches stop at exclusive units and later groups wait behind runExclusive', async () => {
+    const driver = new MemoryLogicalDriver();
+    await seed(driver, 'nodes', [
+        nodeRecord('first-a', 1),
+        nodeRecord('first-b', 2),
+        nodeRecord('late-a', 3),
+        nodeRecord('late-b', 4)
+    ]);
+    const pipeline = new MutationPipeline({ store: driver, maxBatchSize: 1 });
+    await pipeline.init();
+
+    const firstReceipts = [
+        pipeline.enqueueWrites([put('nodes', 'first-a', nodeRecord('first-a', 2))], { batchGroup: 'first-group' }),
+        pipeline.enqueueWrites([put('nodes', 'first-b', nodeRecord('first-b', 1))], { batchGroup: 'first-group' })
+    ];
+    let exclusiveObservation = null;
+    const exclusivePromise = pipeline.runExclusive(async () => {
+        const nodes = new Map((await driver.readAll('nodes')).map(node => [node.logicalId, node]));
+        exclusiveObservation = {
+            firstA: nodes.get('first-a').label,
+            firstB: nodes.get('first-b').label,
+            lateA: nodes.get('late-a').label,
+            lateB: nodes.get('late-b').label,
+            journalRows: (await driver.readAll('opJournal')).length
+        };
+        return 'exclusive-boundary';
+    });
+    const lateReceipts = [
+        pipeline.enqueueWrites([put('nodes', 'late-a', nodeRecord('late-a', 4))], { batchGroup: 'late-group' }),
+        pipeline.enqueueWrites([put('nodes', 'late-b', nodeRecord('late-b', 3))], { batchGroup: 'late-group' })
+    ];
+    assert.equal(await exclusivePromise, 'exclusive-boundary');
+    assert.deepEqual(exclusiveObservation, {
+        firstA: 2,
+        firstB: 1,
+        lateA: 3,
+        lateB: 4,
+        journalRows: 0
+    }, 'exclusive unit must run after the first group and before any later group is journaled or applied');
+    await Promise.all([...firstReceipts, ...lateReceipts].map(receipt => receipt.materialized));
+    const finalNodes = new Map((await driver.readAll('nodes')).map(node => [node.logicalId, node]));
+    assert.equal(finalNodes.get('first-a').label, 2);
+    assert.equal(finalNodes.get('first-b').label, 1);
+    assert.equal(finalNodes.get('late-a').label, 4);
+    assert.equal(finalNodes.get('late-b').label, 3);
+    assert.equal((await driver.readAll('opJournal')).length, 0);
+    assert.equal(materializationTransactions(driver).length, 2, 'the exclusive unit keeps the two groups in separate transactions');
+    await pipeline.close();
+});
+
+test('replay groups persisted batchGroup rows atomically while legacy ungrouped rows keep maxBatchSize batching', async () => {
+    const groupedDriver = new MemoryLogicalDriver();
+    await seed(groupedDriver, 'nodes', [nodeRecord('replay-group-a', 1), nodeRecord('replay-group-b', 2)]);
+    await groupedDriver.runTransaction(['opJournal', 'meta'], 'readwrite', tx => {
+        tx.put('opJournal', {
+            seq: 1,
+            kind: 'write-set',
+            batchGroup: 'persisted-swap',
+            writes: [put('nodes', 'replay-group-a', nodeRecord('replay-group-a', 2))],
+            createdAt: 1
+        });
+        tx.put('opJournal', {
+            seq: 2,
+            kind: 'write-set',
+            batchGroup: 'persisted-swap',
+            writes: [put('nodes', 'replay-group-b', nodeRecord('replay-group-b', 1))],
+            createdAt: 2
+        });
+        tx.put('meta', { key: 'lastAllocatedSeq', value: 2 });
+        tx.put('meta', { key: 'lastMaterializedSeq', value: 0 });
+    });
+    const groupedPipeline = new MutationPipeline({ store: groupedDriver, maxBatchSize: 1 });
+    await groupedPipeline.init();
+    assert.equal((await groupedDriver.read('nodes', 'replay-group-a')).label, 2);
+    assert.equal((await groupedDriver.read('nodes', 'replay-group-b')).label, 1);
+    assert.equal((await groupedDriver.readAll('opJournal')).length, 0);
+    assert.equal(materializationTransactions(groupedDriver).length, 1, 'persisted batchGroup rows must replay in one transaction even with maxBatchSize=1');
+    await groupedPipeline.close();
+
+    const legacyDriver = new MemoryLogicalDriver();
+    await legacyDriver.runTransaction(['opJournal', 'meta'], 'readwrite', tx => {
+        tx.put('opJournal', {
+            seq: 1,
+            kind: 'write-set',
+            writes: [put('meta', 'legacy-1', { key: 'legacy-1', value: 1 })],
+            createdAt: 1
+        });
+        tx.put('opJournal', {
+            seq: 2,
+            kind: 'write-set',
+            writes: [put('meta', 'legacy-2', { key: 'legacy-2', value: 2 })],
+            createdAt: 2
+        });
+        tx.put('meta', { key: 'lastAllocatedSeq', value: 2 });
+        tx.put('meta', { key: 'lastMaterializedSeq', value: 0 });
+    });
+    const legacyPipeline = new MutationPipeline({ store: legacyDriver, maxBatchSize: 1 });
+    await legacyPipeline.init();
+    assert.equal((await legacyDriver.read('meta', 'legacy-1')).value, 1);
+    assert.equal((await legacyDriver.read('meta', 'legacy-2')).value, 2);
+    assert.equal((await legacyDriver.readAll('opJournal')).length, 0);
+    assert.equal(materializationTransactions(legacyDriver).length, 2, 'rows without a batchGroup keep one row per maxBatchSize=1 replay transaction');
+    await legacyPipeline.close();
+});
+
+test('grouped batch materialization failure is terminal, rolls back atomically, and fresh replay recovers', async () => {
+    const driver = new MemoryLogicalDriver();
+    await seed(driver, 'nodes', [
+        nodeRecord('group-fail-a', 1),
+        nodeRecord('group-fail-b', 2),
+        nodeRecord('group-fail-c', 3)
+    ]);
+    const pipeline = new MutationPipeline({ store: driver });
+    await pipeline.init();
+    driver.failNextTransaction('grouped materialization abort', info =>
+        info.mode === 'readwrite' && info.storeNames.includes('nodes') && info.storeNames.includes('opJournal'));
+
+    const group = 'atomic-failure-group';
+    const receipts = [
+        pipeline.enqueueWrites([put('nodes', 'group-fail-a', nodeRecord('group-fail-a', 2))], { batchGroup: group }),
+        pipeline.enqueueWrites([put('nodes', 'group-fail-b', nodeRecord('group-fail-b', 3))], { batchGroup: group }),
+        pipeline.enqueueWrites([put('nodes', 'group-fail-c', nodeRecord('group-fail-c', 1))], { batchGroup: group })
+    ];
+    const materializedOutcomes = receipts.map(receipt => receipt.materialized.then(() => null, error => error));
+    await Promise.all(receipts.map(receipt => receipt.durable));
+    const failures = await Promise.all(materializedOutcomes);
+    for (const failure of failures) {
+        assert.ok(failure instanceof Error, 'every grouped receipt must reject when the group transaction aborts');
+        assert.match(failure.message, /grouped materialization abort/);
+    }
+    assert.match(String(pipeline.getHealth().terminalError), /grouped materialization abort/);
+    assert.equal((await driver.read('nodes', 'group-fail-a')).label, 1, 'aborted transaction must roll back all node writes');
+    assert.equal((await driver.read('nodes', 'group-fail-b')).label, 2);
+    assert.equal((await driver.read('nodes', 'group-fail-c')).label, 3);
+    const retainedRows = await driver.readAll('opJournal');
+    assert.equal(retainedRows.length, 3, 'journal row deletion must roll back with the materialization transaction');
+    assert.ok(retainedRows.every(row => row.batchGroup === group));
+    await pipeline.close();
+
+    const recoveryPipeline = new MutationPipeline({ store: driver, maxBatchSize: 1 });
+    await recoveryPipeline.init();
+    assert.equal((await driver.read('nodes', 'group-fail-a')).label, 2);
+    assert.equal((await driver.read('nodes', 'group-fail-b')).label, 3);
+    assert.equal((await driver.read('nodes', 'group-fail-c')).label, 1);
+    assert.equal((await driver.readAll('opJournal')).length, 0);
+    const materializations = materializationTransactions(driver);
+    assert.equal(materializations.length, 2);
+    assert.equal(materializations[0].committed, false);
+    assert.equal(materializations[1].committed, true);
+    await recoveryPipeline.close();
+});

@@ -183,6 +183,8 @@ export class LogicalRepository {
     // IDs created optimistically whose materialization barrier has not settled yet; keeps collision checks honest even when the bounded node cache evicts them.
     #pendingLogicalIds = new Set();
     #nextOutboxSeq = 1;
+    // Monotonic per-repository id stamped on every chunk of an atomic multi-chunk plan so its journal rows replay in one materialization transaction.
+    #nextBatchGroupId = 0;
     #initPromise = null;
     #initialized = false;
     #mutationTail = Promise.resolve();
@@ -443,7 +445,12 @@ export class LogicalRepository {
             // Captured node sessionId/revision per live-change logicalId so cold detach/replace/delete events never fall back to revision 0/null session.
             liveEventMeta: new Map(),
             // Descendant sessionId-only updates are emitted after core node/counter/session writes when a plan is chunked across bounded journal entries.
-            bulkNodeUpdateIds: new Set()
+            bulkNodeUpdateIds: new Set(),
+            // Label-dependency flags let #commitPlan give every chunk of one plan a shared atomic batchGroup when cross-chunk label permutations would otherwise collide across materialization transactions.
+            hasNodeLabelAssignment: false,
+            hasMultipleMoverAssignments: false,
+            changesExistingLabels: false,
+            hasNodeDelete: false
         };
     }
 
@@ -917,8 +924,12 @@ export class LogicalRepository {
         const writes = [];
         const pushNodeChange = logicalId => {
             const value = plan.nodeChanges.get(logicalId);
-            if (value === null) writes.push({ store: 'nodes', key: logicalId, op: 'delete' });
-            else writes.push({ store: 'nodes', key: logicalId, op: 'put', value: clone(value) });
+            if (value === null) {
+                plan.hasNodeDelete = true;
+                writes.push({ store: 'nodes', key: logicalId, op: 'delete' });
+            } else {
+                writes.push({ store: 'nodes', key: logicalId, op: 'put', value: clone(value) });
+            }
         };
         // Core node moves/counter nodes first, then session counter updates, then bulk descendant sessionId-only updates so early chunks carry root/group/counter state before descendants.
         for (const [logicalId] of plan.nodeChanges) {
@@ -1102,26 +1113,41 @@ export class LogicalRepository {
     }
 
     /**
+     * Returns true when a plan's node label writes can collide with old labels of other nodes in the same plan unless every chunk materializes atomically.
+     * Existing-node relabels and multi-node placements permute labels across nodes; a delete paired with any label assignment can vacate a label slot another chunk reuses.
+     */
+    #planNeedsAtomicLabelGroup(plan) {
+        if (plan.changesExistingLabels || plan.hasMultipleMoverAssignments) return true;
+        return plan.hasNodeDelete && plan.hasNodeLabelAssignment;
+    }
+
+    /**
      * Enqueues a plan's precomputed write set, splitting large plans into synchronous consecutive chunks of at most MAX_WRITE_SET_CHUNK_SIZE writes.
      * All chunks are enqueued in one synchronous loop so their journal sequences stay ordered and the pipeline may group-commit/materialize them together.
+     * Plans whose label writes depend on each other share a persisted batchGroup id so the pipeline keeps every chunk in one atomic materialization transaction.
      */
     async #commitPlan(plan, { value = undefined, strict = false, singleBatch = false } = {}) {
         const writes = this.#finalizeWriteSet(plan);
         if (writes.length === 0) return makeNoopReceipt(value);
         const rawReceipts = [];
-        const enqueue = chunk => {
+        const enqueue = (chunk, batchGroup = null) => {
             // Forward strict only when requested so a shared pipeline's strictByDefault option remains effective for repository writes.
-            return strict
-                ? this.#pipeline.enqueueWrites(chunk, { strict: true })
-                : this.#pipeline.enqueueWrites(chunk);
+            if (strict && batchGroup) return this.#pipeline.enqueueWrites(chunk, { strict: true, batchGroup });
+            if (strict) return this.#pipeline.enqueueWrites(chunk, { strict: true });
+            if (batchGroup) return this.#pipeline.enqueueWrites(chunk, { batchGroup });
+            return this.#pipeline.enqueueWrites(chunk);
         };
         try {
             if (singleBatch || writes.length <= MAX_WRITE_SET_CHUNK_SIZE) {
                 // singleBatch is used by the unmount checkpoint so every write lands in ONE atomic strict journal row.
                 rawReceipts.push(enqueue(writes));
             } else {
+                // Only interdependent label plans need a shared group id; ordinary large plans (session deletes, metadata/outbox bursts) keep bounded independent chunks.
+                const batchGroup = this.#planNeedsAtomicLabelGroup(plan)
+                    ? `logical-repository-plan-${++this.#nextBatchGroupId}`
+                    : null;
                 for (let offset = 0; offset < writes.length; offset += MAX_WRITE_SET_CHUNK_SIZE) {
-                    rawReceipts.push(enqueue(writes.slice(offset, offset + MAX_WRITE_SET_CHUNK_SIZE)));
+                    rawReceipts.push(enqueue(writes.slice(offset, offset + MAX_WRITE_SET_CHUNK_SIZE), batchGroup));
                 }
             }
         } catch (error) {
@@ -1432,6 +1458,7 @@ export class LogicalRepository {
             const updated = clone(current);
             updated.label = label;
             plan.nodeChanges.set(logicalId, updated);
+            plan.changesExistingLabels = true;
             plan.summaryInvalidations.add(updated.containerId);
             plan.relabeledExistingIds.add(logicalId);
         }
@@ -1452,6 +1479,9 @@ export class LogicalRepository {
         await this.#ensureStoreConsistent();
         const movingCount = movingIdsOrdered.length;
         if (movingCount === 0) return { assignments: new Map(), relabeledIds: new Set() };
+        // Record label-write dependencies before assigning slots: multiple movers can reuse each other's vacated labels, and any existing-node relabel is flagged by #applyRelabelAssignments.
+        plan.hasNodeLabelAssignment = true;
+        if (movingCount > 1) plan.hasMultipleMoverAssignments = true;
         if (endOfContainer) {
             if (!leftNode) {
                 const labels = new Map();
@@ -2821,6 +2851,7 @@ export class LogicalRepository {
                 const updated = clone(node);
                 updated.label = label;
                 plan.nodeChanges.set(logicalId, updated);
+                plan.changesExistingLabels = true;
                 plan.relabeledExistingIds.add(logicalId);
             }
             plan.summaryInvalidations.add(containerId);
