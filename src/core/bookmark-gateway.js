@@ -29,8 +29,8 @@ function assertNonNegativeInteger(value, name) {
 /**
  * Computes the effective resulting index of a Chromium bookmark move from a destination index expressed in Chromium's pre-removal coordinate space.
  * Chromium measures `requestedIndex` against the destination children before the moved node is removed: for a same-parent move with `currentIndex < requestedIndex`, the source occupied one slot before the insertion point, so the resulting post-removal index is `requestedIndex - 1`; all other cases keep `requestedIndex`.
- * `destinationLength` is the optional number of children in the destination parent before removal. When supplied, `requestedIndex` is clamped to [0, destinationLength] before applying Chromium's rule so callers can validate boundaries before invoking `chrome.bookmarks.move`.
- * The return value is the resulting post-removal index of the moved node (what Chromium reports as the moved node's `index`), matching `computeBookmarkMoveIndex` against real Chromium behavior; it is not an additional adjustment to pass back into `bookmarks.move`.
+ * `destinationLength` is the optional number of children in the destination parent before removal. When supplied, `requestedIndex` is clamped to the pre-removal bounds [0, destinationLength] before applying Chromium's rule so callers can validate boundaries before invoking `chrome.bookmarks.move`; for same-parent moves `currentIndex` must also be a valid pre-removal child index (< destinationLength) and otherwise a RangeError is thrown. Cross-parent moves are not bounded by `destinationLength` because the source lives in another parent.
+ * The return value is the expected POST-removal index of the moved node (what Chromium reports as the moved node's `index`), matching real Chromium behavior; it is not an additional adjustment to pass back into `bookmarks.move`. `BookmarkGateway.move` deliberately forwards the caller's API destination index unchanged (in pre-removal coordinates).
  * @param {{ currentParentId: string, currentIndex: number, destinationParentId: string, requestedIndex: number, destinationLength?: number }} input
  * @returns {number}
  */
@@ -40,11 +40,15 @@ export function computeBookmarkMoveIndex({ currentParentId, currentIndex, destin
     assertNonNegativeInteger(currentIndex, 'currentIndex');
     assertNonNegativeInteger(requestedIndex, 'requestedIndex');
     let clampedRequestedIndex = requestedIndex;
+    const sameParent = currentParentId === destinationParentId;
     if (destinationLength !== undefined) {
         assertNonNegativeInteger(destinationLength, 'destinationLength');
+        // Same-parent source indices occupy slots 0..destinationLength - 1; a currentIndex at or beyond the stated length is inconsistent pre-removal state and would make the forward adjustment meaningless.
+        if (sameParent && currentIndex >= destinationLength) {
+            throw new RangeError(`currentIndex must be less than destinationLength for same-parent moves; got currentIndex=${currentIndex} destinationLength=${destinationLength}`);
+        }
         clampedRequestedIndex = Math.min(requestedIndex, destinationLength);
     }
-    const sameParent = currentParentId === destinationParentId;
     return sameParent && currentIndex < clampedRequestedIndex ? clampedRequestedIndex - 1 : clampedRequestedIndex;
 }
 
@@ -167,7 +171,7 @@ export class BookmarkGateway {
     }
 
     /**
-     * Moves a bookmark using Chromium's pre-removal destination-index semantics. Callers that compute a desired position should clamp and understand boundary indices with computeBookmarkMoveIndex before calling; this method deliberately forwards the destination without applying native tab final-destination logic.
+     * Moves a bookmark using Chromium's pre-removal destination-index semantics. Callers that compute a desired position should clamp and understand boundary indices with computeBookmarkMoveIndex before calling (its return value is the expected post-removal index, not a replacement argument); this method deliberately forwards the caller's API destination index unchanged without applying native tab final-destination logic.
      */
     async move(id, destination) {
         if (!destination || typeof destination !== 'object') throw new BookmarkGatewayError('BookmarkGateway.move failed: destination must be an object', { operation: 'move', bookmarkId: id });

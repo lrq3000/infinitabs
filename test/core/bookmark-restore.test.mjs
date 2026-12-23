@@ -205,6 +205,37 @@ test('buildSessionImportPlan maps group folders, nested groups, per-container la
     assert.equal(validateBookmarkImportPlan(plan), true);
 });
 
+test('buildSessionImportPlan uses LABEL_GAP-spaced default labels that leave midpoint room per container', () => {
+    requireImporterExports();
+    // Handoff Section 6 requires labels spaced by LABEL_GAP (1048576) so fractional/midpoint positions remain available for future inserts, independently of the caller injecting initialLabel.
+    assert.equal(importerModule.IMPORT_LABEL_GAP, 1048576, 'export IMPORT_LABEL_GAP matching order-labels.js LABEL_GAP');
+    const session = folder('sess-default-labels', 'Default labels session', [
+        bookmark('root-tab', 'Root tab', 'https://root.example/'),
+        folder('group-1', 'Group [blue]', [
+            bookmark('inner-tab-1', 'Inner tab 1', 'https://inner1.example/'),
+            bookmark('inner-tab-2', 'Inner tab 2', 'https://inner2.example/')
+        ])
+    ]);
+    // Deliberately omit initialLabel so the DEFAULT parameter is exercised.
+    const plan = buildSessionImportPlan(session, { createUuid: createUuidFactory() });
+    const rootTab = plan.tabNodes.find(node => node.logicalId === plan.sessionPlan.children[0]);
+    const rootGroup = plan.groupNodes.find(node => node.logicalId === plan.sessionPlan.children[1]);
+    const rootLabels = [rootTab.label, rootGroup.label];
+    const groupLabels = plan.tabNodes
+        .filter(node => node.containerId === rootGroup.logicalId)
+        .map(node => node.label);
+    assert.deepEqual(rootLabels, [1048576, 2097152], 'root container uses default gap-spaced labels');
+    assert.deepEqual(groupLabels, [1048576, 2097152], 'group container restarts gap-spaced labels');
+    for (const labels of [rootLabels, groupLabels]) {
+        const [first, second] = labels;
+        assert.equal(second - first, 1048576, 'consecutive labels differ by IMPORT_LABEL_GAP');
+        // A new label can be inserted between consecutive labels by midpoint without collision for later rebalancing.
+        const midpoint = first + Math.floor((second - first) / 2);
+        assert.ok(Number.isSafeInteger(midpoint) && midpoint > first && midpoint < second, 'midpoint room exists between consecutive labels');
+    }
+    assert.equal(validateBookmarkImportPlan(plan), true);
+});
+
 test('buildSessionImportPlan uses parseGroupTitle by default and accepts an injected parser', () => {
     requireImporterExports();
     const session = folder('sess', 'Session', [

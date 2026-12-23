@@ -227,6 +227,15 @@ async () => {
             check('cross-parent append order is YZX', (await childTitles(p2.id)).join('') === 'YZX');
             await verifyMove('cross-parent back to source', x.id, p1.id, 0);
             check('cross-parent source order restored', (await childTitles(p1.id)).join('') === 'X');
+            // Genuine non-empty cross-parent append: create W in a different parent (p1) while destination p2 already holds Y and Z, then append at the pre-removal p2 child count.
+            const w = await gateway.create({ parentId: p1.id, title: 'W', url: 'https://cross-w.example/' });
+            const p2BeforeAppend = await gateway.getChildren(p2.id);
+            check('cross-parent append setup uses distinct non-empty destination', w.parentId === p1.id && p2.id !== p1.id && p2BeforeAppend.length === 2 && p2BeforeAppend.map(node => node.title).join('') === 'YZ');
+            await verifyMove('cross-parent append from different parent to non-empty destination', w.id, p2.id, p2BeforeAppend.length);
+            const wAfterAppend = await gateway.get(w.id);
+            const p2AfterAppend = await gateway.getChildren(p2.id);
+            check('cross-parent append final parent is p2 and moved item is last', wAfterAppend.parentId === p2.id && wAfterAppend.index === p2BeforeAppend.length && p2AfterAppend.length === p2BeforeAppend.length + 1 && p2AfterAppend[p2AfterAppend.length - 1].id === w.id);
+            check('cross-parent append preserves existing non-empty p2 children ahead of moved item', p2AfterAppend.slice(0, -1).every((node, index) => node.id === p2BeforeAppend[index].id) && (await childTitles(p2.id)).join('') === 'YZW');
             evidence.crossParentIds = { p1: p1.id, p2: p2.id };
         });
 

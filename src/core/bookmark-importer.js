@@ -3,6 +3,9 @@
 
 import { parseGroupTitle as defaultParseGroupTitle } from '../utils.js';
 
+// Spacing between consecutive item labels in a container, matching the LABEL_GAP exported by order-labels.js on the sibling integration branch. Kept as a local constant here because order-labels.js is not merged into this planner branch yet; integration should reuse the shared symbol. Large spacing leaves midpoint room between labels for cheap future insertions without renumbering siblings.
+export const IMPORT_LABEL_GAP = 1048576;
+
 /**
  * Validation error carrying every plan defect found by validateBookmarkImportPlan.
  */
@@ -39,14 +42,14 @@ function normalizeGroupTitle(parser, folderTitle) {
 
 /**
  * Builds a pure import plan for one bookmark session folder subtree (or a single-element array as returned by chrome.bookmarks.getSubTree).
- * The session folder maps to a session container (`sessionPlan.sessionId`), group folders become group nodes whose logicalId is the child container ID, URL bookmarks become tab nodes with kind 'tab', and shadow links preserve bookmark IDs in `links[].bookmarkId` with base fields initialized from bookmark values. Logical IDs come exclusively from the injected createUuid factory and never reuse bookmark IDs. Labels are assigned per container in bookmark order via initialLabel(index), starting at index 0 for each container. The returned structure is deterministic and independent of UUID lexical values; optional now sets shadow link updatedAt (default 0) and initialRevision sets imported node revisions (default 0).
+ * The session folder maps to a session container (`sessionPlan.sessionId`), group folders become group nodes whose logicalId is the child container ID, URL bookmarks become tab nodes with kind 'tab', and shadow links preserve bookmark IDs in `links[].bookmarkId` with base fields initialized from bookmark values. Logical IDs come exclusively from the injected createUuid factory and never reuse bookmark IDs. Labels are assigned per container in bookmark order via initialLabel(index), starting at index 0 for each container; the default assigns IMPORT_LABEL_GAP * (index + 1) so consecutive labels keep midpoint room for future ordered inserts. The returned structure is deterministic and independent of UUID lexical values; optional now sets shadow link updatedAt (default 0) and initialRevision sets imported node revisions (default 0).
  * @param {object|object[]} sessionBookmarkSubtree
  * @param {{ createUuid?: () => string, initialLabel?: (index: number) => number, parseGroupTitle?: (fullTitle: string) => { name: string, color: string }, initialRevision?: number, now?: number }} options
  * @returns {{ sessionPlan: object, groupNodes: object[], tabNodes: object[], links: object[] }}
  */
 export function buildSessionImportPlan(sessionBookmarkSubtree, {
     createUuid = defaultCreateUuid,
-    initialLabel = index => index + 1,
+    initialLabel = index => IMPORT_LABEL_GAP * (index + 1),
     parseGroupTitle = defaultParseGroupTitle,
     initialRevision = 0,
     now = 0

@@ -37,6 +37,36 @@ test('computeBookmarkMoveIndex implements Chromium pre-removal destinations and 
     assert.throws(() => computeBookmarkMoveIndex({ ...common, currentIndex: -1, requestedIndex: 1 }), RangeError);
     assert.throws(() => computeBookmarkMoveIndex({ ...common, currentIndex: 0, requestedIndex: 1, destinationLength: -1 }), RangeError);
     assert.throws(() => computeBookmarkMoveIndex({ ...common, currentParentId: '', currentIndex: 0, requestedIndex: 1 }), TypeError);
+    // Same-parent currentIndex must be a valid pre-removal index inside the stated destination length (0..destinationLength - 1); a stale out-of-range source index is rejected instead of producing a bogus result.
+    assert.throws(() => computeBookmarkMoveIndex({ currentParentId: 'p', destinationParentId: 'p', currentIndex: 4, requestedIndex: 99, destinationLength: 4 }), RangeError, 'same-parent currentIndex equal to destinationLength is invalid');
+    // Cross-parent sources live in another parent, so a larger source index relative to destinationLength remains valid.
+    assert.equal(computeBookmarkMoveIndex({ currentParentId: 'p', destinationParentId: 'q', currentIndex: 4, requestedIndex: 99, destinationLength: 4 }), 4, 'cross-parent source index is not bounded by destinationLength');
+});
+
+test('computeBookmarkMoveIndex clamps to pre-removal bounds while BookmarkGateway.move forwards caller index unchanged', async () => {
+    requireGatewayExports();
+    const simulator = new ChromeBookmarkSimulator();
+    const gateway = new BookmarkGateway({ chrome: { bookmarks: simulator } });
+    const root = await gateway.create({ parentId: '1', title: 'Forward bounds root' });
+    const children = [];
+    for (const name of ['A', 'B', 'C', 'D']) children.push(await gateway.create({ parentId: root.id, title: name, url: `https://${name.toLowerCase()}.example/` }));
+    const [first] = children;
+    const destinationLength = (await gateway.getChildren(root.id)).length;
+    assert.equal(destinationLength, 4);
+    // Move A (currentIndex 0) to requested pre-removal index 3: valid bounds [0, 4], expected POST-removal index 2.
+    const expectedPostRemovalIndex = computeBookmarkMoveIndex({ currentParentId: root.id, currentIndex: 0, destinationParentId: root.id, requestedIndex: 3, destinationLength });
+    assert.equal(expectedPostRemovalIndex, 2);
+    // Spy on the simulator move call to prove the gateway passes the caller's API index rather than the computed post-removal index.
+    const originalMove = simulator.move.bind(simulator);
+    const forwardedDestinations = [];
+    simulator.move = async (id, destination) => {
+        forwardedDestinations.push({ id, ...destination });
+        return originalMove(id, destination);
+    };
+    const moved = await gateway.move(first.id, { parentId: root.id, index: 3 });
+    assert.deepEqual(forwardedDestinations, [{ id: first.id, parentId: root.id, index: 3 }], 'gateway forwards caller pre-removal index unchanged');
+    assert.equal(moved.index, expectedPostRemovalIndex, 'Chrome returns the expected post-removal index');
+    assert.deepEqual((await gateway.getChildren(root.id)).map(node => node.title), ['B', 'C', 'A', 'D']);
 });
 
 test('simulator generates string bookmark IDs, applies pre-removal moves, and emits event records', async () => {

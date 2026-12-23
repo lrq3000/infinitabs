@@ -206,8 +206,33 @@ test('LIS minimal-move planner is exact for every permutation of 1..6 items agai
             }
             simulator.clearEvents();
             for (const move of applied.moves) {
-                const movedNode = await simulator.move(bookmarkByLogicalId.get(move.id), { parentId: root.id, index: move.index });
+                const bookmarkId = bookmarkByLogicalId.get(move.id);
+                // Read the live simulator order before each move so fromIndex is checked against real pre-move state, not only against the pure planner.
+                const preMoveIds = (await simulator.getChildren(root.id)).map(node => node.id);
+                const actualPreMoveIndex = preMoveIds.indexOf(bookmarkId);
+                assert.equal(move.fromIndex, actualPreMoveIndex, `fromIndex matches actual pre-move index for ${desiredIds.join('')} move ${move.id}`);
+                const eventsBeforeMove = simulator.events.length;
+                const movedNode = await simulator.move(bookmarkId, { parentId: root.id, index: move.index });
                 assert.equal(movedNode.index, move.resultIndex, `simulator agrees with resultIndex for ${desiredIds.join('')}`);
+                // The simulator reports the source index in moveInfo.oldIndex when the move changes order; a true no-op emits no event and must already sit at resultIndex.
+                if (simulator.events.length > eventsBeforeMove) {
+                    const moveEvent = simulator.events[simulator.events.length - 1];
+                    assert.equal(moveEvent.type, 'moved');
+                    assert.equal(moveEvent.bookmarkId, bookmarkId);
+                    assert.equal(moveEvent.moveInfo.oldIndex, move.fromIndex, `simulator moveInfo.oldIndex matches fromIndex for ${desiredIds.join('')}`);
+                    assert.equal(moveEvent.moveInfo.index, move.resultIndex, `simulator moveInfo.index matches resultIndex for ${desiredIds.join('')}`);
+                } else {
+                    assert.equal(actualPreMoveIndex, move.resultIndex, `no-op move already sits at resultIndex for ${desiredIds.join('')}`);
+                }
+                const postMoveIds = (await simulator.getChildren(root.id)).map(node => node.id);
+                // Immediately after the move the moved node must occupy resultIndex, and when anchored it must be the immediate predecessor of beforeId.
+                assert.equal(postMoveIds[move.resultIndex], bookmarkId, `moved node lands at resultIndex for ${desiredIds.join('')}`);
+                if (move.beforeId !== null) {
+                    const anchorBookmarkId = bookmarkByLogicalId.get(move.beforeId);
+                    const anchorIndex = postMoveIds.indexOf(anchorBookmarkId);
+                    assert.equal(anchorIndex, move.resultIndex + 1, `moved node is immediately before beforeId for ${desiredIds.join('')}`);
+                    assert.equal(postMoveIds[move.resultIndex + 1], anchorBookmarkId, `anchor follows moved node for ${desiredIds.join('')}`);
+                }
             }
             const finalTitles = (await simulator.getChildren(root.id)).map(node => node.title);
             assert.deepEqual(finalTitles, desiredIds, `simulator order for ${desiredIds.join('')}`);
