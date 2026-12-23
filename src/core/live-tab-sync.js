@@ -131,6 +131,10 @@ export class LiveTabSync {
         this.started = false;
         this.listenerGeneration = 0;
         this.listeners = [];
+        // Monotonic lifecycle epoch incremented unconditionally by stop(). Deferred mount-candidate continuations
+        // capture this value at deferral time and abandon their import whenever the epoch changes, so an awaited
+        // chrome.tabs.get or placement query cannot resume after stop() and create a logical record.
+        this.stopGeneration = 0;
 
         // Pending mount tokens are bounded by in-flight mounts. Each token records the exact native Tab object
         // returned by one specific chrome.tabs.create call through createdTabPromise; tabs.onCreated must prove the
@@ -261,6 +265,9 @@ export class LiveTabSync {
     stop() {
         this.started = false;
         this.listenerGeneration += 1;
+        // Advance the deferred-import lifecycle epoch synchronously before cancelling candidates so any continuation
+        // suspended on an await observes the new epoch as soon as its promise resumes.
+        this.stopGeneration += 1;
         for (const entry of this.listeners) {
             try {
                 if (entry.event && typeof entry.event.removeListener === 'function') {
@@ -1121,20 +1128,38 @@ export class LiveTabSync {
      * repository's two-step create/attach contract: node creation materializes first, then the live link materializes.
      * This uses two small journal entries and zero bookmark API calls.
      */
-    async #createLogicalTabForNative(tab, sessionId) {
+    async #createLogicalTabForNative(tab, sessionId, { guard = null } = {}) {
         this.#rememberNativeSnapshot(tab);
         const windowId = tab.windowId;
+        if (guard && !guard()) return null;
         if (Number.isInteger(tab.groupId) && tab.groupId !== -1) {
             await this.#ensureLogicalGroupForNative(windowId, tab.groupId, sessionId, {
                 refreshMeta: true,
                 representativeTab: tab
             });
+            if (guard && !guard()) return null;
         }
         const windowTabs = await this.#collectWindowTabsForPlacement(windowId, tab);
+        if (guard && !guard()) return null;
+        // The placement query may have been computed before an external close whose tabs.onRemoved is not observed yet,
+        // so a guarded deferred import confirms native liveness again after the query await.
+        if (guard) {
+            const locatedAfterQuery = await this.#locateNativeTab(tab.id);
+            if (!guard()) return null;
+            if (locatedAfterQuery.exists !== true || !locatedAfterQuery.tab) return null;
+        }
         const placement = await this.#resolvePlacement({ nativeTab: tab, windowTabs, sessionId });
+        if (guard && !guard()) return null;
         const createArgs = this.#placementCreateArgs(placement);
         const url = getTabUrl(tab) || '';
         const title = typeof tab.title === 'string' && tab.title.length > 0 ? tab.title : (url || 'New Tab');
+        if (guard) {
+            // Reconfirm native liveness immediately before the durable logical-record write so a close that has not
+            // delivered tabs.onRemoved yet cannot create a post-close node.
+            const locatedBeforeCreate = await this.#locateNativeTab(tab.id);
+            if (!guard()) return null;
+            if (locatedBeforeCreate.exists !== true || !locatedBeforeCreate.tab) return null;
+        }
         const createReceipt = await this.repository.createTab({
             sessionId,
             containerId: placement.containerId,
@@ -1145,17 +1170,57 @@ export class LiveTabSync {
         });
         if (createReceipt?.materialized) await createReceipt.materialized;
         const logicalId = createReceipt.value.logicalId;
+        if (guard && !guard()) {
+            // The native tab closed or the sync stopped while record creation was in flight: delete the just-created
+            // logical node so no post-close leftover record remains.
+            await this.#cleanupCreatedLogicalTab(logicalId, tab.id);
+            return null;
+        }
         const locatedLatest = await this.#locateNativeTab(tab.id);
+        if (guard && !guard()) {
+            await this.#cleanupCreatedLogicalTab(logicalId, tab.id);
+            return null;
+        }
         const latest = locatedLatest.exists === true ? locatedLatest.tab : null;
         if (!latest) {
+            if (guard) {
+                // Guarded deferred import: the native tab disappeared mid-import, so remove the newly created node
+                // instead of keeping an import artifact for a closed tab.
+                await this.#cleanupCreatedLogicalTab(logicalId, tab.id);
+                return null;
+            }
             // The native tab disappeared mid-import; keep the just-created saved logical node unmounted instead of writing a stale live link.
             return logicalId;
+        }
+        if (guard && !guard()) {
+            await this.#cleanupCreatedLogicalTab(logicalId, tab.id);
+            return null;
         }
         this.#rememberNativeSnapshot(latest);
         // Second small journal write set attaches the native live link; still zero bookmark calls.
         const attachReceipt = await this.repository.attachLive(this.#nativeSnapshot(latest), logicalId);
         if (attachReceipt?.materialized) await attachReceipt.materialized;
+        if (guard && !guard()) {
+            // Stop/close arrived while attachLive was awaiting: deleteNodes also removes liveLinks for this node.
+            await this.#cleanupCreatedLogicalTab(logicalId, tab.id);
+            return null;
+        }
         return logicalId;
+    }
+
+    /**
+     * Removes a logical node created by a guarded deferred import whose native tab closed or whose sync stopped
+     * during an await. deleteNodes also removes the node's liveLinks rows and is safe for unexported nodes.
+     */
+    async #cleanupCreatedLogicalTab(logicalId, tabId) {
+        if (!logicalId) return;
+        try {
+            const deleteReceipt = await this.repository.deleteNodes([logicalId]);
+            await this.#awaitReceiptDurable(deleteReceipt);
+            if (deleteReceipt?.materialized) await deleteReceipt.materialized;
+        } catch (error) {
+            console.warn('[LiveTabSync] failed to clean up logical tab created for closed or stopped native tab', tabId, logicalId, error);
+        }
     }
 
     async #importCreatedTab(initialTab) {
@@ -1217,7 +1282,9 @@ export class LiveTabSync {
         const tabId = tab.id;
         if (tabId === undefined || tabId === null) return;
         if (this.deferredMountCandidateTabs.has(tabId)) return;
-        const entry = { timer: null, handled: false, cancelWait: null };
+        // Capture the current stop epoch so a later stop() (which advances stopGeneration) invalidates this entry
+        // even if a continuation is already past the handled/map checks and suspended on an awaited Chrome call.
+        const entry = { timer: null, handled: false, cancelWait: null, generation: this.stopGeneration };
         this.deferredMountCandidateTabs.set(tabId, entry);
         const hardCap = new Promise(resolve => {
             // Waking this promise early on tab removal or stop lets the continuation observe entry.handled and exit.
@@ -1242,6 +1309,13 @@ export class LiveTabSync {
             }
             if (this.deferredMountCandidateTabs.get(tabId) === entry) this.deferredMountCandidateTabs.delete(tabId);
         };
+        // One shared liveness predicate for the continuation, the deferred import and the guarded record creation:
+        // the entry must still be the live candidate, not cancelled, from the current stop epoch, and the native tab
+        // must not be in the closing-suppression set.
+        const isCandidateActive = () => !entry.handled
+            && entry.generation === this.stopGeneration
+            && this.deferredMountCandidateTabs.get(tabId) === entry;
+        const isNativeCandidateActive = () => isCandidateActive() && !this.closingTabIds.has(tabId);
         const continuation = (async () => {
             try {
                 await Promise.race([
@@ -1249,14 +1323,14 @@ export class LiveTabSync {
                     hardCap
                 ]);
                 // The tab was closed or the sync stopped while waiting: never import a removed tab.
-                if (entry.handled || this.deferredMountCandidateTabs.get(tabId) !== entry) return;
+                if (!isCandidateActive()) return;
                 // A resolved token belonging to this exact native tab proves the mount path owns it; the mount method
                 // or its shared attachment helper attaches it to token.logicalId, so user-tab import must do nothing.
                 if (unresolvedTokens.some(token => token.tabId === tabId || token.createdTab?.id === tabId)) return;
                 if (this.repository.liveByNativeTabId.get(tabId)) return;
                 await this.#enqueueTabQueue(tabId, () => {
-                    if (entry.handled) return undefined;
-                    return this.#importDeferredCreatedTab(tabId);
+                    if (!isNativeCandidateActive()) return undefined;
+                    return this.#importDeferredCreatedTab(tabId, entry, isNativeCandidateActive);
                 });
             } catch (error) {
                 console.warn('[LiveTabSync] deferred mount candidate reconciliation failed', tabId, error);
@@ -1272,12 +1346,17 @@ export class LiveTabSync {
      * or the hard cap elapsed. Executes inside the same per-tab queue as sync/events and re-validates mapping,
      * ownership, token ownership and native liveness before creating any logical record.
      */
-    async #importDeferredCreatedTab(tabId) {
-        if (this.closingTabIds.has(tabId)) return;
+    async #importDeferredCreatedTab(tabId, entry, guard = null) {
+        const isActive = typeof guard === 'function'
+            ? guard
+            : () => Boolean(entry) && !entry.handled && entry.generation === this.stopGeneration && !this.closingTabIds.has(tabId);
+        if (!isActive()) return;
         if (this.repository.liveByNativeTabId.get(tabId)) return;
         if (this.ownership.has(tabId)) return;
         if (this.pendingMountTokens.some(token => !token.released && (token.tabId === tabId || token.createdTab?.id === tabId))) return;
         const located = await this.#locateNativeTab(tabId);
+        // Re-check lifecycle state after every await so stop() or tabs.onRemoved during chrome.tabs.get aborts the import.
+        if (!isActive()) return;
         if (located.exists !== true || !located.tab) return;
         const current = located.tab;
         if (current.id !== tabId) return;
@@ -1287,9 +1366,11 @@ export class LiveTabSync {
         if (this.ownership.has(tabId)) return;
         if (this.pendingMountTokens.some(token => !token.released && (token.tabId === tabId || token.createdTab?.id === tabId))) return;
         const sessionId = await this.#getWindowSession(current.windowId);
+        if (!isActive()) return;
         if (!sessionId) return;
         // Re-read native facts after the session lookup because the tab may have closed, moved, or been mounted meanwhile.
         const locatedLatest = await this.#locateNativeTab(tabId);
+        if (!isActive()) return;
         if (locatedLatest.exists !== true || !locatedLatest.tab) return;
         const latest = locatedLatest.tab;
         if (latest.id !== tabId) return;
@@ -1298,7 +1379,10 @@ export class LiveTabSync {
         if (this.repository.liveByNativeTabId.get(tabId)) return;
         if (this.ownership.has(tabId)) return;
         if (this.pendingMountTokens.some(token => !token.released && (token.tabId === tabId || token.createdTab?.id === tabId))) return;
-        await this.#createLogicalTabForNative(latest, sessionId);
+        if (!isActive()) return;
+        // Pass the lifecycle guard through record creation so every await (placement query, create, attach, liveness
+        // reads) re-validates stop/close state and a late completion cleans up any created node.
+        await this.#createLogicalTabForNative(latest, sessionId, { guard: isActive });
     }
 
     #handleTabCreated(tab) {
@@ -1401,11 +1485,29 @@ export class LiveTabSync {
     }
 
     /**
+     * Returns true when the native tab is closing or any of the supplied mapped logical ids has an active
+     * unmountLogicalIds call. Used to suppress stale-window refresh and migration while strict unmount is in flight.
+     */
+    #isMappingClosing(tabId, logicalIds) {
+        if (this.closingTabIds.has(tabId)) return true;
+        for (const logicalId of logicalIds) {
+            if (logicalId && (this.unmountingLogicalIds.get(logicalId) ?? 0) > 0) return true;
+        }
+        return false;
+    }
+
+    /**
      * Reconciles an existing live mapping during sync: the same logical node may have been moved by the user into a
      * window bound to another session, so migrate the existing logical node rather than blindly counting it attached
      * or creating a duplicate logical record in this session.
      */
     async #ensureExistingMappingInSession(tab, logicalId, sessionId) {
+        // A native tab already in closingTabIds (owned by unmountLogicalIds) or a logical id with an active unmount
+        // must never be refreshed or counted attached: attachLive would overwrite the strict checkpoint's
+        // unmountPending/lifecycle state mid-unmount. Report a closing skip so syncWindowToSession counts it skipped.
+        const mappedLogicalId = this.repository.liveByNativeTabId.get(tab.id) ?? logicalId;
+        const isClosing = () => this.#isMappingClosing(tab.id, [logicalId, mappedLogicalId]);
+        if (isClosing()) return 'skipped-closing';
         const node = await this.repository.getNode(logicalId);
         if (!node || node.kind !== 'tab') return 'skipped';
         if (node.sessionId === sessionId) {
@@ -1422,6 +1524,8 @@ export class LiveTabSync {
             }
             const storedLink = existingLinks.find(link => link && link.nativeTabId === tab.id) ?? null;
             if (!storedLink || storedLink.windowId !== tab.windowId) {
+                // Re-check after the live-link read await because unmount could have started while it was pending.
+                if (isClosing()) return 'skipped-closing';
                 try {
                     const snapshot = this.#nativeSnapshot({
                         ...tab,
@@ -1430,7 +1534,9 @@ export class LiveTabSync {
                     const attachReceipt = await this.repository.attachLive(snapshot, logicalId);
                     await this.#awaitReceiptDurable(attachReceipt);
                 } catch (error) {
+                    // A failed attachLive leaves the stored row untouched (still old windowId); never report attached.
                     console.warn('[LiveTabSync] failed to refresh stale live link window for existing mapping', logicalId, error);
+                    return 'failed-refresh';
                 }
             }
             return 'attached';

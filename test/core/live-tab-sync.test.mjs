@@ -2032,9 +2032,11 @@ test('syncWindowToSession never clears unmountPending while an unmount checkpoin
     assert.equal(unmountSettled, false);
 
     // While the durable checkpoint is gated and the native tab is still open, window sync observes the row but must not clear unmountPending.
+    // The mapping is closing/unmounting, so finding 2's contract counts it skipped rather than attached (and never refreshes it).
     const syncResult = await liveTabSync.syncWindowToSession(1, sessionId);
-    assert.equal(syncResult.attached, 1);
+    assert.equal(syncResult.attached, 0);
     assert.equal(syncResult.created, 0);
+    assert.equal(syncResult.skipped, 1);
     assert.equal(clearCalls.filter(ids => ids.includes(tab.id)).length, 0, 'clearUnmountPending must never be called with a closing native tab id');
     assert.equal(clearCalls.length, 0, 'no unmountPending row may be cleared during an active unmount');
     assert.equal(unmountSettled, false);
@@ -2076,4 +2078,287 @@ test('syncWindowToSession refreshes stale liveLink windowId for an existing same
     assert.equal(repository.liveByNativeTabId.get(420), logical.logicalId);
     assert.equal((await harness.readNodes()).length, 1);
     assert.equal((await mock.tabs.query({ windowId: 1 })).length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Re-review fix 3 defect 1: deferred mount import must honor stop() and close
+// ---------------------------------------------------------------------------
+
+test('stop during deferred mount import prevents logical node and live link for deferred tab', async () => {
+    const harness = await createSyncHarness({ mountTokenTimeoutMs: 30 });
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const saved = await harness.createLogicalTab({ url: 'https://saved-stop-witness.example/page', title: 'Saved stop witness' });
+    assert.equal(saved.logicalId, 'logical-2');
+    // A slow create leaves the same-window mount token unresolved past mountTokenTimeoutMs so tab 777 is deferred.
+    mock.nextTabId = 1000;
+    mock.deferCreatedEmit = true;
+    let releaseCreate;
+    const createGate = new Promise(resolve => { releaseCreate = resolve; });
+    let enteredCreateResolve;
+    const enteredCreate = new Promise(resolve => { enteredCreateResolve = resolve; });
+    mock.createHook = async () => {
+        enteredCreateResolve();
+        await createGate;
+    };
+    const mountPromise = liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    await enteredCreate;
+    const userTab = mock.seedTab({ windowId: 1, index: 1, id: 777, url: 'https://stop-deferred-witness.example/b', title: 'Stop deferred witness' });
+    mock.emitCreated(userTab.id);
+    await waitFor(() => liveTabSync.deferredMountCandidateTabs.has(777), 'user tab deferred during unresolved mount');
+    const deferredEntry = liveTabSync.deferredMountCandidateTabs.get(777);
+    assert.ok(deferredEntry.continuation, 'deferred candidate must expose its continuation for draining');
+
+    // Gate the first chrome.tabs.get(777) issued by the deferred-import continuation. The initial onCreated import
+    // already completed into the deferred state before this gate is armed, so only the continuation is intercepted.
+    const originalGet = mock.tabs.get;
+    let enteredGetResolve;
+    const enteredGet = new Promise(resolve => { enteredGetResolve = resolve; });
+    let releaseGet;
+    const getGate = new Promise(resolve => { releaseGet = resolve; });
+    let gatedDeferredGet = false;
+    mock.tabs.get = async tabId => {
+        if (!gatedDeferredGet && tabId === 777) {
+            gatedDeferredGet = true;
+            enteredGetResolve();
+            await getGate;
+        }
+        return originalGet.call(mock.tabs, tabId);
+    };
+
+    releaseCreate();
+    const result = await mountPromise;
+    mock.createHook = null;
+    mock.deferCreatedEmit = false;
+    assert.equal(result.action, 'mounted');
+    assert.equal(result.tabId, 1000);
+    await enteredGet;
+    assert.equal(gatedDeferredGet, true, 'deferred import must reach the gated tabs.get');
+
+    liveTabSync.stop();
+    assert.equal(liveTabSync.deferredMountCandidateTabs.size, 0, 'stop must drop deferred candidates synchronously');
+    releaseGet();
+    await deferredEntry.continuation;
+    await waitFor(() => !liveTabSync.tabQueues.has(777), 'deferred tab queue drained after stop', 1000);
+
+    const nodes = await harness.readNodes();
+    const links = await harness.readLiveLinks();
+    mock.tabs.get = originalGet;
+    assert.equal(liveTabSync.deferredMountCandidateTabs.size, 0);
+    assert.equal(nodes.some(node => node.url === 'https://stop-deferred-witness.example/b'), false, 'stopped sync must never create a logical node for deferred tab 777');
+    assert.equal(nodes.length, 1, 'only the pre-existing saved logical tab may remain');
+    assert.equal(links.filter(link => link.nativeTabId === 777).length, 0, 'stopped sync must never attach a live link for tab 777');
+    assert.equal(repository.liveByNativeTabId.has(777), false);
+});
+
+test('external close during deferred mount placement leaves no logical node or live link', async () => {
+    const harness = await createSyncHarness({ mountTokenTimeoutMs: 30 });
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const saved = await harness.createLogicalTab({ url: 'https://saved-close-witness.example/page', title: 'Saved close witness' });
+    assert.equal(saved.logicalId, 'logical-2');
+    mock.nextTabId = 1000;
+    mock.deferCreatedEmit = true;
+    let releaseCreate;
+    const createGate = new Promise(resolve => { releaseCreate = resolve; });
+    let enteredCreateResolve;
+    const enteredCreate = new Promise(resolve => { enteredCreateResolve = resolve; });
+    mock.createHook = async () => {
+        enteredCreateResolve();
+        await createGate;
+    };
+    const mountPromise = liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    await enteredCreate;
+    const userTab = mock.seedTab({ windowId: 1, index: 1, id: 777, url: 'https://close-deferred-witness.example/b', title: 'Close deferred witness' });
+    mock.emitCreated(userTab.id);
+    await waitFor(() => liveTabSync.deferredMountCandidateTabs.has(777), 'user tab deferred during unresolved mount');
+    const deferredEntry = liveTabSync.deferredMountCandidateTabs.get(777);
+    assert.ok(deferredEntry.continuation, 'deferred candidate must expose its continuation for draining');
+
+    // Gate the window chrome.tabs.query issued by #collectWindowTabsForPlacement inside #createLogicalTabForNative
+    // after the deferred-import liveness check.
+    const queryGate = mock.blockNextQuery();
+    releaseCreate();
+    const result = await mountPromise;
+    mock.createHook = null;
+    mock.deferCreatedEmit = false;
+    assert.equal(result.action, 'mounted');
+    await queryGate.entered;
+    mock.closeTabExternally(777);
+    assert.equal(liveTabSync.deferredMountCandidateTabs.has(777), false, 'close must drop the deferred candidate');
+    queryGate.release();
+    await deferredEntry.continuation;
+    await waitFor(() => !liveTabSync.tabQueues.has(777), 'deferred tab queue drained after close', 1000);
+
+    const nodes = await harness.readNodes();
+    const links = await harness.readLiveLinks();
+    assert.equal(nodes.some(node => node.url === 'https://close-deferred-witness.example/b'), false, 'closed deferred tab must leave no logical node behind');
+    assert.equal(nodes.length, 1, 'only the pre-existing saved logical tab may remain');
+    assert.equal(links.filter(link => link.nativeTabId === 777).length, 0);
+    assert.equal(repository.liveByNativeTabId.has(777), false);
+    const session = await repository.getSession(harness.sessionId);
+    if (session) assert.equal(session.logicalTabCount, 1, 'session logicalTabCount must exclude the cleaned-up closed tab');
+});
+
+test('external close while deferred logical creation materializes removes the just-created logical node', async () => {
+    const harness = await createSyncHarness({ mountTokenTimeoutMs: 30 });
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const saved = await harness.createLogicalTab({ url: 'https://saved-create-cleanup.example/page', title: 'Saved create cleanup' });
+    mock.nextTabId = 1000;
+    mock.deferCreatedEmit = true;
+    let releaseCreate;
+    const createGate = new Promise(resolve => { releaseCreate = resolve; });
+    let enteredCreateResolve;
+    const enteredCreate = new Promise(resolve => { enteredCreateResolve = resolve; });
+    mock.createHook = async () => {
+        enteredCreateResolve();
+        await createGate;
+    };
+    const mountPromise = liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    await enteredCreate;
+    const userTab = mock.seedTab({ windowId: 1, index: 1, id: 779, url: 'https://close-after-create-witness.example/b', title: 'Close after create witness' });
+    mock.emitCreated(userTab.id);
+    await waitFor(() => liveTabSync.deferredMountCandidateTabs.has(779), 'user tab deferred during unresolved mount');
+    const deferredEntry = liveTabSync.deferredMountCandidateTabs.get(779);
+    assert.ok(deferredEntry.continuation);
+
+    // Gate repository.createTab for the deferred tab so the external close arrives after creation is requested but
+    // before its materialization resolves; the post-create lifecycle guard must delete the just-created logical node.
+    const originalCreateTab = repository.createTab.bind(repository);
+    let enteredCreateTabResolve;
+    const enteredCreateTab = new Promise(resolve => { enteredCreateTabResolve = resolve; });
+    let releaseCreateTab;
+    const createTabGate = new Promise(resolve => { releaseCreateTab = resolve; });
+    let gatedCreateTab = false;
+    repository.createTab = async args => {
+        if (!gatedCreateTab && args && args.url === 'https://close-after-create-witness.example/b') {
+            gatedCreateTab = true;
+            enteredCreateTabResolve();
+            await createTabGate;
+        }
+        return originalCreateTab(args);
+    };
+
+    releaseCreate();
+    const result = await mountPromise;
+    mock.createHook = null;
+    mock.deferCreatedEmit = false;
+    assert.equal(result.action, 'mounted');
+    await enteredCreateTab;
+    mock.closeTabExternally(779);
+    releaseCreateTab();
+    await deferredEntry.continuation;
+    await waitFor(() => !liveTabSync.tabQueues.has(779), 'deferred tab queue drained after post-create close', 1000);
+
+    const nodes = await harness.readNodes();
+    const links = await harness.readLiveLinks();
+    repository.createTab = originalCreateTab;
+    assert.equal(nodes.some(node => node.url === 'https://close-after-create-witness.example/b'), false, 'post-create cleanup must delete the logical node created for closed tab 779');
+    assert.equal(nodes.length, 1, 'only the pre-existing saved logical tab may remain');
+    assert.equal(links.filter(link => link.nativeTabId === 779).length, 0);
+    assert.equal(repository.liveByNativeTabId.has(779), false);
+});
+
+// ---------------------------------------------------------------------------
+// Re-review fix 3 defect 2: active unmount suppresses stale same-session refresh
+// ---------------------------------------------------------------------------
+
+test('syncWindowToSession skips stale same-session refresh while unmount is actively in flight', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    liveTabSync.start();
+    const logical = await harness.createLogicalTab({ sessionId, url: 'https://unmount-refresh-witness.example/page', title: 'Unmount refresh witness' });
+    assert.equal(logical.logicalId, 'logical-2');
+    const nativeTab = mock.seedTab({ windowId: 1, index: 0, id: 420, url: logical.url, title: logical.title });
+    await harness.attachNative(nativeTab, logical.logicalId);
+    assert.equal((await harness.readLiveLinks()).find(link => link.nativeTabId === 420)?.windowId, 1);
+    // Simulate a missed onMoved relocation into window 2 before the unmount checkpoint starts.
+    mock.addWindow(2);
+    harness.windowSessions.set(2, sessionId);
+    mock.tabsById.get(420).windowId = 2;
+    mock.tabsById.get(420).index = 0;
+
+    let releaseDurable;
+    const durableGate = new Promise(resolve => { releaseDurable = resolve; });
+    repository.commitLiveMetadataCheckpoint = async (links, metadata) => {
+        const nodeReceipt = await repository.updateTabMetadata(logical.logicalId, metadata);
+        const rows = await repository.store.readAll('liveLinks');
+        const marked = rows.map(row => row.nativeTabId === 420 ? { ...row, unmountPending: true } : row);
+        const flagReceipt = await repository.replaceLiveLinks(marked);
+        await flagReceipt.materialized;
+        return {
+            seq: nodeReceipt.seq,
+            value: undefined,
+            durable: durableGate.then(() => Promise.all([nodeReceipt.durable, flagReceipt.durable])).then(() => undefined),
+            materialized: durableGate.then(() => undefined)
+        };
+    };
+    let attachLiveCalls = 0;
+    const originalAttachLive = repository.attachLive.bind(repository);
+    repository.attachLive = async (...args) => {
+        attachLiveCalls += 1;
+        return originalAttachLive(...args);
+    };
+
+    let unmountSettled = false;
+    const unmountPromise = liveTabSync.unmountLogicalIds([logical.logicalId]).then(result => {
+        unmountSettled = true;
+        return result;
+    });
+    await waitFor(async () => (await harness.readLiveLinks()).find(row => row.nativeTabId === 420)?.unmountPending === true, 'unmountPending row materialized while durable gated');
+    assert.equal(unmountSettled, false);
+
+    const syncResult = await liveTabSync.syncWindowToSession(2, sessionId);
+    assert.equal(syncResult.attached, 0, 'closing/unmounting mapping must not be reported as attached');
+    assert.equal(syncResult.created, 0);
+    assert.equal(syncResult.skipped, 1, 'closing/unmounting mapping must be counted as skipped');
+    assert.equal(attachLiveCalls, 0, 'stale window refresh must not call attachLive while unmount is active');
+    let rows = await harness.readLiveLinks();
+    let row420 = rows.find(row => row.nativeTabId === 420);
+    assert.ok(row420);
+    assert.equal(row420.windowId, 1, 'stale refresh must not mutate windowId mid-unmount');
+    assert.equal(row420.unmountPending, true, 'unmountPending must remain true until durable checkpoint and close complete');
+    assert.equal(unmountSettled, false);
+
+    releaseDurable();
+    const unmountResult = await unmountPromise;
+    assert.deepEqual(unmountResult, { unmountedIds: [logical.logicalId], failedIds: [] });
+    assert.equal(mock.tabsById.has(420), false, 'unmount must close the native tab after durable release');
+    await waitFor(async () => (await harness.readLiveLinks()).filter(row => row.nativeTabId === 420).length === 0, 'live link removed after unmount');
+    rows = await harness.readLiveLinks();
+    assert.equal(rows.some(row => row.nativeTabId === 420), false);
+    assert.equal(repository.liveByNativeTabId.has(420), false);
+});
+
+// ---------------------------------------------------------------------------
+// Re-review fix 3 defect 3: failed stale refresh must not report attached
+// ---------------------------------------------------------------------------
+
+test('syncWindowToSession reports failed stale liveLink window refresh as skipped', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    const logical = await harness.createLogicalTab({ sessionId, url: 'https://window-refresh-failure.example/page', title: 'Window refresh failure' });
+    const nativeTab = mock.seedTab({ windowId: 1, index: 0, id: 421, url: logical.url, title: logical.title });
+    await harness.attachNative(nativeTab, logical.logicalId);
+    mock.addWindow(2);
+    harness.windowSessions.set(2, sessionId);
+    mock.tabsById.get(421).windowId = 2;
+    mock.tabsById.get(421).index = 0;
+    let attachCalls = 0;
+    repository.attachLive = async () => {
+        attachCalls += 1;
+        throw new Error('simulated attachLive failure during stale refresh');
+    };
+    const result = await liveTabSync.syncWindowToSession(2, sessionId);
+    assert.equal(attachCalls, 1, 'stale refresh must attempt attachLive exactly once');
+    assert.equal(result.attached, 0, 'failed stale refresh must not be counted as attached');
+    assert.equal(result.created, 0);
+    assert.equal(result.skipped, 1, 'failed stale refresh must be counted as skipped');
+    const links = await harness.readLiveLinks();
+    const row = links.find(link => link.nativeTabId === 421);
+    assert.ok(row, 'pre-existing live link row must remain');
+    assert.equal(row.windowId, 1, 'stored row must keep its old windowId after failed refresh');
+    assert.equal(row.logicalId, logical.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(421), logical.logicalId);
 });
