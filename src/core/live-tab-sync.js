@@ -256,6 +256,9 @@ export class LiveTabSync {
         bind(this.chrome.tabs, 'onUpdated', (tabId, changeInfo, tab) => this.#handleTabUpdated(tabId, changeInfo ?? {}, tab));
         bind(this.chrome.tabs, 'onRemoved', (tabId, removeInfo) => this.#handleTabRemoved(tabId, removeInfo ?? {}));
         bind(this.chrome.tabs, 'onMoved', (tabId, moveInfo) => this.#handleTabMoved(tabId, moveInfo ?? {}));
+        // Chrome fires tabs.onMoved only for moves within one window; a cross-window native move delivers
+        // tabs.onAttached with the destination window, so logical migration must listen for that too.
+        bind(this.chrome.tabs, 'onAttached', (tabId, attachInfo) => this.#handleTabAttached(tabId, attachInfo ?? {}));
         bind(this.chrome.tabs, 'onActivated', activeInfo => this.#handleTabActivated(activeInfo ?? {}));
         bind(this.chrome.tabGroups, 'onCreated', group => this.#handleTabGroupCreated(group));
         bind(this.chrome.tabGroups, 'onUpdated', group => this.#handleTabGroupUpdated(group));
@@ -1850,6 +1853,20 @@ export class LiveTabSync {
             })().catch(error => console.warn('[LiveTabSync] failed to resolve moved tab window', tabId, error));
             return;
         }
+        this.#enqueueWindowMoveQueue(windowId, () => this.#processMovedTab(tabId, windowId));
+    }
+
+    /**
+     * Cross-window native move follow-up: Chrome emits tabs.onDetached + tabs.onAttached instead of tabs.onMoved.
+     * Reuses the same destination-window move queue and guarded migration/refresh path as an in-window onMoved,
+     * so a live logical tab dragged between windows keeps its identity and follows its window's session binding.
+     * If a browser build also emits onMoved, the second queued pass observes the already-updated state as a no-op.
+     */
+    #handleTabAttached(tabId, attachInfo) {
+        if (tabId === undefined || tabId === null) return;
+        if (this.protectedTabIds.has(tabId) || this.ownership.has(tabId) || this.closingTabIds.has(tabId)) return;
+        const windowId = Number.isInteger(attachInfo?.newWindowId) ? attachInfo.newWindowId : null;
+        if (windowId === null) return;
         this.#enqueueWindowMoveQueue(windowId, () => this.#processMovedTab(tabId, windowId));
     }
 

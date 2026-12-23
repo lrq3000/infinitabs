@@ -85,6 +85,8 @@ class MockChrome {
             onUpdated: new MockEvent(),
             onRemoved: new MockEvent(),
             onMoved: new MockEvent(),
+            onDetached: new MockEvent(),
+            onAttached: new MockEvent(),
             onActivated: new MockEvent(),
             query: async queryInfo => {
                 if (this.queryGate) {
@@ -180,8 +182,15 @@ class MockChrome {
                     targetTabs.splice(targetIndex, 0, tab);
                     // Assign indices in the new array order; sorting by the old indices would undo the requested move.
                     targetTabs.forEach((candidate, position) => { candidate.index = position; });
-                    this.operationLog.push({ op: 'tabs.move', tabId, index: targetIndex });
-                    this.tabs.onMoved.emit(tabId, { windowId: targetWindowId, fromIndex, toIndex: targetIndex });
+                    this.operationLog.push({ op: 'tabs.move', tabId, index: targetIndex, sourceWindowId, targetWindowId });
+                    // Real Chrome emits tabs.onMoved only for moves within one window; cross-window moves deliver
+                    // onDetached followed by onAttached with the destination window.
+                    if (targetWindowId === sourceWindowId) {
+                        this.tabs.onMoved.emit(tabId, { windowId: targetWindowId, fromIndex, toIndex: targetIndex });
+                    } else {
+                        this.tabs.onDetached.emit(tabId, { oldWindowId: sourceWindowId, oldPosition: fromIndex });
+                        this.tabs.onAttached.emit(tabId, { newWindowId: targetWindowId, newPosition: targetIndex });
+                    }
                     moved.push(this.#snapshot(tab));
                 }
                 return Array.isArray(ids) ? moved : moved[0];
@@ -545,6 +554,7 @@ test('start is idempotent and stop removes listeners or safely falls back when r
     assert.equal(mock.tabs.onCreated.listenerCount, 1);
     assert.equal(mock.tabs.onUpdated.listenerCount, 1);
     assert.equal(mock.tabs.onMoved.listenerCount, 1);
+    assert.equal(mock.tabs.onAttached.listenerCount, 1);
     assert.equal(mock.tabGroups.onUpdated.listenerCount, 1);
 
     // A mapped live tab with a pending ungroup timer must have the timer cancelled by stop.
@@ -559,6 +569,7 @@ test('start is idempotent and stop removes listeners or safely falls back when r
     assert.equal(mock.tabs.onCreated.listenerCount, 0);
     assert.equal(mock.tabs.onUpdated.listenerCount, 0);
     assert.equal(mock.tabs.onMoved.listenerCount, 0);
+    assert.equal(mock.tabs.onAttached.listenerCount, 0);
     assert.equal(mock.tabGroups.onUpdated.listenerCount, 0);
     // Stopped instance ignores retained callbacks even if a mock cannot remove them.
     const retained = [...mock.tabs.onUpdated.ordered];
@@ -1550,6 +1561,48 @@ test('syncWindowToSession migrates an existing live mapping whose logical node b
     assert.equal(links[0].logicalId, logical.logicalId);
     assert.equal(links[0].sessionId, s2);
     assert.equal(links[0].windowId, 2);
+});
+
+test('tabs.onAttached without onMoved migrates a cross-window tab and ignores protected bridge tab ids', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId: s1 } = harness;
+    liveTabSync.start();
+    const secondSessionReceipt = await repository.createSession({ name: 'Attach Destination' });
+    await secondSessionReceipt.materialized;
+    const s2 = secondSessionReceipt.value.sessionId;
+    mock.addWindow(2);
+    harness.windowSessions.set(2, s2);
+    const tab = mock.seedTab({ windowId: 1, index: 0, id: 466, url: 'https://on-attached.example/page', title: 'On Attached' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'tab imported before onAttached move');
+    const logicalId = repository.liveByNativeTabId.get(466);
+    assert.ok(logicalId);
+    // Real Chrome does not emit tabs.onMoved for cross-window moves; deliver only tabs.onAttached with the tab now in window 2.
+    mock.tabsById.get(466).windowId = 2;
+    mock.tabs.onAttached.emit(466, { newWindowId: 2, newPosition: 0 });
+    await waitFor(async () => {
+        const node = await repository.getNode(logicalId);
+        const links = await harness.readLiveLinks();
+        const row = links.find(link => link.nativeTabId === 466);
+        return node && node.sessionId === s2 && row && row.windowId === 2 && row.sessionId === s2;
+    }, 'onAttached migrated logical tab into destination session');
+    const movedNode = await repository.getNode(logicalId);
+    assert.equal(movedNode.containerId, s2);
+    assert.equal((await harness.readNodes()).filter(node => node.logicalId === logicalId).length, 1);
+
+    // A protected workspace bridge id must never be migrated by an attach event.
+    const protectedTab = mock.seedTab({ windowId: 1, index: 0, id: 467, url: 'https://protected-attach.example/page', title: 'Protected Attach' });
+    mock.emitCreated(protectedTab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).some(link => link.nativeTabId === 467), 'protected candidate imported before protection');
+    const protectedLogicalId = repository.liveByNativeTabId.get(467);
+    assert.ok(protectedLogicalId);
+    liveTabSync.addProtectedTabId(467);
+    mock.tabsById.get(467).windowId = 2;
+    mock.tabs.onAttached.emit(467, { newWindowId: 2, newPosition: 1 });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal((await repository.getNode(protectedLogicalId)).sessionId, s1, 'protected bridge id must not migrate across sessions');
+    const protectedRow = (await harness.readLiveLinks()).find(link => link.nativeTabId === 467);
+    assert.equal(protectedRow.windowId, 1, 'protected bridge link windowId must remain unchanged');
 });
 
 test('moving a native tab to an unbound window refreshes live link windowId and keeps the logical session', async () => {
