@@ -248,7 +248,13 @@ def run_flow_schema(page, database_name):
                 after: summarizePage(await store.queryContainerPage('container-a', { afterLabel: labels[1], limit: 2 })),
                 before: summarizePage(await store.queryContainerPage('container-a', { beforeLabel: labels[3], limit: 2 })),
                 all: summarizePage(await store.queryContainerPage('container-a', { limit: 10 })),
-                afterLast: summarizePage(await store.queryContainerPage('container-a', { afterLabel: labels[4], limit: 2 }))
+                afterLast: summarizePage(await store.queryContainerPage('container-a', { afterLabel: labels[4], limit: 2 })),
+                afterBeforeFirst: summarizePage(await store.queryContainerPage('container-a', { afterLabel: 1, limit: 2 })),
+                afterExactFirst: summarizePage(await store.queryContainerPage('container-a', { afterLabel: labels[0], limit: 10 })),
+                beforeBeyondLast: summarizePage(await store.queryContainerPage('container-a', { beforeLabel: labels[4] + 1, limit: 10 })),
+                beforeExactFirst: summarizePage(await store.queryContainerPage('container-a', { beforeLabel: labels[0], limit: 2 })),
+                beforeBetween: summarizePage(await store.queryContainerPage('container-a', { beforeLabel: labels[2] + 1, limit: 2 })),
+                betweenEmpty: summarizePage(await store.queryContainerPage('container-a', { afterLabel: labels[1], beforeLabel: labels[1] + 1, limit: 5 }))
             };
 
             let uniqueRejected = false;
@@ -299,6 +305,18 @@ def run_flow_schema(page, database_name):
                 journalRow: await store.read('opJournal', 1)
             };
             const strictDurabilitySupported = store.strictDurabilitySupported;
+            let invalidDurabilityRejected = false;
+            let invalidDurabilityError = null;
+            try {
+                await store.runTransaction(['meta'], 'readwrite', tx => {
+                    tx.put('meta', { key: 'invalid-durability', value: 1 });
+                }, { durability: 'bogus' });
+            } catch (error) {
+                invalidDurabilityRejected = error instanceof TypeError;
+                invalidDurabilityError = String(error && error.message ? error.message : error);
+            }
+            const invalidDurabilityMeta = await store.read('meta', 'invalid-durability');
+            const strictDurabilitySupportedAfterInvalid = store.strictDurabilitySupported;
             store.close();
             return {
                 schema,
@@ -312,7 +330,11 @@ def run_flow_schema(page, database_name):
                 strictDurabilitySupported,
                 rollbackRejected,
                 rollbackError,
-                rollbackState
+                rollbackState,
+                invalidDurabilityRejected,
+                invalidDurabilityError,
+                invalidDurabilityMeta: invalidDurabilityMeta || null,
+                strictDurabilitySupportedAfterInvalid
             };
         }""",
         {"databaseName": database_name},
@@ -406,6 +428,235 @@ def run_flow_reopen(page, database_name):
             };
             thirdStore.close();
             return { seededJournal, nodesBeforeReplay, replayState, liveState, persisted };
+        }""",
+        {"databaseName": database_name},
+    )
+
+
+def run_flow_pipeline_abort(page, database_name):
+    """Real MutationPipeline materialization abort rollback, retained journal row, and fresh-init replay."""
+    return page.evaluate(
+        """async ({ databaseName }) => {
+            const { LogicalStore } = await import('/src/core/logical-store.js');
+            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
+            const store = new LogicalStore({ databaseName });
+            await store.open();
+            const originalRunTransaction = store.runTransaction.bind(store);
+            let abortInjected = false;
+            // Harness hook: let the production materialization scope submit real IDB requests, then throw so IndexedDB aborts the whole transaction.
+            store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
+                const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+                if (!abortInjected && mode === 'readwrite' && names.includes('nodes') && names.includes('opJournal')) {
+                    abortInjected = true;
+                    return originalRunTransaction(storeNames, mode, tx => {
+                        scopeFn(tx);
+                        throw new Error('injected materialization abort');
+                    }, options);
+                }
+                return originalRunTransaction(storeNames, mode, scopeFn, options);
+            };
+            const pipeline = new MutationPipeline({ store });
+            await pipeline.init();
+            const receipt = pipeline.enqueueWrites([
+                {
+                    store: 'nodes', key: 'abort-rollback-node', op: 'put',
+                    value: {
+                        logicalId: 'abort-rollback-node', sessionId: 'session-abort', kind: 'tab',
+                        containerId: 'session-abort', label: 1048576, revision: 1,
+                        url: 'https://example.test/abort', title: 'Abort Rollback Node'
+                    }
+                },
+                {
+                    store: 'exportOutbox', key: 'abort-rollback-node', op: 'put',
+                    value: {
+                        logicalId: 'abort-rollback-node', seq: 9, operation: 'upsert', nodeKind: 'tab',
+                        bookmarkId: null, dirtyContent: true, dirtyPosition: true, dirtyGroupMeta: false,
+                        anchorLogicalId: null, positionRelation: null, tombstone: null, revision: 1
+                    }
+                },
+                {
+                    store: 'liveLinks', key: 501, op: 'put',
+                    value: {
+                        nativeTabId: 501, logicalId: 'abort-rollback-node', sessionId: 'session-abort',
+                        windowId: 1, nativeGroupId: -1, lastKnownUrl: 'https://example.test/abort',
+                        lastKnownTitle: 'Abort Rollback Node', lastKnownIndex: 0,
+                        lastPersistedUrl: 'https://example.test/abort', lastPersistedTitle: 'Abort Rollback Node',
+                        updatedAt: 501
+                    }
+                }
+            ]);
+            await receipt.durable;
+            let materializedRejected = false;
+            let materializedError = null;
+            try {
+                await receipt.materialized;
+            } catch (error) {
+                materializedRejected = true;
+                materializedError = String(error && error.message ? error.message : error);
+            }
+            let pendingError = null;
+            try {
+                await pipeline.materializePending();
+            } catch (error) {
+                pendingError = String(error && error.message ? error.message : error);
+            }
+            const summarizeHealth = health => ({
+                initialized: health.initialized,
+                closed: health.closed,
+                pendingCount: health.pendingCount,
+                lastAllocatedSeq: health.lastAllocatedSeq,
+                lastMaterializedSeq: health.lastMaterializedSeq,
+                strictDurabilitySupported: health.strictDurabilitySupported,
+                strictDurabilityRequests: health.strictDurabilityRequests,
+                terminalErrorMessage: health.terminalError ? String(health.terminalError.message || health.terminalError) : null
+            });
+            const afterAbort = {
+                abortInjected,
+                receiptSeq: receipt.seq,
+                journalRows: await store.readAll('opJournal'),
+                node: (await store.read('nodes', 'abort-rollback-node')) || null,
+                outbox: (await store.read('exportOutbox', 'abort-rollback-node')) || null,
+                liveLink: (await store.read('liveLinks', 501)) || null,
+                lastAllocatedSeq: await store.read('meta', 'lastAllocatedSeq'),
+                lastMaterializedSeq: await store.read('meta', 'lastMaterializedSeq'),
+                materializedRejected,
+                materializedError,
+                pendingError,
+                health: summarizeHealth(pipeline.getHealth())
+            };
+            await pipeline.close();
+
+            const recoveryPipeline = new MutationPipeline({ store });
+            await recoveryPipeline.init();
+            const afterReplay = {
+                node: (await store.read('nodes', 'abort-rollback-node')) || null,
+                outbox: (await store.read('exportOutbox', 'abort-rollback-node')) || null,
+                liveLink: (await store.read('liveLinks', 501)) || null,
+                journalRows: await store.readAll('opJournal'),
+                lastAllocatedSeq: await store.read('meta', 'lastAllocatedSeq'),
+                lastMaterializedSeq: await store.read('meta', 'lastMaterializedSeq'),
+                health: summarizeHealth(recoveryPipeline.getHealth())
+            };
+            await recoveryPipeline.close();
+            store.close();
+
+            const verifyStore = new LogicalStore({ databaseName });
+            await verifyStore.open();
+            const persisted = {
+                node: (await verifyStore.read('nodes', 'abort-rollback-node')) || null,
+                outbox: (await verifyStore.read('exportOutbox', 'abort-rollback-node')) || null,
+                liveLink: (await verifyStore.read('liveLinks', 501)) || null,
+                journalRows: await verifyStore.readAll('opJournal')
+            };
+            verifyStore.close();
+            return { afterAbort, afterReplay, persisted };
+        }""",
+        {"databaseName": database_name},
+    )
+
+
+def run_flow_watermark_batch(page, database_name):
+    """Real IndexedDB proof that a paused serial journal batch commits only that batch's maximum seq."""
+    return page.evaluate(
+        """async ({ databaseName }) => {
+            const { LogicalStore } = await import('/src/core/logical-store.js');
+            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
+            const store = new LogicalStore({ databaseName });
+            await store.open();
+            const originalRunTransaction = store.runTransaction.bind(store);
+            let releaseGate;
+            const gate = new Promise(resolve => { releaseGate = resolve; });
+            let signalEntered;
+            const entered = new Promise(resolve => { signalEntered = resolve; });
+            let gateTriggered = false;
+            // Pause the first materialization transaction after its journal transaction committed and after all three items were enqueued in memory.
+            store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
+                const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+                if (!gateTriggered && mode === 'readwrite' && names.includes('nodes') && names.includes('opJournal')) {
+                    gateTriggered = true;
+                    signalEntered();
+                    await gate;
+                }
+                return originalRunTransaction(storeNames, mode, scopeFn, options);
+            };
+            const pipeline = new MutationPipeline({ store, maxBatchSize: 1 });
+            await pipeline.init();
+            const receipts = [];
+            for (let index = 0; index < 3; index += 1) {
+                const logicalId = `watermark-node-${index + 1}`;
+                receipts.push(pipeline.enqueueWrites([
+                    {
+                        store: 'nodes', key: logicalId, op: 'put',
+                        value: {
+                            logicalId, sessionId: 'session-watermark', kind: 'tab',
+                            containerId: 'session-watermark', label: 1048576 * (index + 1), revision: 1,
+                            url: `https://example.test/watermark-${index + 1}`, title: `Watermark ${index + 1}`
+                        }
+                    },
+                    {
+                        store: 'exportOutbox', key: logicalId, op: 'put',
+                        value: {
+                            logicalId, seq: index + 1, operation: 'upsert', nodeKind: 'tab',
+                            bookmarkId: null, dirtyContent: true, dirtyPosition: true, dirtyGroupMeta: false,
+                            anchorLogicalId: null, positionRelation: null, tombstone: null, revision: 1
+                        }
+                    }
+                ]));
+            }
+            await Promise.all([receipts[0].durable, entered]);
+            const partial = {
+                gateTriggered,
+                seqs: receipts.map(receipt => receipt.seq),
+                journalSeqs: (await store.readAll('opJournal')).map(row => row.seq),
+                lastAllocatedSeq: await store.read('meta', 'lastAllocatedSeq'),
+                lastMaterializedSeq: await store.read('meta', 'lastMaterializedSeq'),
+                nodeIds: (await store.readAll('nodes')).map(node => node.logicalId),
+                outboxIds: (await store.readAll('exportOutbox')).map(record => record.logicalId),
+                pendingCount: pipeline.getPendingCount(),
+                health: pipeline.getHealth()
+            };
+            releaseGate();
+            await Promise.all(receipts.map(receipt => receipt.materialized));
+            const final = {
+                journalRows: await store.readAll('opJournal'),
+                nodeIds: (await store.readAll('nodes')).map(node => node.logicalId).sort(),
+                outboxIds: (await store.readAll('exportOutbox')).map(record => record.logicalId).sort(),
+                lastAllocatedSeq: await store.read('meta', 'lastAllocatedSeq'),
+                lastMaterializedSeq: await store.read('meta', 'lastMaterializedSeq'),
+                health: pipeline.getHealth()
+            };
+            await pipeline.close();
+            store.close();
+            return {
+                partial: {
+                    gateTriggered: partial.gateTriggered,
+                    seqs: partial.seqs,
+                    journalSeqs: partial.journalSeqs,
+                    lastAllocatedSeq: partial.lastAllocatedSeq,
+                    lastMaterializedSeq: partial.lastMaterializedSeq,
+                    nodeIds: partial.nodeIds,
+                    outboxIds: partial.outboxIds,
+                    pendingCount: partial.pendingCount,
+                    health: {
+                        initialized: partial.health.initialized,
+                        lastAllocatedSeq: partial.health.lastAllocatedSeq,
+                        lastMaterializedSeq: partial.health.lastMaterializedSeq
+                    }
+                },
+                final: {
+                    journalRows: final.journalRows,
+                    nodeIds: final.nodeIds,
+                    outboxIds: final.outboxIds,
+                    lastAllocatedSeq: final.lastAllocatedSeq,
+                    lastMaterializedSeq: final.lastMaterializedSeq,
+                    health: {
+                        initialized: final.health.initialized,
+                        lastAllocatedSeq: final.health.lastAllocatedSeq,
+                        lastMaterializedSeq: final.health.lastMaterializedSeq,
+                        pendingCount: final.health.pendingCount
+                    }
+                }
+            };
         }""",
         {"databaseName": database_name},
     )
@@ -563,6 +814,12 @@ def verify_schema_flow(result):
     assert pages["before"] == {"items": ["node-1", "node-2"], "labels": labels[1:3], "hasMoreBefore": True, "hasMoreAfter": True, "childCount": 5}
     assert pages["all"] == {"items": ["node-0", "node-1", "node-2", "node-3", "node-4"], "labels": labels, "hasMoreBefore": False, "hasMoreAfter": False, "childCount": 5}
     assert pages["afterLast"] == {"items": [], "labels": [], "hasMoreBefore": False, "hasMoreAfter": False, "childCount": 5}
+    assert pages["afterBeforeFirst"] == {"items": ["node-0", "node-1"], "labels": labels[0:2], "hasMoreBefore": False, "hasMoreAfter": True, "childCount": 5}
+    assert pages["afterExactFirst"] == {"items": ["node-1", "node-2", "node-3", "node-4"], "labels": labels[1:5], "hasMoreBefore": True, "hasMoreAfter": False, "childCount": 5}
+    assert pages["beforeBeyondLast"] == {"items": ["node-0", "node-1", "node-2", "node-3", "node-4"], "labels": labels, "hasMoreBefore": False, "hasMoreAfter": False, "childCount": 5}
+    assert pages["beforeExactFirst"] == {"items": [], "labels": [], "hasMoreBefore": False, "hasMoreAfter": False, "childCount": 5}
+    assert pages["beforeBetween"] == {"items": ["node-1", "node-2"], "labels": labels[1:3], "hasMoreBefore": True, "hasMoreAfter": True, "childCount": 5}
+    assert pages["betweenEmpty"] == {"items": [], "labels": [], "hasMoreBefore": False, "hasMoreAfter": False, "childCount": 5}
 
     assert result["uniqueRejected"] is True, "unique byContainerLabel index must reject a duplicate container/label"
     assert "ConstraintError" in str(result["uniqueError"]), f"expected ConstraintError, got {result['uniqueError']}"
@@ -575,6 +832,9 @@ def verify_schema_flow(result):
     assert result["rollbackState"]["outbox"] is None, "exportOutbox row must roll back on strict transaction abort"
     assert result["rollbackState"]["journalRow"] is not None, "opJournal deletion must roll back on strict transaction abort"
     assert result["rollbackState"]["journalRow"]["seq"] == 1
+    assert result["invalidDurabilityRejected"] is True, f"invalid durability must throw TypeError, got {result['invalidDurabilityError']}"
+    assert result["invalidDurabilityMeta"] is None, "invalid durability request must not open a transaction or write"
+    assert result["strictDurabilitySupportedAfterInvalid"] is True, "invalid durability string must not be recorded as unsupported strict durability"
 
 
 def verify_reopen_flow(result):
@@ -602,6 +862,64 @@ def verify_reopen_flow(result):
     assert persisted["reopenNode"]["title"] == "Replayed After Close"
     assert persisted["liveNode"]["title"] == "Strict Live Write"
     assert persisted["journalRows"] == []
+
+
+def verify_pipeline_abort_flow(result):
+    after = result["afterAbort"]
+    assert after["abortInjected"] is True
+    assert after["receiptSeq"] == 1
+    assert len(after["journalRows"]) == 1 and after["journalRows"][0]["seq"] == 1
+    assert len(after["journalRows"][0]["writes"]) == 3
+    assert after["node"] is None, "aborted materialization must roll back nodes writes"
+    assert after["outbox"] is None, "aborted materialization must roll back exportOutbox writes"
+    assert after["liveLink"] is None, "aborted materialization must roll back liveLinks writes"
+    assert after["lastAllocatedSeq"]["value"] == 1, "journal commit must persist the committed batch maximum"
+    assert after["lastMaterializedSeq"]["value"] == 0, "materialization watermark must not advance on abort"
+    assert after["materializedRejected"] is True
+    assert "injected materialization abort" in after["materializedError"]
+    assert "injected materialization abort" in (after["pendingError"] or "")
+    assert "injected materialization abort" in (after["health"]["terminalErrorMessage"] or "")
+    assert after["health"]["pendingCount"] == 0
+
+    replay = result["afterReplay"]
+    assert replay["node"]["title"] == "Abort Rollback Node"
+    assert replay["node"]["label"] == 1048576
+    assert replay["outbox"]["logicalId"] == "abort-rollback-node" and replay["outbox"]["seq"] == 9
+    assert replay["liveLink"]["nativeTabId"] == 501
+    assert replay["journalRows"] == [], "fresh pipeline replay must delete the retained journal row"
+    assert replay["lastAllocatedSeq"]["value"] == 1
+    assert replay["lastMaterializedSeq"]["value"] == 1
+    assert replay["health"]["terminalErrorMessage"] is None
+
+    persisted = result["persisted"]
+    assert persisted["node"]["title"] == "Abort Rollback Node"
+    assert persisted["outbox"]["logicalId"] == "abort-rollback-node" and persisted["outbox"]["seq"] == 9
+    assert persisted["liveLink"]["nativeTabId"] == 501
+    assert persisted["journalRows"] == []
+
+
+def verify_watermark_flow(result):
+    partial = result["partial"]
+    assert partial["gateTriggered"] is True
+    assert partial["seqs"] == [1, 2, 3]
+    assert partial["journalSeqs"] == [1], f"only the first maxBatchSize=1 batch may be journaled while paused, got {partial['journalSeqs']}"
+    assert partial["lastAllocatedSeq"]["value"] == 1, "journal meta watermark must reflect only the committed batch maximum, not later enqueued items"
+    assert partial["lastMaterializedSeq"]["value"] == 0
+    assert partial["nodeIds"] == []
+    assert partial["outboxIds"] == []
+    assert partial["pendingCount"] == 3
+    assert partial["health"]["lastAllocatedSeq"] == 3, "in-memory allocation health includes all three queued items"
+    assert partial["health"]["lastMaterializedSeq"] == 0
+
+    final = result["final"]
+    assert final["journalRows"] == []
+    assert final["nodeIds"] == ["watermark-node-1", "watermark-node-2", "watermark-node-3"]
+    assert final["outboxIds"] == ["watermark-node-1", "watermark-node-2", "watermark-node-3"]
+    assert final["lastAllocatedSeq"]["value"] == 3
+    assert final["lastMaterializedSeq"]["value"] == 3
+    assert final["health"]["lastAllocatedSeq"] == 3
+    assert final["health"]["lastMaterializedSeq"] == 3
+    assert final["health"]["pendingCount"] == 0
 
 
 def verify_worker_flow(result):
@@ -658,6 +976,8 @@ def main():
         "reopen": f"it-core-reopen-{database_suffix}",
         "worker": f"it-core-worker-{database_suffix}",
         "page": f"it-core-page-{database_suffix}",
+        "pipelineAbort": f"it-core-pipeline-abort-{database_suffix}",
+        "watermark": f"it-core-watermark-{database_suffix}",
     }
     executable = find_chromium_executable(args.browser_executable)
     evidence = {
@@ -710,6 +1030,22 @@ def main():
                 }
 
                 flow_started = time.monotonic()
+                pipeline_abort_result = run_flow_pipeline_abort(page, database_names["pipelineAbort"])
+                verify_pipeline_abort_flow(pipeline_abort_result)
+                evidence["flows"]["pipelineAbortReplay"] = {
+                    "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
+                    "result": pipeline_abort_result,
+                }
+
+                flow_started = time.monotonic()
+                watermark_result = run_flow_watermark_batch(page, database_names["watermark"])
+                verify_watermark_flow(watermark_result)
+                evidence["flows"]["watermarkBatchCommit"] = {
+                    "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
+                    "result": watermark_result,
+                }
+
+                flow_started = time.monotonic()
                 worker_result = run_flow_worker_termination(page, database_names["worker"], base_url)
                 verify_worker_flow(worker_result)
                 evidence["flows"]["workerTerminationReplay"] = {
@@ -749,7 +1085,7 @@ def main():
     evidence["durationMs"] = round((time.monotonic() - started) * 1000, 2)
     evidence["status"] = "passed"
     artifact_path = write_evidence(artifacts_dir, evidence)
-    print(f"PASS: real Chromium IndexedDB schema, strict rollback, close/reopen replay, worker/page termination replay")
+    print(f"PASS: real Chromium IndexedDB schema, strict rollback, pipeline abort/watermark, close/reopen replay, worker/page termination replay")
     print(f"Evidence: {artifact_path}")
     print(f"Profile: {profile_dir} (cleaned={profile_cleaned}, kept={args.keep_profile})")
 

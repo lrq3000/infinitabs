@@ -1,6 +1,6 @@
 // Production IndexedDB schema and low-level storage helpers for the InfiniTabs logical core. This module owns store/index creation and transaction mechanics, never domain reducers or bookmark rules.
 
-import { getKeyRangeConstructor, openDatabase, requestToPromise, transactionDone } from './indexeddb-driver.js';
+import { getKeyRangeConstructor, openDatabase, openTransaction, requestToPromise, transactionDone, validateTransactionDurability } from './indexeddb-driver.js';
 import { MAX_LABEL } from './order-labels.js';
 
 /** Default production database name from the handoff schema; tests must override it with a unique disposable name. */
@@ -211,8 +211,8 @@ export class LogicalStore {
     }
 
     /**
-     * Starts one transaction with the requested durability when supported.
-     * If a browser rejects the options object we fall back to a default transaction and mark strictDurabilitySupported false so health reporting never claims a strict flush that did not happen.
+     * Starts one transaction through the shared openTransaction implementation with validated durability.
+     * Unsupported, unverifiable, or mismatched strict durability is rejected and marks strictDurabilitySupported false; invalid durability strings throw TypeError without changing that health flag.
      */
     #beginTransaction(storeNames, mode, durability = 'default') {
         const db = this.#requireDatabase();
@@ -220,27 +220,20 @@ export class LogicalStore {
         if (mode !== 'readonly' && mode !== 'readwrite') {
             throw new TypeError(`Unsupported IndexedDB transaction mode "${String(mode)}"`);
         }
-        if (mode === 'readwrite' && durability && durability !== 'default') {
-            try {
-                const transaction = db.transaction(names, mode, { durability });
-                if (typeof transaction.durability === 'string' && transaction.durability !== durability) {
-                    this.strictDurabilitySupported = false;
-                    this.lastTransactionDurability = transaction.durability;
-                    return { transaction, effectiveDurability: transaction.durability };
-                }
-                this.lastTransactionDurability = typeof transaction.durability === 'string' ? transaction.durability : durability;
-                return { transaction, effectiveDurability: durability };
-            } catch (error) {
-                if (!(error instanceof TypeError)) throw error;
+        const requestedDurability = validateTransactionDurability(durability);
+        try {
+            const transaction = openTransaction(db, names, mode, { durability: requestedDurability });
+            const reportedDurability = typeof transaction.durability === 'string'
+                ? transaction.durability
+                : (mode === 'readwrite' ? requestedDurability : 'default');
+            this.lastTransactionDurability = reportedDurability;
+            return { transaction, effectiveDurability: reportedDurability };
+        } catch (error) {
+            if (error && (error.name === 'DurabilityUnsupportedError' || error.name === 'DurabilityUnverifiableError' || error.name === 'DurabilityMismatchError')) {
                 this.strictDurabilitySupported = false;
-                const transaction = db.transaction(names, mode);
-                this.lastTransactionDurability = typeof transaction.durability === 'string' ? transaction.durability : 'default';
-                return { transaction, effectiveDurability: this.lastTransactionDurability };
             }
+            throw error;
         }
-        const transaction = db.transaction(names, mode);
-        this.lastTransactionDurability = typeof transaction.durability === 'string' ? transaction.durability : 'default';
-        return { transaction, effectiveDurability: 'default' };
     }
 
     /**
@@ -332,6 +325,7 @@ export class LogicalStore {
     /**
      * Queries one bounded page of a container through the unique byContainerLabel index without scanning the whole container.
      * Forward paging fetches at most limit records plus one lookahead record; reverse paging uses the same limit+1 bound before returning records in ascending label order.
+     * hasMoreBefore/hasMoreAfter are answered by bounded key-cursor existence probes for an actual container neighbor outside the returned label range, never by non-null bound heuristics.
      */
     async queryContainerPage(containerId, options = {}) {
         const { afterLabel = null, beforeLabel = null, limit = DEFAULT_PAGE_LIMIT } = options;
@@ -370,7 +364,6 @@ export class LogicalStore {
             range = KeyRange.bound([containerId, 0], [containerId, MAX_LABEL], false, false);
         }
         const index = transaction.objectStore('nodes').index('byContainerLabel');
-        let extraLookahead = false;
         try {
             await new Promise((resolve, reject) => {
                 const request = index.openCursor(range, reverse ? 'prev' : 'next');
@@ -385,8 +378,7 @@ export class LogicalStore {
                         page.items.push(cursor.value);
                         cursor.continue();
                     } else {
-                        // Reading this cursor value is the single lookahead record; we stop without requesting another key.
-                        extraLookahead = true;
+                        // Reading this cursor value is the single lookahead record; we stop without requesting another key, preserving the limit+1 read bound.
                         resolve();
                     }
                 };
@@ -397,15 +389,43 @@ export class LogicalStore {
             throw error;
         }
         if (reverse) page.items.reverse();
-        if (reverse) {
-            page.hasMoreBefore = extraLookahead;
-            page.hasMoreAfter = page.items.length > 0 && beforeLabel !== null;
-        } else {
-            page.hasMoreBefore = page.items.length > 0 && afterLabel !== null;
-            page.hasMoreAfter = extraLookahead || (page.items.length > 0 && beforeLabel !== null);
+        if (page.items.length > 0) {
+            const firstLabel = page.items[0].label;
+            const lastLabel = page.items[page.items.length - 1].label;
+            const neighbors = await this.#probeNeighborExistence(containerId, firstLabel, lastLabel);
+            page.hasMoreBefore = neighbors.hasMoreBefore;
+            page.hasMoreAfter = neighbors.hasMoreAfter;
         }
         page.childCount = await this.#readContainerChildCount(containerId);
         return page;
+    }
+
+    /**
+     * Probes whether any node in the container lies strictly before firstLabel or strictly after lastLabel.
+     * Two bounded openKeyCursor requests inside one readonly transaction each read at most one index key; no container scan occurs.
+     */
+    async #probeNeighborExistence(containerId, firstLabel, lastLabel) {
+        const { transaction } = this.#beginTransaction(['nodes'], 'readonly');
+        const done = transactionDone(transaction);
+        const KeyRange = getKeyRangeConstructor(this.idbFactory);
+        const index = transaction.objectStore('nodes').index('byContainerLabel');
+        try {
+            const beforeRequest = firstLabel > 0
+                ? index.openKeyCursor(KeyRange.bound([containerId, 0], [containerId, firstLabel], false, true), 'next')
+                : null;
+            const afterRequest = lastLabel < MAX_LABEL
+                ? index.openKeyCursor(KeyRange.bound([containerId, lastLabel], [containerId, MAX_LABEL], true, false), 'next')
+                : null;
+            const [beforeCursor, afterCursor] = await Promise.all([
+                beforeRequest ? requestToPromise(beforeRequest) : Promise.resolve(null),
+                afterRequest ? requestToPromise(afterRequest) : Promise.resolve(null)
+            ]);
+            await done;
+            return { hasMoreBefore: Boolean(beforeCursor), hasMoreAfter: Boolean(afterCursor) };
+        } catch (error) {
+            try { await done; } catch { /* Preserve the primary probe failure. */ }
+            throw error;
+        }
     }
 
     /** Reads the stored primary-model counter for a root session or group container without scanning children. */

@@ -1,6 +1,7 @@
 // Deterministic in-memory driver with IndexedDB-like transactions, unique indexes, and snapshot isolation. Node unit tests use it to prove serial pipeline semantics without replacing the real Chromium IndexedDB suite.
 
 import { STORE_DEFINITIONS, STORE_DEFINITION_BY_NAME } from '../../src/core/logical-store.js';
+import { validateTransactionDurability } from '../../src/core/indexeddb-driver.js';
 import { MAX_LABEL } from '../../src/core/order-labels.js';
 
 const keyTypeRank = value => {
@@ -86,6 +87,23 @@ const cloneRecord = record => record === undefined ? undefined : structuredClone
 
 const keysEqual = (left, right) => compareKeys(left, right) === 0;
 
+/** Matches an IndexedDB key or a minimal IDBKeyRange-like query ({ lower, upper, lowerOpen, upperOpen }). */
+const matchesKeyQuery = (candidate, query) => {
+    if (query === undefined) return true;
+    if (query && typeof query === 'object' && !Array.isArray(query) && ('lower' in query || 'upper' in query)) {
+        if (query.lower !== undefined && query.lower !== null) {
+            const comparison = compareKeys(candidate, query.lower);
+            if (comparison < 0 || (comparison === 0 && query.lowerOpen)) return false;
+        }
+        if (query.upper !== undefined && query.upper !== null) {
+            const comparison = compareKeys(candidate, query.upper);
+            if (comparison > 0 || (comparison === 0 && query.upperOpen)) return false;
+        }
+        return true;
+    }
+    return keysEqual(candidate, validateKey(query));
+};
+
 /**
  * MemoryLogicalDriver mirrors LogicalStore's store/index schema and transaction surface.
  * Every readwrite transaction runs against private staged store maps and replaces the committed maps only after the whole synchronous scope succeeds.
@@ -145,33 +163,39 @@ export class MemoryLogicalDriver {
         return rows.map(row => cloneRecord(row.record));
     }
 
-    #indexedMatches(definition, indexName, key) {
+    #indexedMatchesIn(records, definition, indexName, query) {
         const index = definition.indexes.find(candidate => candidate.name === indexName);
         if (!index) throw new TypeError(`Unknown index "${indexName}" on store "${definition.name}"`);
-        const query = validateKey(key);
-        const matches = [];
-        for (const record of this.#stores.get(definition.name).values()) {
-            const indexKey = extractIndexKey(index, record);
-            if (indexKey !== undefined && keysEqual(indexKey, query)) {
-                matches.push({ primary: extractPrimaryKey(definition, record), record });
-            }
+        if (query !== undefined) {
+            const isRangeLike = query && typeof query === 'object' && !Array.isArray(query) && ('lower' in query || 'upper' in query);
+            if (!isRangeLike) validateKey(query);
         }
-        matches.sort((left, right) => compareKeys(left.primary, right.primary));
+        const matches = [];
+        for (const record of records.values()) {
+            const indexKey = extractIndexKey(index, record);
+            if (indexKey === undefined || !matchesKeyQuery(indexKey, query)) continue;
+            matches.push({ indexKey, primary: extractPrimaryKey(definition, record), record });
+        }
+        // IndexedDB index order sorts by index key first, then by primary key for duplicate index keys.
+        matches.sort((left, right) => {
+            const indexComparison = compareKeys(left.indexKey, right.indexKey);
+            return indexComparison !== 0 ? indexComparison : compareKeys(left.primary, right.primary);
+        });
         return matches;
     }
 
     async getByIndex(storeName, indexName, key) {
         const definition = this.#requireStore(storeName);
-        const match = this.#indexedMatches(definition, indexName, key)[0];
+        const match = this.#indexedMatchesIn(this.#stores.get(storeName), definition, indexName, key)[0];
         return cloneRecord(match?.record);
     }
 
     async getAllByIndex(storeName, indexName, key) {
         const definition = this.#requireStore(storeName);
-        return this.#indexedMatches(definition, indexName, key).map(match => cloneRecord(match.record));
+        return this.#indexedMatchesIn(this.#stores.get(storeName), definition, indexName, key).map(match => cloneRecord(match.record));
     }
 
-    /** Mirrors LogicalStore.queryContainerPage filtering and flag semantics using the in-memory nodes collection. */
+    /** Mirrors LogicalStore.queryContainerPage filtering and neighbor-existence flag semantics using the in-memory nodes collection. */
     async queryContainerPage(containerId, options = {}) {
         const { afterLabel = null, beforeLabel = null, limit = 100 } = options;
         if (typeof containerId !== 'string' || containerId.length === 0) throw new TypeError('containerId must be a non-empty string');
@@ -193,19 +217,23 @@ export class MemoryLogicalDriver {
             || (afterLabel !== null && beforeLabel !== null && afterLabel >= beforeLabel);
         if (emptyByBoundary) return page;
         const reverse = beforeLabel !== null && afterLabel === null;
-        const eligible = [...this.#stores.get('nodes').values()]
+        const containerNodes = [...this.#stores.get('nodes').values()]
             .filter(node => node.containerId === containerId)
-            .filter(node => afterLabel === null || node.label > afterLabel)
-            .filter(node => beforeLabel === null || node.label < beforeLabel)
             .sort((left, right) => left.label - right.label);
+        const eligible = containerNodes
+            .filter(node => afterLabel === null || node.label > afterLabel)
+            .filter(node => beforeLabel === null || node.label < beforeLabel);
         if (reverse) {
-            page.hasMoreBefore = eligible.length > limit;
             page.items = eligible.slice(Math.max(0, eligible.length - limit)).map(cloneRecord);
-            page.hasMoreAfter = page.items.length > 0 && beforeLabel !== null;
         } else {
             page.items = eligible.slice(0, limit).map(cloneRecord);
-            page.hasMoreAfter = eligible.length > limit || (page.items.length > 0 && beforeLabel !== null);
-            page.hasMoreBefore = page.items.length > 0 && afterLabel !== null;
+        }
+        if (page.items.length > 0) {
+            // Flags reflect actual container neighbors outside the returned page range, matching LogicalStore's bounded index probes.
+            const firstLabel = page.items[0].label;
+            const lastLabel = page.items[page.items.length - 1].label;
+            page.hasMoreBefore = containerNodes.length > 0 && containerNodes[0].label < firstLabel;
+            page.hasMoreAfter = containerNodes.length > 0 && containerNodes[containerNodes.length - 1].label > lastLabel;
         }
         return page;
     }
@@ -237,18 +265,19 @@ export class MemoryLogicalDriver {
         if (new Set(names).size !== names.length) throw new TypeError('Transaction store names must be unique');
         if (mode !== 'readonly' && mode !== 'readwrite') throw new TypeError(`Unsupported transaction mode "${mode}"`);
         if (typeof scopeFn !== 'function') throw new TypeError('runTransaction requires a synchronous scope function');
+        const requestedDurability = validateTransactionDurability(durability);
         if (mode === 'readwrite') {
             const previous = this.#writeTail;
             let release;
             this.#writeTail = new Promise(resolve => { release = resolve; });
             await previous;
             try {
-                return await this.#performTransaction(names, mode, scopeFn, durability);
+                return await this.#performTransaction(names, mode, scopeFn, requestedDurability);
             } finally {
                 release();
             }
         }
-        return this.#performTransaction(names, mode, scopeFn, durability);
+        return this.#performTransaction(names, mode, scopeFn, requestedDurability);
     }
 
     async #performTransaction(names, mode, scopeFn, durability) {
@@ -261,12 +290,15 @@ export class MemoryLogicalDriver {
         const logEntry = () => {
             if (mode === 'readwrite') this.transactionLog.push(info);
         };
+        const requireInScope = storeName => {
+            if (!names.includes(storeName)) throw new Error(`Store "${String(storeName)}" is outside this transaction`);
+            return this.#requireStore(storeName);
+        };
         const tx = Object.freeze({
             raw: null,
             put: (storeName, value) => {
                 if (mode !== 'readwrite') throw new Error('ReadOnlyError: transaction is readonly');
-                if (!names.includes(storeName)) throw new Error(`Store "${storeName}" is outside this transaction`);
-                const definition = this.#requireStore(storeName);
+                const definition = requireInScope(storeName);
                 const record = structuredClone(value);
                 const primaryKey = extractPrimaryKey(definition, record);
                 const primaryEncoded = encodeKey(primaryKey);
@@ -290,18 +322,45 @@ export class MemoryLogicalDriver {
             },
             delete: (storeName, key) => {
                 if (mode !== 'readwrite') throw new Error('ReadOnlyError: transaction is readonly');
-                if (!names.includes(storeName)) throw new Error(`Store "${storeName}" is outside this transaction`);
-                this.#requireStore(storeName);
+                requireInScope(storeName);
                 const normalized = validateKey(key);
                 staged.get(storeName).delete(encodeKey(normalized));
                 info.operations.push({ store: storeName, op: 'delete', key: normalized });
             },
             clear: storeName => {
                 if (mode !== 'readwrite') throw new Error('ReadOnlyError: transaction is readonly');
-                if (!names.includes(storeName)) throw new Error(`Store "${storeName}" is outside this transaction`);
-                this.#requireStore(storeName);
+                requireInScope(storeName);
                 staged.get(storeName).clear();
                 info.operations.push({ store: storeName, op: 'clear' });
+            },
+            get: (storeName, key) => {
+                requireInScope(storeName);
+                const normalized = validateKey(key);
+                return cloneRecord(staged.get(storeName).get(encodeKey(normalized)));
+            },
+            getAll: (storeName, query) => {
+                const definition = requireInScope(storeName);
+                if (query !== undefined) {
+                    const isRangeLike = query && typeof query === 'object' && !Array.isArray(query) && ('lower' in query || 'upper' in query);
+                    if (!isRangeLike) validateKey(query);
+                }
+                const rows = [...staged.get(storeName).values()].map(record => ({
+                    key: extractPrimaryKey(definition, record),
+                    record
+                }));
+                rows.sort((left, right) => compareKeys(left.key, right.key));
+                return rows
+                    .filter(row => matchesKeyQuery(row.key, query))
+                    .map(row => cloneRecord(row.record));
+            },
+            getByIndex: (storeName, indexName, key) => {
+                const definition = requireInScope(storeName);
+                const match = this.#indexedMatchesIn(staged.get(storeName), definition, indexName, key)[0];
+                return cloneRecord(match?.record);
+            },
+            getAllByIndex: (storeName, indexName, key) => {
+                const definition = requireInScope(storeName);
+                return this.#indexedMatchesIn(staged.get(storeName), definition, indexName, key).map(match => cloneRecord(match.record));
             }
         });
         try {
@@ -318,6 +377,11 @@ export class MemoryLogicalDriver {
             const [{ error }] = this.#failures.splice(failureIndex, 1);
             logEntry();
             throw error;
+        }
+        if (mode === 'readonly') {
+            // A readonly transaction only reads its snapshot; it has no writes to publish and must never replace concurrent committed state.
+            this.lastTransactionDurability = durability;
+            return;
         }
         // Yield one microtask before committing so durable-barrier observers can verify materialization is still pending; staged state is invisible until commit.
         await Promise.resolve();

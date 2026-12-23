@@ -76,29 +76,66 @@ export function requestToPromise(request) {
     });
 }
 
+/** Durability values accepted by the IndexedDB transaction options dictionary. */
+export const TRANSACTION_DURABILITIES = Object.freeze(['default', 'strict', 'relaxed']);
+const DURABILITY_SET = new Set(TRANSACTION_DURABILITIES);
+
+/** Validates an explicit transaction durability string so invalid values always throw TypeError before any transaction is opened. */
+export function validateTransactionDurability(durability) {
+    if (typeof durability !== 'string' || !DURABILITY_SET.has(durability)) {
+        throw new TypeError(`Unsupported transaction durability "${String(durability)}"; expected "default", "strict", or "relaxed"`);
+    }
+    return durability;
+}
+
 /**
  * Starts a transaction and optionally requests explicit durability for readwrite transactions.
- * Older engines that reject the options object fall back to a default transaction; callers can inspect the returned transaction's durability property or the store health flag to report that fallback honestly.
+ * Invalid durability strings throw TypeError before touching the database. When an engine rejects valid durability options, or omits/mismatches the transaction durability property for a strict request, the transaction is rejected (and aborted when possible) instead of silently downgrading a strict flush claim.
  */
 export function openTransaction(db, storeNames, mode = 'readonly', { durability = 'default' } = {}) {
     if (!db || typeof db.transaction !== 'function') {
         throw new TypeError('openTransaction expects an IDBDatabase-compatible object');
     }
     const names = typeof storeNames === 'string' ? [storeNames] : [...storeNames];
+    if (names.length === 0 || names.some(name => typeof name !== 'string') || new Set(names).size !== names.length) {
+        throw new TypeError('openTransaction requires a non-empty list of unique store names');
+    }
     if (mode !== 'readonly' && mode !== 'readwrite') {
         throw new TypeError(`Unsupported IndexedDB transaction mode "${mode}"`);
     }
-    if (mode === 'readwrite' && durability && durability !== 'default') {
-        try {
-            return db.transaction(names, mode, { durability });
-        } catch (error) {
-            if (error instanceof TypeError) {
-                return db.transaction(names, mode);
-            }
-            throw error;
-        }
+    const requestedDurability = validateTransactionDurability(durability);
+    if (mode !== 'readwrite' || requestedDurability === 'default') {
+        return db.transaction(names, mode);
     }
-    return db.transaction(names, mode);
+    let transaction;
+    try {
+        transaction = db.transaction(names, mode, { durability: requestedDurability });
+    } catch (error) {
+        // Invalid durability strings were already rejected above; a TypeError here means the engine refused the options dictionary, so never downgrade strict silently.
+        if (error instanceof TypeError) {
+            const unsupported = new Error(`IndexedDB transaction durability "${requestedDurability}" is not supported by this implementation: ${error.message}`, { cause: error });
+            unsupported.name = 'DurabilityUnsupportedError';
+            throw unsupported;
+        }
+        throw error;
+    }
+    const reportedDurability = typeof transaction?.durability === 'string' ? transaction.durability : null;
+    const abortQuietly = () => {
+        try { transaction?.abort?.(); } catch { /* The transaction may already be inactive or be a minimal test double without abort. */ }
+    };
+    if (requestedDurability === 'strict' && reportedDurability === null) {
+        abortQuietly();
+        const unverifiable = new Error('Strict transaction durability cannot be verified because this transaction does not expose a durability property');
+        unverifiable.name = 'DurabilityUnverifiableError';
+        throw unverifiable;
+    }
+    if (reportedDurability !== null && reportedDurability !== requestedDurability) {
+        abortQuietly();
+        const mismatch = new Error(`Transaction durability mismatch: requested "${requestedDurability}", received "${reportedDurability}"`);
+        mismatch.name = 'DurabilityMismatchError';
+        throw mismatch;
+    }
+    return transaction;
 }
 
 /**
@@ -109,8 +146,20 @@ export function transactionDone(tx, { durability = 'default' } = {}) {
     if (!tx) {
         return Promise.reject(new TypeError('transactionDone expects an IDBTransaction-compatible object'));
     }
-    if (durability && durability !== 'default' && typeof tx.durability === 'string' && tx.durability !== durability) {
-        return Promise.reject(new Error(`Transaction durability mismatch: requested "${durability}", received "${tx.durability}"`));
+    let requestedDurability;
+    try {
+        requestedDurability = validateTransactionDurability(durability);
+    } catch (error) {
+        return Promise.reject(error);
+    }
+    if (requestedDurability !== 'default') {
+        if (typeof tx.durability !== 'string') {
+            if (requestedDurability === 'strict') {
+                return Promise.reject(new Error('Strict transaction durability cannot be verified because the transaction does not expose a durability property'));
+            }
+        } else if (tx.durability !== requestedDurability) {
+            return Promise.reject(new Error(`Transaction durability mismatch: requested "${requestedDurability}", received "${tx.durability}"`));
+        }
     }
     return new Promise((resolve, reject) => {
         let settled = false;
