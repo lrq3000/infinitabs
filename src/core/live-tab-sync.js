@@ -880,13 +880,9 @@ export class LiveTabSync {
             return leftSameWindow - rightSameWindow || left.nativeTabId - right.nativeTabId;
         });
         for (const link of orderedLinks) {
-            let nativeTab = null;
-            try {
-                nativeTab = await this.chrome.tabs.get(link.nativeTabId);
-            } catch {
-                nativeTab = null;
-            }
-            if (nativeTab && typeof nativeTab === 'object') {
+            const located = await this.#locateNativeTab(link.nativeTabId);
+            if (located.exists === true && located.tab) {
+                const nativeTab = located.tab;
                 try {
                     await this.chrome.tabs.update(link.nativeTabId, { active: true });
                     const targetWindowId = nativeTab.windowId ?? link.windowId ?? windowId;
@@ -895,10 +891,25 @@ export class LiveTabSync {
                     }
                     return { action: 'focused', tabId: link.nativeTabId, logicalId };
                 } catch (error) {
+                    // The native tab exists (tabs.get succeeded); only activation failed. Keep the live link intact and
+                    // never fall through to mounting a duplicate native tab for the same logical record.
                     console.warn('[LiveTabSync] failed to focus existing live tab', link.nativeTabId, error);
+                    return {
+                        action: 'focus-failed',
+                        tabId: link.nativeTabId,
+                        logicalId,
+                        error: error instanceof Error ? error.message : String(error)
+                    };
                 }
             }
-            // Stale live association: clean it up so a later mount is not blocked by a dead native tab.
+            if (located.exists === null) {
+                // Liveness is uncertain because both tabs.get and the query fallback failed; preserve the live link
+                // rather than treating a transient rejection as closure and mounting a duplicate.
+                const message = located.error instanceof Error ? located.error.message : 'unable to confirm native tab liveness';
+                console.warn('[LiveTabSync] unable to confirm live tab state before focus/mount', link.nativeTabId, located.error);
+                return { action: 'focus-failed', tabId: link.nativeTabId, logicalId, error: message };
+            }
+            // Confirmed absent native tab: clean up the stale live link so a later mount is not blocked.
             try {
                 const detachReceipt = await this.repository.detachLive(link.nativeTabId, { expectedLogicalId: logicalId });
                 if (detachReceipt?.materialized) await detachReceipt.materialized;
@@ -1078,11 +1089,71 @@ export class LiveTabSync {
         }
     }
 
+    /**
+     * Migrates an already-live logical tab into a destination window's bound session while preserving the same
+     * logical identity. Placement runs inside destinationSessionId so the moved node lands in that session's root or
+     * group container, then attachLive re-reads the native tab so liveLinks.windowId/sessionId reflect the destination.
+     */
+    async #migrateLogicalTabToDestinationSession(current, logicalId, node, destinationSessionId) {
+        const windowId = current.windowId;
+        const nativeGroupId = Number.isInteger(current.groupId) ? current.groupId : -1;
+        if (nativeGroupId !== -1) {
+            await this.#ensureLogicalGroupForNative(windowId, nativeGroupId, destinationSessionId, {
+                refreshMeta: false,
+                representativeTab: current
+            });
+        }
+        const windowTabs = await this.#collectWindowTabsForPlacement(windowId, current);
+        let placement = await this.#resolvePlacement({ nativeTab: current, windowTabs, sessionId: destinationSessionId });
+        // A stale cross-session native group mapping can resolve a container owned by the source session; fall back
+        // to the destination session root so the logical node still migrates deterministically to the destination.
+        if (placement?.containerId && placement.containerId !== destinationSessionId) {
+            const containerNode = await this.repository.getNode(placement.containerId);
+            if (!containerNode || containerNode.sessionId !== destinationSessionId) {
+                placement = { containerId: destinationSessionId, anchorLogicalId: null, relation: 'after', endOfContainer: true };
+            }
+        }
+        const position = this.#placementMovePosition(placement);
+        const moveReceipt = await this.repository.moveNodes([logicalId], placement.containerId, position);
+        if (moveReceipt?.materialized) await moveReceipt.materialized;
+        const located = await this.#locateNativeTab(current.id);
+        const latest = located.exists === true && located.tab ? { ...current, ...located.tab } : current;
+        const attachReceipt = await this.repository.attachLive(this.#nativeSnapshot(latest), logicalId);
+        if (attachReceipt?.materialized) await attachReceipt.materialized;
+        return latest;
+    }
+
+    /** Refreshes only the native snapshot fields of a live link when a window is unbound (logical session unchanged). */
+    async #refreshLiveLinkSnapshot(current, logicalId) {
+        const located = await this.#locateNativeTab(current.id);
+        const latest = located.exists === true && located.tab ? { ...current, ...located.tab } : current;
+        const attachReceipt = await this.repository.attachLive(this.#nativeSnapshot(latest), logicalId);
+        if (attachReceipt?.materialized) await attachReceipt.materialized;
+    }
+
+    /**
+     * Reconciles an existing live mapping during sync: the same logical node may have been moved by the user into a
+     * window bound to another session, so migrate the existing logical node rather than blindly counting it attached
+     * or creating a duplicate logical record in this session.
+     */
+    async #ensureExistingMappingInSession(tab, logicalId, sessionId) {
+        const node = await this.repository.getNode(logicalId);
+        if (!node || node.kind !== 'tab') return 'skipped';
+        if (node.sessionId === sessionId) return 'attached';
+        try {
+            await this.#migrateLogicalTabToDestinationSession(tab, logicalId, node, sessionId);
+            return 'attached';
+        } catch (error) {
+            console.warn('[LiveTabSync] failed to migrate existing live tab into target session', logicalId, error);
+            return 'skipped';
+        }
+    }
+
     async #processGroupChange(tabId, expectedGroupId) {
         if (this.closingTabIds.has(tabId) || this.ownership.has(tabId)) return;
-        let current = null;
-        try { current = await this.chrome.tabs.get(tabId); } catch { return; }
-        if (!current) return;
+        const located = await this.#locateNativeTab(tabId);
+        if (!located.tab) return;
+        const current = located.tab;
         if (this.closingTabIds.has(tabId) || this.ownership.has(tabId)) return;
         if (this.#isInternalTab(current)) return;
         // Ignore stale event snapshots: the tab's current native group must still match the event payload.
@@ -1093,8 +1164,18 @@ export class LiveTabSync {
         const node = await this.repository.getNode(logicalId);
         if (!node || node.kind !== 'tab') return;
         const sessionId = await this.#getWindowSession(current.windowId);
-        if (!sessionId || node.sessionId !== sessionId) return;
+        if (!sessionId) {
+            // Destination window is unbound: keep the logical node in its session and refresh the live link snapshot.
+            await this.#refreshLiveLinkSnapshot(current, logicalId);
+            return;
+        }
         if (this.closingTabIds.has(tabId) || this.ownership.has(tabId)) return;
+        if (node.sessionId !== sessionId) {
+            // Group change happened after a cross-window move into a window bound to another session; migrate the
+            // existing logical tab into the destination session instead of dropping the event.
+            await this.#migrateLogicalTabToDestinationSession(current, logicalId, node, sessionId);
+            return;
+        }
 
         let targetContainerId = sessionId;
         if (expectedGroupId !== -1) {
@@ -1145,30 +1226,44 @@ export class LiveTabSync {
         if (this.protectedTabIds.has(tabId) || this.ownership.has(tabId) || this.closingTabIds.has(tabId)) return;
         const logicalId = this.repository.liveByNativeTabId.get(tabId);
         if (!logicalId) return;
-        let current = null;
-        try { current = await this.chrome.tabs.get(tabId); } catch { return; }
-        if (!current) return;
+        const located = await this.#locateNativeTab(tabId);
+        if (!located.tab) return;
+        const current = located.tab;
         if (this.ownership.has(tabId) || this.closingTabIds.has(tabId)) return;
         if (this.#isInternalTab(current)) return;
-        const sessionId = await this.#getWindowSession(current.windowId ?? windowId);
-        if (!sessionId) return;
+        const destinationWindowId = Number.isInteger(current.windowId) ? current.windowId : windowId;
+        const sessionId = await this.#getWindowSession(destinationWindowId);
         const node = await this.repository.getNode(logicalId);
-        if (!node || node.kind !== 'tab' || node.sessionId !== sessionId) return;
+        if (!node || node.kind !== 'tab') return;
+        if (this.ownership.has(tabId) || this.closingTabIds.has(tabId)) return;
+        if (!sessionId) {
+            // Destination window is unbound: keep the logical node in its current session and only refresh the live
+            // link's windowId/index/group snapshot (repository.attachLive replaces the link row with this windowId).
+            await this.#refreshLiveLinkSnapshot(current, logicalId);
+            return;
+        }
+        if (node.sessionId !== sessionId) {
+            // Native tab moved into a window bound to another session: migrate the same logical node into that
+            // session with placement computed inside the destination session, then refresh liveLinks window/session.
+            await this.#migrateLogicalTabToDestinationSession(current, logicalId, node, sessionId);
+            return;
+        }
         const currentGroupId = Number.isInteger(current.groupId) ? current.groupId : -1;
         if (currentGroupId !== -1) {
             // Ensure a mapping exists for an unknown group before placement so grouped moves never collapse to the root container.
-            await this.#ensureLogicalGroupForNative(current.windowId ?? windowId, currentGroupId, sessionId, {
+            await this.#ensureLogicalGroupForNative(destinationWindowId, currentGroupId, sessionId, {
                 refreshMeta: false,
                 representativeTab: current
             });
         }
-        const windowTabs = await this.#collectWindowTabsForPlacement(current.windowId ?? windowId, current);
+        const windowTabs = await this.#collectWindowTabsForPlacement(destinationWindowId, current);
         const placement = await this.#resolvePlacement({ nativeTab: current, windowTabs, sessionId });
         if (this.ownership.has(tabId) || this.closingTabIds.has(tabId)) return;
         const position = this.#placementMovePosition(placement);
         await this.repository.moveNodes([logicalId], placement.containerId, position);
         // Keep the small live association's lastKnownIndex and native group snapshot fresh for restart matching.
-        await this.repository.attachLive(this.#nativeSnapshot(current), logicalId);
+        const attachReceipt = await this.repository.attachLive(this.#nativeSnapshot(current), logicalId);
+        if (attachReceipt?.materialized) await attachReceipt.materialized;
     }
 
     #handleTabRemoved(tabId, removeInfo) {
@@ -1496,10 +1591,7 @@ export class LiveTabSync {
         // Never count an existing mapping as attached to this session unless its logical node actually belongs to it.
         const existingLogicalId = this.repository.liveByNativeTabId.get(tabId);
         if (existingLogicalId) {
-            const existingNode = await this.repository.getNode(existingLogicalId);
-            if (!existingNode || existingNode.kind !== 'tab') return 'skipped';
-            if (existingNode.sessionId !== sessionId) return 'skipped';
-            return 'attached';
+            return this.#ensureExistingMappingInSession(current, existingLogicalId, sessionId);
         }
 
         const matched = this.#selectRestartCandidate(current, sessionId, windowId, candidatesByUrl, consumedCandidateIds);
@@ -1545,8 +1637,7 @@ export class LiveTabSync {
 
         const lateMappedLogicalId = this.repository.liveByNativeTabId.get(tabId);
         if (lateMappedLogicalId) {
-            const lateNode = await this.repository.getNode(lateMappedLogicalId);
-            return lateNode && lateNode.kind === 'tab' && lateNode.sessionId === sessionId ? 'attached' : 'skipped';
+            return this.#ensureExistingMappingInSession(current, lateMappedLogicalId, sessionId);
         }
         await this.#createLogicalTabForNative(current, sessionId);
         return 'created';

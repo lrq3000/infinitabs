@@ -1154,6 +1154,170 @@ test('two concurrent same-URL mounts for different logical tabs never cross-asso
 });
 
 // ---------------------------------------------------------------------------
+// Review finding I1: focus failure never detaches or mounts a duplicate
+// ---------------------------------------------------------------------------
+
+test('focus failure keeps the valid live link intact and never mounts a duplicate native tab', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const saved = await harness.createLogicalTab({ url: 'https://focus-failure.example/page', title: 'Focus failure' });
+    const nativeTab = mock.seedTab({ windowId: 1, index: 0, id: 301, url: saved.url, title: saved.title, active: false });
+    await harness.attachNative(nativeTab, saved.logicalId);
+    mock.nextTabId = 1000;
+    const originalUpdate = mock.tabs.update;
+    mock.tabs.update = async (tabId, properties) => {
+        if (tabId === 301) throw new Error('simulated focus activation failure');
+        return originalUpdate.call(mock.tabs, tabId, properties);
+    };
+    const result = await liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    assert.equal(result.action, 'focus-failed');
+    assert.equal(result.tabId, 301);
+    assert.equal(result.logicalId, saved.logicalId);
+    assert.match(result.error, /simulated focus activation failure/);
+    const nativeTabs = await mock.tabs.query({ windowId: 1 });
+    assert.equal(nativeTabs.length, 1, 'focus failure must not mount a replacement native tab');
+    assert.equal(nativeTabs[0].id, 301);
+    const links = await harness.readLiveLinks();
+    assert.equal(links.length, 1);
+    assert.equal(links[0].nativeTabId, 301);
+    assert.equal(links[0].logicalId, saved.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(301), saved.logicalId);
+    assert.equal((await harness.readNodes()).length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Review finding I2: cross-session native window moves
+// ---------------------------------------------------------------------------
+
+test('moving a native tab to a window bound to another session migrates the same logical node and refreshes its live link', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId: s1 } = harness;
+    liveTabSync.start();
+    const secondSessionReceipt = await repository.createSession({ name: 'Second Session' });
+    await secondSessionReceipt.materialized;
+    const s2 = secondSessionReceipt.value.sessionId;
+    mock.addWindow(2);
+    harness.windowSessions.set(2, s2);
+    const tab = mock.seedTab({ windowId: 1, index: 0, id: 310, url: 'https://cross-session.example/page', title: 'Cross session' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'tab imported into session 1');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    assert.ok(logicalId);
+    assert.equal((await repository.getNode(logicalId)).sessionId, s1);
+
+    await mock.tabs.move(tab.id, { windowId: 2, index: 0 });
+    await waitFor(async () => {
+        const node = await repository.getNode(logicalId);
+        if (!node || node.sessionId !== s2 || node.containerId !== s2) return false;
+        const links = await harness.readLiveLinks();
+        const row = links.find(link => link.nativeTabId === tab.id);
+        return row && row.logicalId === logicalId && row.windowId === 2 && row.sessionId === s2;
+    }, 'moved tab migrated to destination session with refreshed live link');
+    const links = await harness.readLiveLinks();
+    assert.equal(links.filter(link => link.logicalId === logicalId).length, 1);
+    const movedLink = links.find(link => link.nativeTabId === tab.id);
+    assert.equal(movedLink.windowId, 2);
+    assert.equal(movedLink.sessionId, s2);
+    assert.equal(movedLink.logicalId, logicalId);
+    const nodes = await harness.readNodes();
+    assert.equal(nodes.length, 1, 'cross-session move must not duplicate the logical tab');
+    const movedNode = nodes.find(node => node.logicalId === logicalId);
+    assert.equal(movedNode.sessionId, s2);
+    assert.equal(movedNode.containerId, s2);
+    assert.equal(nodes.some(node => node.sessionId === s1 && node.logicalId === logicalId), false);
+    assert.equal((await harness.pageItems(s1)).some(item => item.logicalId === logicalId), false);
+    assert.equal((await harness.pageItems(s2)).some(item => item.logicalId === logicalId), true);
+});
+
+test('group change in a window bound to another session migrates the logical tab instead of dropping the event', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId: s1 } = harness;
+    liveTabSync.start();
+    const secondSessionReceipt = await repository.createSession({ name: 'Second Session' });
+    await secondSessionReceipt.materialized;
+    const s2 = secondSessionReceipt.value.sessionId;
+    mock.addWindow(2);
+    harness.windowSessions.set(2, s2);
+    const tab = mock.seedTab({ windowId: 1, index: 0, id: 340, url: 'https://cross-session-group.example/page', title: 'Group cross session' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'tab imported into session 1');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    // Model a cross-window relocation whose onMoved event was missed: the native tab is already in window 2.
+    mock.tabsById.get(tab.id).windowId = 2;
+    const nativeGroupId = await mock.tabs.group({ tabIds: [tab.id] });
+    await waitFor(async () => {
+        const node = await repository.getNode(logicalId);
+        if (!node || node.sessionId !== s2 || node.containerId !== s2 && !node.containerId.startsWith('logical-')) return false;
+        const links = await harness.readLiveLinks();
+        const row = links.find(link => link.nativeTabId === tab.id);
+        return row && row.sessionId === s2 && row.windowId === 2 && row.nativeGroupId === nativeGroupId;
+    }, 'cross-session group change migrated logical tab into destination session');
+    const node = await repository.getNode(logicalId);
+    assert.equal(node.sessionId, s2);
+    const groupNode = await repository.getNode(node.containerId);
+    assert.ok(groupNode && groupNode.kind === 'group' && groupNode.sessionId === s2, 'logical tab must land in a destination-session group container');
+    const nodes = await harness.readNodes();
+    assert.equal(nodes.filter(entry => entry.logicalId === logicalId).length, 1);
+    assert.equal(nodes.some(entry => entry.sessionId === s1 && entry.logicalId === logicalId), false);
+});
+
+test('syncWindowToSession migrates an existing live mapping whose logical node belongs to another session', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId: s1 } = harness;
+    const secondSessionReceipt = await repository.createSession({ name: 'Second Session' });
+    await secondSessionReceipt.materialized;
+    const s2 = secondSessionReceipt.value.sessionId;
+    harness.windowSessions.set(2, s2);
+    const logical = await harness.createLogicalTab({ sessionId: s1, url: 'https://sync-cross-session.example/page', title: 'Old session' });
+    const nativeTab = mock.seedTab({ windowId: 2, index: 0, id: 420, url: logical.url, title: logical.title });
+    await harness.attachNative(nativeTab, logical.logicalId);
+    const result = await liveTabSync.syncWindowToSession(2, s2);
+    assert.equal(result.attached, 1);
+    assert.equal(result.created, 0);
+    await waitFor(async () => {
+        const node = await repository.getNode(logical.logicalId);
+        const links = await harness.readLiveLinks();
+        const row = links.find(link => link.nativeTabId === 420);
+        return node && node.sessionId === s2 && row && row.sessionId === s2 && row.windowId === 2;
+    }, 'sync migrated existing live mapping into target session');
+    const nodes = await harness.readNodes();
+    assert.equal(nodes.length, 1, 'sync migration must not create a duplicate logical node');
+    assert.equal(nodes[0].logicalId, logical.logicalId);
+    assert.equal(nodes[0].sessionId, s2);
+    const links = await harness.readLiveLinks();
+    assert.equal(links.length, 1);
+    assert.equal(links[0].nativeTabId, 420);
+    assert.equal(links[0].logicalId, logical.logicalId);
+    assert.equal(links[0].sessionId, s2);
+    assert.equal(links[0].windowId, 2);
+});
+
+test('moving a native tab to an unbound window refreshes live link windowId and keeps the logical session', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId: s1 } = harness;
+    liveTabSync.start();
+    mock.addWindow(3);
+    // Window 3 is deliberately absent from windowSessions (unbound).
+    const tab = mock.seedTab({ windowId: 1, index: 0, id: 330, url: 'https://unbound-window.example/page', title: 'Unbound' });
+    mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 1, 'tab imported before unbound move');
+    const logicalId = repository.liveByNativeTabId.get(tab.id);
+    await mock.tabs.move(tab.id, { windowId: 3, index: 0 });
+    await waitFor(async () => {
+        const links = await harness.readLiveLinks();
+        const row = links.find(link => link.nativeTabId === tab.id);
+        return row && row.windowId === 3;
+    }, 'live link windowId refreshed for unbound destination window');
+    const links = await harness.readLiveLinks();
+    assert.equal(links.length, 1);
+    assert.equal(links[0].logicalId, logicalId);
+    assert.equal(links[0].sessionId, s1);
+    assert.equal(links[0].windowId, 3);
+    assert.equal((await repository.getNode(logicalId)).sessionId, s1);
+});
+
+// ---------------------------------------------------------------------------
 // Review finding C2: cross-window live links are never stolen
 // ---------------------------------------------------------------------------
 
