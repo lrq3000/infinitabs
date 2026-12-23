@@ -1480,7 +1480,8 @@ test('restoreWorkspace late close-phase failure drops closed old windows and res
     assert.ok(!closedIds.includes(metaA.lastBoundWindowId));
     assert.ok(!closedIds.includes(metaB.lastBoundWindowId));
     assert.equal(metaB.lastBoundWindowId, 202);
-    assert.equal(metaA.lastBoundWindowId, null);
+    assert.equal(metaA.lastBoundWindowId, replacementA, 'kept replacement bound to session A must remain its lastBoundWindowId');
+    assert.ok(!closedIds.includes(metaA.lastBoundWindowId));
     assert.equal(service.restoringWorkspace, false);
 });
 

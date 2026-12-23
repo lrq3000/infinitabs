@@ -745,18 +745,24 @@ export class SessionService {
                     survivingIds = new Set(existingIds);
                 }
                 const rollbackMap = { ...previousWindowToSession };
+                const closedWindowIdSet = new Set(closedWindowIds);
+                const keptReplacementIds = new Set();
+                const removedReplacementIds = new Set();
                 // Closed old windows must not reappear in the rollback binding map or storage.
                 for (const closedWindowId of closedWindowIds) delete rollbackMap[String(closedWindowId)];
                 for (const replacement of replacements) {
                     const originalSurvives = replacement.originalWindowId === null
                         ? true
-                        : (!closedWindowIds.includes(replacement.originalWindowId) && survivingIds.has(replacement.originalWindowId));
+                        : (!closedWindowIdSet.has(replacement.originalWindowId) && survivingIds.has(replacement.originalWindowId));
                     if (!originalSurvives) {
+                        // The original closed, so this replacement remains the live binding for its session.
                         rollbackMap[String(replacement.windowId)] = replacement.sessionId;
+                        keptReplacementIds.add(replacement.windowId);
                         continue;
                     }
                     try {
                         await runtime.remove(replacement.windowId);
+                        removedReplacementIds.add(replacement.windowId);
                     } catch (rollbackError) {
                         console.warn(`[SessionService] Failed to roll back replacement window ${replacement.windowId}`, rollbackError);
                     }
@@ -772,14 +778,35 @@ export class SessionService {
                 } catch (persistError) {
                     console.error('[SessionService] Failed to persist rollback state after workspace restore failure', persistError);
                 }
+                // Derive every session's live bound window from the finalized rollbackMap, keeping only windows that still
+                // exist (a surviving original window or a kept replacement whose original was already closed) in O(W + R) time.
+                const isWindowOpen = windowId => {
+                    if (!Number.isSafeInteger(windowId)) return false;
+                    if (keptReplacementIds.has(windowId)) return true;
+                    if (closedWindowIdSet.has(windowId) || removedReplacementIds.has(windowId)) return false;
+                    return survivingIds.has(windowId);
+                };
+                const liveBoundWindowsBySession = new Map();
+                for (const [key, boundSessionId] of Object.entries(rollbackMap)) {
+                    if (boundSessionId === null || boundSessionId === undefined) continue;
+                    const boundWindowId = Number(key);
+                    if (!isWindowOpen(boundWindowId)) continue;
+                    const sessionKey = String(boundSessionId);
+                    const boundWindows = liveBoundWindowsBySession.get(sessionKey) ?? [];
+                    boundWindows.push(boundWindowId);
+                    liveBoundWindowsBySession.set(sessionKey, boundWindows);
+                }
                 // Restore lastBoundWindowId for every session bound during restore so no session points at a closed or rolled-back replacement window.
                 for (const replacement of replacements) {
                     if (!replacement.bound) continue;
+                    const liveBoundWindows = liveBoundWindowsBySession.get(String(replacement.sessionId)) ?? [];
                     const previousWindowId = replacement.previousLastBoundWindow ?? null;
                     let restoredLastBoundWindowId = null;
-                    if (previousWindowId !== null) {
-                        const stillAlive = !closedWindowIds.includes(previousWindowId) && survivingIds.has(previousWindowId);
-                        restoredLastBoundWindowId = stillAlive ? previousWindowId : null;
+                    if (liveBoundWindows.length > 0) {
+                        // Prefer the pre-restore window when it is still live and bound; otherwise use the live kept replacement.
+                        restoredLastBoundWindowId = previousWindowId !== null && liveBoundWindows.includes(previousWindowId)
+                            ? previousWindowId
+                            : liveBoundWindows[0];
                     }
                     try {
                         const metaReceipt = await this.repository.updateSessionMeta(replacement.sessionId, { lastBoundWindowId: restoredLastBoundWindowId });
