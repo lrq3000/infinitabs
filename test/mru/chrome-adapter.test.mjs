@@ -125,6 +125,24 @@ test('native popup removal starts without waiting for storage cleanup', async ()
     finishCleanup(); await close;
 });
 
+test('MRU_CLOSE dismisses the owned switcher window and clears persisted context', async () => {
+    const { browser, adapter } = await fixture();
+    await adapter.openSwitcher({ sourceWindowId: 1 });
+    const popupId = adapter.popupWindowId;
+    assert.ok(browser.windows.has(popupId));
+    const result = await adapter.handleMessage({ type: 'MRU_CLOSE', sourceWindowId: 1 });
+    assert.deepEqual(result, { success: true });
+    assert.equal(browser.windows.has(popupId), false);
+    assert.equal(adapter.popupWindowId, null);
+    assert.equal(browser.chrome.storage.session.values['mru.switcher'], undefined);
+});
+
+test('non-MRU messages are left unhandled by the MRU adapter', async () => {
+    const { adapter } = await fixture();
+    assert.equal(await adapter.handleMessage({ type: 'GET_SESSION_LIST' }), undefined);
+    assert.equal(await adapter.handleMessage(null), undefined);
+});
+
 test('a delayed activation cannot dismiss a replacement popup for the same source session', async () => {
     const { browser, adapter } = await fixture();
     await adapter.openSwitcher({ sourceWindowId: 1 });

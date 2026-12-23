@@ -1019,6 +1019,12 @@ export class MruChromeAdapter {
             this.popupStarting = false;
             return this.popupContext || await this.context(message.sourceWindowId);
         }
+        if (message.type === 'MRU_CLOSE') {
+            // Explicit close works even when the source window disappeared; worker-owned cleanup removes the switcher window and persisted context together.
+            await this.ready();
+            if (this.popupWindowId) await this.closeSwitcher();
+            return { success: true };
+        }
         const context = await this.context(message.sourceWindowId);
         switch (message.type) {
             case 'MRU_CONTEXT': return context;
