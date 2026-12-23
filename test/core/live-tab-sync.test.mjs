@@ -2362,3 +2362,247 @@ test('syncWindowToSession reports failed stale liveLink window refresh as skippe
     assert.equal(row.logicalId, logical.logicalId);
     assert.equal(repository.liveByNativeTabId.get(421), logical.logicalId);
 });
+
+// ---------------------------------------------------------------------------
+// Re-review fix 4: cross-session sync migration must not resurrect a live link
+// after unmountLogicalIds completes during an awaited repository read/move/attach
+// ---------------------------------------------------------------------------
+
+test('syncWindowToSession does not recreate a live link when unmount completes during cross-session migration getNode', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId: s1 } = harness;
+    const secondSessionReceipt = await repository.createSession({ name: 'Second Session' });
+    await secondSessionReceipt.materialized;
+    const s2 = secondSessionReceipt.value.sessionId;
+    mock.addWindow(2);
+    harness.windowSessions.set(2, s2);
+    const logical = await harness.createLogicalTab({ sessionId: s1, url: 'https://unmount-migration-race.example/page', title: 'Unmount migration race' });
+    const nativeTab = mock.seedTab({ windowId: 1, index: 0, id: 430, url: logical.url, title: logical.title });
+    await harness.attachNative(nativeTab, logical.logicalId);
+    // Model a missed onMoved relocation into window 2 before sync runs.
+    mock.setTabSilently(430, { windowId: 2, index: 0 });
+    assert.equal((await harness.readLiveLinks()).find(link => link.nativeTabId === 430)?.windowId, 1);
+
+    // Gate the first repository.getNode(logicalId) issued inside syncWindowToSession(2, s2).
+    const originalGetNode = repository.getNode.bind(repository);
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseGate;
+    const gate = new Promise(resolve => { releaseGate = resolve; });
+    let gated = false;
+    repository.getNode = async logicalId => {
+        if (!gated && logicalId === logical.logicalId) {
+            gated = true;
+            enteredResolve();
+            await gate;
+        }
+        return originalGetNode(logicalId);
+    };
+
+    const syncPromise = liveTabSync.syncWindowToSession(2, s2);
+    await entered;
+    assert.equal(gated, true, 'sync must park inside the cross-session migration getNode');
+    const unmountResult = await liveTabSync.unmountLogicalIds([logical.logicalId]);
+    assert.deepEqual(unmountResult, { unmountedIds: [logical.logicalId], failedIds: [] });
+    assert.equal(mock.tabsById.has(430), false, 'unmount must close native tab 430');
+    assert.ok(mock.operationLog.some(entry => entry.op === 'tabs.remove' && entry.tabId === 430));
+    assert.equal((await harness.readLiveLinks()).filter(link => link.nativeTabId === 430).length, 0, 'unmount must leave no live link before sync resumes');
+
+    releaseGate();
+    const syncResult = await syncPromise;
+    repository.getNode = originalGetNode;
+    assert.equal(mock.tabsById.has(430), false, 'native tab 430 must remain closed');
+    assert.equal(syncResult.attached, 0, 'closed native tab migration must not be reported attached');
+    assert.equal(syncResult.created, 0);
+    assert.equal(syncResult.skipped, 1, 'closed native tab migration must be counted skipped');
+    const linksAfter = await harness.readLiveLinks();
+    assert.equal(linksAfter.filter(link => link.nativeTabId === 430).length, 0, 'sync must not recreate liveLinks for closed tab 430');
+    assert.equal(repository.liveByNativeTabId.has(430), false, 'liveByNativeTabId must not map closed tab 430');
+    assert.equal((await repository.getNode(logical.logicalId)).sessionId, s1, 'aborted migration must not move the logical node into session B');
+});
+
+test('syncWindowToSession skips same-session stale refresh when unmount completes during getNode', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    mock.addWindow(2);
+    const logical = await harness.createLogicalTab({ sessionId, url: 'https://unmount-same-session-race.example/page', title: 'Unmount same-session race' });
+    const nativeTab = mock.seedTab({ windowId: 1, index: 0, id: 431, url: logical.url, title: logical.title });
+    await harness.attachNative(nativeTab, logical.logicalId);
+    mock.setTabSilently(431, { windowId: 2, index: 0 });
+
+    const originalGetNode = repository.getNode.bind(repository);
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseGate;
+    const gate = new Promise(resolve => { releaseGate = resolve; });
+    let gated = false;
+    repository.getNode = async logicalId => {
+        if (!gated && logicalId === logical.logicalId) {
+            gated = true;
+            enteredResolve();
+            await gate;
+        }
+        return originalGetNode(logicalId);
+    };
+
+    const syncPromise = liveTabSync.syncWindowToSession(2, sessionId);
+    await entered;
+    const unmountResult = await liveTabSync.unmountLogicalIds([logical.logicalId]);
+    assert.deepEqual(unmountResult, { unmountedIds: [logical.logicalId], failedIds: [] });
+    assert.equal(mock.tabsById.has(431), false);
+    assert.equal((await harness.readLiveLinks()).filter(link => link.nativeTabId === 431).length, 0);
+
+    releaseGate();
+    const syncResult = await syncPromise;
+    repository.getNode = originalGetNode;
+    assert.equal(syncResult.attached, 0, 'same-session refresh for closed tab must not be reported attached');
+    assert.equal(syncResult.created, 0);
+    assert.equal(syncResult.skipped, 1);
+    assert.equal((await harness.readLiveLinks()).filter(link => link.nativeTabId === 431).length, 0, 'same-session refresh must not recreate liveLinks for closed tab 431');
+    assert.equal(repository.liveByNativeTabId.has(431), false);
+});
+
+test('syncWindowToSession skips cross-session migration when unmount completes during moveNodes', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId: s1 } = harness;
+    const secondSessionReceipt = await repository.createSession({ name: 'Second Session' });
+    await secondSessionReceipt.materialized;
+    const s2 = secondSessionReceipt.value.sessionId;
+    mock.addWindow(2);
+    harness.windowSessions.set(2, s2);
+    const logical = await harness.createLogicalTab({ sessionId: s1, url: 'https://unmount-migration-move.example/page', title: 'Unmount migration move' });
+    const nativeTab = mock.seedTab({ windowId: 1, index: 0, id: 432, url: logical.url, title: logical.title });
+    await harness.attachNative(nativeTab, logical.logicalId);
+    mock.setTabSilently(432, { windowId: 2, index: 0 });
+
+    const originalMoveNodes = repository.moveNodes.bind(repository);
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseGate;
+    const gate = new Promise(resolve => { releaseGate = resolve; });
+    let gated = false;
+    repository.moveNodes = async (logicalIds, targetContainerId, position) => {
+        if (!gated && Array.isArray(logicalIds) && logicalIds.includes(logical.logicalId)) {
+            gated = true;
+            enteredResolve();
+            await gate;
+        }
+        return originalMoveNodes(logicalIds, targetContainerId, position);
+    };
+
+    const syncPromise = liveTabSync.syncWindowToSession(2, s2);
+    await entered;
+    assert.equal(gated, true, 'sync must park inside cross-session migration moveNodes');
+    const unmountResult = await liveTabSync.unmountLogicalIds([logical.logicalId]);
+    assert.deepEqual(unmountResult, { unmountedIds: [logical.logicalId], failedIds: [] });
+    assert.equal(mock.tabsById.has(432), false);
+    assert.equal((await harness.readLiveLinks()).filter(link => link.nativeTabId === 432).length, 0);
+
+    releaseGate();
+    const syncResult = await syncPromise;
+    repository.moveNodes = originalMoveNodes;
+    assert.equal(syncResult.attached, 0, 'migration after mid-move unmount must not be reported attached');
+    assert.equal(syncResult.created, 0);
+    assert.equal(syncResult.skipped, 1);
+    assert.equal((await harness.readLiveLinks()).filter(link => link.nativeTabId === 432).length, 0, 'migration must not recreate liveLinks for closed tab 432');
+    assert.equal(repository.liveByNativeTabId.has(432), false);
+});
+
+test('syncWindowToSession cleans up a live link recreated when unmount completes during migration attachLive', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId: s1 } = harness;
+    const secondSessionReceipt = await repository.createSession({ name: 'Second Session' });
+    await secondSessionReceipt.materialized;
+    const s2 = secondSessionReceipt.value.sessionId;
+    mock.addWindow(2);
+    harness.windowSessions.set(2, s2);
+    const logical = await harness.createLogicalTab({ sessionId: s1, url: 'https://unmount-migration-attach.example/page', title: 'Unmount migration attach' });
+    const nativeTab = mock.seedTab({ windowId: 1, index: 0, id: 433, url: logical.url, title: logical.title });
+    await harness.attachNative(nativeTab, logical.logicalId);
+    mock.setTabSilently(433, { windowId: 2, index: 0 });
+
+    const originalAttachLive = repository.attachLive.bind(repository);
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseGate;
+    const gate = new Promise(resolve => { releaseGate = resolve; });
+    let gated = false;
+    repository.attachLive = async (snapshot, logicalId) => {
+        if (!gated && logicalId === logical.logicalId && snapshot?.nativeTabId === 433) {
+            gated = true;
+            enteredResolve();
+            await gate;
+        }
+        return originalAttachLive(snapshot, logicalId);
+    };
+
+    const syncPromise = liveTabSync.syncWindowToSession(2, s2);
+    await entered;
+    assert.equal(gated, true, 'sync must park inside migration attachLive');
+    const unmountResult = await liveTabSync.unmountLogicalIds([logical.logicalId]);
+    assert.deepEqual(unmountResult, { unmountedIds: [logical.logicalId], failedIds: [] });
+    assert.equal(mock.tabsById.has(433), false);
+    assert.equal((await harness.readLiveLinks()).filter(link => link.nativeTabId === 433).length, 0);
+
+    // Releasing the gate lets attachLive write its row after the unmount already closed tab 433 and cleaned its link.
+    releaseGate();
+    const syncResult = await syncPromise;
+    repository.attachLive = originalAttachLive;
+    assert.equal(syncResult.attached, 0, 'attach racing with completed unmount must not be reported attached');
+    assert.equal(syncResult.created, 0);
+    assert.equal(syncResult.skipped, 1);
+    assert.equal((await harness.readLiveLinks()).filter(link => link.nativeTabId === 433).length, 0, 'stale live link written by racing attachLive must be detached');
+    assert.equal(repository.liveByNativeTabId.has(433), false);
+});
+
+test('migration attach cleanup never detaches another logical tab live link on the same nativeTabId', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, sessionId: s1 } = harness;
+    const secondSessionReceipt = await repository.createSession({ name: 'Second Session' });
+    await secondSessionReceipt.materialized;
+    const s2 = secondSessionReceipt.value.sessionId;
+    mock.addWindow(2);
+    harness.windowSessions.set(2, s2);
+    const logical = await harness.createLogicalTab({ sessionId: s1, url: 'https://unmount-ownership.example/page', title: 'Unmount ownership' });
+    const other = await harness.createLogicalTab({ sessionId: s2, containerId: s2, url: 'https://unmount-ownership-other.example/page', title: 'Other ownership' });
+    const nativeTab = mock.seedTab({ windowId: 1, index: 0, id: 434, url: logical.url, title: logical.title });
+    await harness.attachNative(nativeTab, logical.logicalId);
+    mock.setTabSilently(434, { windowId: 2, index: 0 });
+
+    const originalAttachLive = repository.attachLive.bind(repository);
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseGate;
+    const gate = new Promise(resolve => { releaseGate = resolve; });
+    let gated = false;
+    repository.attachLive = async (snapshot, logicalId) => {
+        if (!gated && logicalId === logical.logicalId && snapshot?.nativeTabId === 434) {
+            gated = true;
+            enteredResolve();
+            await gate;
+            const receipt = await originalAttachLive(snapshot, logicalId);
+            // Model another logical tab taking over nativeTabId 434 after this attach committed but before closing cleanup runs.
+            const otherReceipt = await originalAttachLive(snapshot, other.logicalId);
+            await otherReceipt.materialized;
+            return receipt;
+        }
+        return originalAttachLive(snapshot, logicalId);
+    };
+
+    const syncPromise = liveTabSync.syncWindowToSession(2, s2);
+    await entered;
+    const unmountResult = await liveTabSync.unmountLogicalIds([logical.logicalId]);
+    assert.deepEqual(unmountResult, { unmountedIds: [logical.logicalId], failedIds: [] });
+    assert.equal(mock.tabsById.has(434), false);
+    releaseGate();
+    const syncResult = await syncPromise;
+    repository.attachLive = originalAttachLive;
+    assert.equal(syncResult.attached, 0);
+    assert.equal(syncResult.created, 0);
+    assert.equal(syncResult.skipped, 1);
+    const links = await harness.readLiveLinks();
+    const row434 = links.find(link => link.nativeTabId === 434);
+    assert.ok(row434, 'other logical tab live link on the same nativeTabId must survive closing cleanup');
+    assert.equal(row434.logicalId, other.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(434), other.logicalId);
+});

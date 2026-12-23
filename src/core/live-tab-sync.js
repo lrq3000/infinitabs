@@ -1446,33 +1446,57 @@ export class LiveTabSync {
      * Migrates an already-live logical tab into a destination window's bound session while preserving the same
      * logical identity. Placement runs inside destinationSessionId so the moved node lands in that session's root or
      * group container, then attachLive re-reads the native tab so liveLinks.windowId/sessionId reflect the destination.
+     * Every await before attachLive re-checks the closing guard because unmountLogicalIds can start and even complete
+     * while group placement, native queries, moveNodes, or liveness reads are pending; returning null tells the caller
+     * to count the tab as skipped and guarantees no liveLinks row is created or kept for an unmounted native tab.
      */
-    async #migrateLogicalTabToDestinationSession(current, logicalId, node, destinationSessionId) {
+    async #migrateLogicalTabToDestinationSession(current, logicalId, node, destinationSessionId, isClosing = null) {
         const windowId = current.windowId;
         const nativeGroupId = Number.isInteger(current.groupId) ? current.groupId : -1;
+        const closingGuard = typeof isClosing === 'function'
+            ? isClosing
+            : () => this.#isMappingClosing(current.id, [logicalId]);
+        // #isMappingAborted also detects an unmount that finished during an await and already cleared its tracking sets,
+        // which is why checking only closingGuard() here would miss the completed-unmount race.
+        const isMigrationAborted = () => this.#isMappingAborted(current.id, [logicalId], logicalId, closingGuard);
+        if (isMigrationAborted()) return null;
         if (nativeGroupId !== -1) {
             await this.#ensureLogicalGroupForNative(windowId, nativeGroupId, destinationSessionId, {
                 refreshMeta: false,
                 representativeTab: current
             });
+            if (isMigrationAborted()) return null;
         }
         const windowTabs = await this.#collectWindowTabsForPlacement(windowId, current);
+        if (isMigrationAborted()) return null;
         let placement = await this.#resolvePlacement({ nativeTab: current, windowTabs, sessionId: destinationSessionId });
+        if (isMigrationAborted()) return null;
         // A stale cross-session native group mapping can resolve a container owned by the source session; fall back
         // to the destination session root so the logical node still migrates deterministically to the destination.
         if (placement?.containerId && placement.containerId !== destinationSessionId) {
             const containerNode = await this.repository.getNode(placement.containerId);
+            if (isMigrationAborted()) return null;
             if (!containerNode || containerNode.sessionId !== destinationSessionId) {
                 placement = { containerId: destinationSessionId, anchorLogicalId: null, relation: 'after', endOfContainer: true };
             }
         }
+        // Guard before moving the logical node and again after moveNodes materialization, since both the move plan and
+        // its materialized receipt are asynchronous side effects that can overlap an unmount of this native tab.
+        if (isMigrationAborted()) return null;
         const position = this.#placementMovePosition(placement);
         const moveReceipt = await this.repository.moveNodes([logicalId], placement.containerId, position);
         if (moveReceipt?.materialized) await moveReceipt.materialized;
+        if (isMigrationAborted()) return null;
         const located = await this.#locateNativeTab(current.id);
-        const latest = located.exists === true && located.tab ? { ...current, ...located.tab } : current;
+        // Never fall back to the stale native snapshot when the tab is no longer confirmed live: attachLive would
+        // recreate a liveLinks row for a tab that unmountLogicalIds (or the user) already closed.
+        if (isMigrationAborted() || located.exists !== true) return null;
+        const latest = { ...current, ...located.tab };
         const attachReceipt = await this.repository.attachLive(this.#nativeSnapshot(latest), logicalId);
         if (attachReceipt?.materialized) await attachReceipt.materialized;
+        // The attachLive write itself can outlive an unmount that started during that await; clean up only this
+        // logical id's freshly written row when the native tab is closing or already closed and report a skip.
+        if (await this.#abortAttachIfClosing(latest.id, logicalId, closingGuard)) return null;
         return latest;
     }
 
@@ -1497,6 +1521,53 @@ export class LiveTabSync {
     }
 
     /**
+     * True when an existing native-to-logical mapping is closing or is no longer the exact mapping captured before an
+     * await. #isMappingClosing only sees an unmount still in flight: unmountLogicalIds deletes closingTabIds and
+     * unmountingLogicalIds in its finally block, so a strict unmount that completes during an awaited repository read
+     * or native move becomes invisible to it. Comparing liveByNativeTabId against the expected logical id closes that
+     * completed-unmount gap because detachLive removes or replaces the mapping row, preventing a late sync path from
+     * migrating or refreshing a closed native tab and resurrecting its live link.
+     */
+    #isMappingAborted(tabId, logicalIds, expectedLogicalId, isClosing = null) {
+        const closing = typeof isClosing === 'function'
+            ? isClosing()
+            : this.#isMappingClosing(tabId, logicalIds);
+        if (closing) return true;
+        return this.repository.liveByNativeTabId.get(tabId) !== expectedLogicalId;
+    }
+
+    /**
+     * Reconciles a live link written by attachLive that may have raced with unmountLogicalIds. A closing or already
+     * closed native tab must not retain a link or be reported attached even when the overlap is observed only after
+     * attachLive (and its materialization) resolved. The row is detached only when it still belongs to this exact
+     * logicalId, and detachLive's expectedLogicalId repeats that ownership check atomically under the repository
+     * mutation lock so another logical tab's live link on the same nativeTabId is never deleted. Returns true when the
+     * caller must report a closing skip.
+     */
+    async #abortAttachIfClosing(nativeTabId, logicalId, isClosing) {
+        let closing = isClosing();
+        if (!closing) {
+            // A completed unmount clears its closing sets in finally; confirm the native tab itself is still live.
+            const located = await this.#locateNativeTab(nativeTabId);
+            closing = located.exists === false || isClosing();
+        }
+        if (!closing) return false;
+        try {
+            const links = await this.repository.getLiveLinksForLogical(logicalId);
+            const ownedLink = Array.isArray(links)
+                ? links.find(link => link && link.nativeTabId === nativeTabId && link.logicalId === logicalId)
+                : null;
+            if (ownedLink) {
+                const detachReceipt = await this.repository.detachLive(nativeTabId, { expectedLogicalId: logicalId });
+                if (detachReceipt?.materialized) await detachReceipt.materialized;
+            }
+        } catch (error) {
+            console.warn('[LiveTabSync] failed to clean up live link attached for closing native tab', nativeTabId, error);
+        }
+        return true;
+    }
+
+    /**
      * Reconciles an existing live mapping during sync: the same logical node may have been moved by the user into a
      * window bound to another session, so migrate the existing logical node rather than blindly counting it attached
      * or creating a duplicate logical record in this session.
@@ -1507,8 +1578,14 @@ export class LiveTabSync {
         // unmountPending/lifecycle state mid-unmount. Report a closing skip so syncWindowToSession counts it skipped.
         const mappedLogicalId = this.repository.liveByNativeTabId.get(tab.id) ?? logicalId;
         const isClosing = () => this.#isMappingClosing(tab.id, [logicalId, mappedLogicalId]);
-        if (isClosing()) return 'skipped-closing';
+        // Re-validate both active closing state and survival of this exact mapping around every await below, because
+        // a completed unmount (or a replaced mapping) is no longer reported by isClosing() alone.
+        const isMappingAborted = () => this.#isMappingAborted(tab.id, [logicalId, mappedLogicalId], mappedLogicalId);
+        if (isMappingAborted()) return 'skipped-closing';
         const node = await this.repository.getNode(logicalId);
+        // Single post-getNode guard for both same-session refresh and cross-session migration: unmountLogicalIds may
+        // have started and finished while getNode was pending, so the closed native tab must be skipped here.
+        if (isMappingAborted()) return 'skipped-closing';
         if (!node || node.kind !== 'tab') return 'skipped';
         if (node.sessionId === sessionId) {
             // The logical node already belongs to this session, but the native tab may have moved to another window
@@ -1522,10 +1599,12 @@ export class LiveTabSync {
             } catch (error) {
                 console.warn('[LiveTabSync] failed to read live links for existing mapping refresh', logicalId, error);
             }
+            // Re-check after the live-link read await because unmount could have started or completed while it was pending.
+            if (isMappingAborted()) return 'skipped-closing';
             const storedLink = existingLinks.find(link => link && link.nativeTabId === tab.id) ?? null;
             if (!storedLink || storedLink.windowId !== tab.windowId) {
-                // Re-check after the live-link read await because unmount could have started while it was pending.
-                if (isClosing()) return 'skipped-closing';
+                // Re-check immediately before attachLive as another guard against closing state changing during the read.
+                if (isMappingAborted()) return 'skipped-closing';
                 try {
                     const snapshot = this.#nativeSnapshot({
                         ...tab,
@@ -1538,12 +1617,14 @@ export class LiveTabSync {
                     console.warn('[LiveTabSync] failed to refresh stale live link window for existing mapping', logicalId, error);
                     return 'failed-refresh';
                 }
+                // attachLive can overlap an unmount that finishes mid-write; remove only this logical id's row.
+                if (await this.#abortAttachIfClosing(tab.id, logicalId, isClosing)) return 'skipped-closing';
             }
             return 'attached';
         }
         try {
-            await this.#migrateLogicalTabToDestinationSession(tab, logicalId, node, sessionId);
-            return 'attached';
+            const migrated = await this.#migrateLogicalTabToDestinationSession(tab, logicalId, node, sessionId, isClosing);
+            return migrated ? 'attached' : 'skipped-closing';
         } catch (error) {
             console.warn('[LiveTabSync] failed to migrate existing live tab into target session', logicalId, error);
             return 'skipped';
