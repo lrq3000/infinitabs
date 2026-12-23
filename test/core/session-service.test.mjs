@@ -1153,6 +1153,139 @@ test('switchSession keeps the protected bridge tracked and restores source bindi
     assert.equal(chromeMock.zeroTabEvents.length, 0);
 });
 
+test('switchSession retry reuses and closes protected bridge 101 left by a failed mount', async () => {
+    let focusAttempts = 0;
+    const harness = await createHarness({
+        liveSyncOptions: {
+            onFocus: async () => {
+                focusAttempts += 1;
+                if (focusAttempts === 1) throw new Error('first mount failed');
+            }
+        }
+    });
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionA = await createSession(harness, 'Retry Source');
+    const sessionB = await createSession(harness, 'Retry Target');
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://retry-target.test/', title: 'Retry Target' }]);
+    const win = chromeMock.addWindow({ id: 1, tabs: [{ id: 100, url: 'https://retry-source.test/', title: 'Retry Source' }] });
+    await service.bindWindowToSession(win.id, sessionA.sessionId);
+    chromeMock.nextTabId = 101;
+
+    await assert.rejects(() => service.switchSession(1, sessionB.sessionId), /first mount failed/);
+
+    const afterFailureTabs = chromeMock.getTabs(1);
+    assert.equal(afterFailureTabs.length, 1);
+    assert.equal(afterFailureTabs[0].id, 101);
+    assert.equal(afterFailureTabs[0].url, chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace'));
+    assert.equal(service.getWindowSession(1), sessionA.sessionId);
+    assert.ok(service.protectedBridgeTabIds.has(101));
+    assert.ok(liveSync.protectedTabIds.has(101));
+
+    const retry = await service.switchSession(1, sessionB.sessionId);
+    assert.equal(retry.sessionId, sessionB.sessionId);
+    assert.equal(retry.bridgeClosed, true);
+    assert.equal(retry.bridgeTabId, 101);
+    const finalTabs = chromeMock.getTabs(1);
+    assert.equal(finalTabs.length, 1);
+    assert.ok(finalTabs.some(tab => tab.url === 'https://retry-target.test/'));
+    assert.ok(!finalTabs.some(tab => tab.id === 101));
+    assert.equal(service.protectedBridgeTabIds.size, 0);
+    assert.ok(!liveSync.protectedTabIds.has(101));
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+    assert.equal(chromeMock.getBookmarkAccessCount(), 0);
+});
+
+test('switchSession cleans a retained bridge after mountTarget=false on a later mounted switch, including same-session mount', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionA = await createSession(harness, 'Retained A');
+    const sessionB = await createSession(harness, 'Retained B');
+    const sessionC = await createSession(harness, 'Retained C');
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://retained-b.test/', title: 'Retained B' }]);
+    await createTabs(repo, sessionC.sessionId, [{ url: 'https://retained-c.test/', title: 'Retained C' }]);
+    const bridgeUrl = chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace');
+
+    // Different-session retry: A -> B without mounting leaves the bridge, then B -> A mounts and removes it without creating another bridge.
+    const win = chromeMock.addWindow({ tabs: [{ url: 'https://retained-a.test/', title: 'Retained A' }] });
+    await service.bindWindowToSession(win.id, sessionA.sessionId);
+    const firstSwitch = await service.switchSession(win.id, sessionB.sessionId, { mountTarget: false });
+    assert.equal(firstSwitch.bridgeClosed, false);
+    const retainedBridgeId = firstSwitch.bridgeTabId;
+    const retainedTabs = chromeMock.getTabs(win.id);
+    assert.equal(retainedTabs.length, 1);
+    assert.equal(retainedTabs[0].id, retainedBridgeId);
+    assert.ok(service.protectedBridgeTabIds.has(retainedBridgeId));
+    assert.ok(liveSync.protectedTabIds.has(retainedBridgeId));
+
+    const createdBeforeRetry = chromeMock.tabsCreated.length;
+    const retry = await service.switchSession(win.id, sessionA.sessionId);
+    assert.equal(retry.bridgeClosed, true);
+    assert.equal(retry.bridgeTabId, retainedBridgeId);
+    const retryCreated = chromeMock.tabsCreated.slice(createdBeforeRetry);
+    assert.ok(!retryCreated.some(tab => tab.url === bridgeUrl), 'retry must reuse the retained bridge instead of creating another');
+    const retriedTabs = chromeMock.getTabs(win.id);
+    assert.equal(retriedTabs.length, 1);
+    assert.ok(retriedTabs.some(tab => tab.url === 'https://retained-a.test/'));
+    assert.ok(!retriedTabs.some(tab => tab.id === retainedBridgeId));
+    assert.equal(service.protectedBridgeTabIds.size, 0);
+    assert.equal(liveSync.protectedTabIds.size, 0);
+
+    // Same-session mount: A -> C without mounting leaves the bridge, then switchSession(win, C) mounts C and cleans it.
+    const sameWin = chromeMock.addWindow({ tabs: [{ url: 'https://same-source.test/', title: 'Same Source' }] });
+    await service.bindWindowToSession(sameWin.id, sessionA.sessionId);
+    const sameFirst = await service.switchSession(sameWin.id, sessionC.sessionId, { mountTarget: false });
+    assert.equal(sameFirst.bridgeClosed, false);
+    const sameRetainedBridgeId = sameFirst.bridgeTabId;
+    const sameRetry = await service.switchSession(sameWin.id, sessionC.sessionId);
+    assert.equal(sameRetry.unchanged, true);
+    assert.equal(sameRetry.bridgeClosed, true);
+    assert.equal(sameRetry.bridgeTabId, sameRetainedBridgeId);
+    const sameFinalTabs = chromeMock.getTabs(sameWin.id);
+    assert.equal(sameFinalTabs.length, 1);
+    assert.ok(sameFinalTabs.some(tab => tab.url === 'https://retained-c.test/'));
+    assert.ok(!sameFinalTabs.some(tab => tab.id === sameRetainedBridgeId));
+    assert.equal(service.protectedBridgeTabIds.size, 0);
+    assert.equal(liveSync.protectedTabIds.size, 0);
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+});
+
+test('switchSession closes extra stale protected bridges when a tab remains and keeps one when bridges are the only tabs', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionTarget = await createSession(harness, 'Multiple Bridge Target');
+    await createTabs(repo, sessionTarget.sessionId, [{ url: 'https://multiple-bridge-target.test/', title: 'Multiple Bridge Target' }]);
+    const bridgeUrl = chromeMock.api.runtime.getURL('mru/popup.html?bridge=workspace');
+    const win = chromeMock.addWindow({ id: 5, tabs: [] });
+    chromeMock.addTab(win.id, { id: 101, url: bridgeUrl, title: 'Stale Bridge 101' });
+    chromeMock.addTab(win.id, { id: 102, url: bridgeUrl, title: 'Stale Bridge 102' });
+    service.protectedBridgeTabIds.add(101);
+    service.protectedBridgeTabIds.add(102);
+    liveSync.protectedTabIds.add(101);
+    liveSync.protectedTabIds.add(102);
+
+    const unopenedTarget = await service.switchSession(win.id, sessionTarget.sessionId, { mountTarget: false });
+    assert.equal(unopenedTarget.bridgeClosed, false);
+    const remainingTabs = chromeMock.getTabs(win.id);
+    assert.equal(remainingTabs.length, 1, 'multiple stale bridges must be reduced to one survivor when no other tab exists');
+    const survivingBridgeId = remainingTabs[0].id;
+    const closedBridgeId = survivingBridgeId === 101 ? 102 : 101;
+    assert.ok(service.protectedBridgeTabIds.has(survivingBridgeId));
+    assert.ok(!service.protectedBridgeTabIds.has(closedBridgeId));
+    assert.ok(liveSync.protectedTabIds.has(survivingBridgeId));
+    assert.ok(!liveSync.protectedTabIds.has(closedBridgeId));
+
+    const mounted = await service.switchSession(win.id, sessionTarget.sessionId);
+    assert.equal(mounted.unchanged, true);
+    assert.equal(mounted.bridgeClosed, true);
+    assert.equal(mounted.bridgeTabId, survivingBridgeId);
+    const finalTabs = chromeMock.getTabs(win.id);
+    assert.equal(finalTabs.length, 1);
+    assert.ok(finalTabs.some(tab => tab.url === 'https://multiple-bridge-target.test/'));
+    assert.equal(service.protectedBridgeTabIds.size, 0);
+    assert.equal(liveSync.protectedTabIds.size, 0);
+    assert.equal(chromeMock.zeroTabEvents.length, 0);
+});
+
 test('switchSession from an unbound window closes old tabs directly without importing them into the target session', async () => {
     const harness = await createHarness();
     const { chromeMock, service, repo, liveSync, driver } = harness;

@@ -319,8 +319,9 @@ export class SessionService {
 
     /**
      * Switches a window to another logical session under a per-window non-overlapping lock.
-     * Safety invariant: a temporary protected bridge tab ({ windowId, url: explicit bridgeUrl or chrome.runtime.getURL('mru/popup.html?bridge=workspace'), active: true }) is created before unmounting any source tab so a window can never drop to zero native tabs and be destroyed by Chrome. The default internal extension URL is excluded by LiveTabSync internal-tab classification even if tabs.onCreated races before addProtectedTabId.
-     * The bridge tab is excluded from logical import through protectedBridgeTabIds and options.excludeNativeTabIds, then removed only after the target logical tab has mounted successfully (kept open if the target session is empty so the window survives). On rejection after bridge creation, failure cleanup closes and releases the bridge when other tabs keep the window alive, or keeps it open only while protected in both protectedBridgeTabIds and liveSync, restoring the prior window binding and target metadata.
+     * Safety invariant: a temporary protected bridge tab ({ windowId, url: explicit bridgeUrl or chrome.runtime.getURL('mru/popup.html?bridge=workspace'), active: true }) is created before unmounting any source tab so a window can never drop to zero native tabs and be destroyed by Chrome. SessionService itself classifies the workspace bridge URL as internal, independent of liveSync and protectedBridgeTabIds, so a racing tabs.onCreated observer or later restart cannot import it.
+     * Stale protected/internal bridge tabs from an earlier failed switch are detected up front, reused as this switch's primary bridge, and all tracked bridges are closed and released after the target mounts or whenever another native tab keeps the window alive; one protected survivor is retained if closing would drop the window to zero tabs.
+     * The bridge set is excluded from logical import through protectedBridgeTabIds, internal URL classification, and options.excludeNativeTabIds. On rejection, failure cleanup closes all tracked bridges when other tabs keep the window alive, or retains a protected survivor, while restoring the prior window binding and target metadata.
      */
     async switchSession(windowId, targetSessionId, { mountTarget = true, bridgeUrl = null } = {}) {
         const numericWindowId = this.#requireWindowId(windowId);
@@ -338,6 +339,12 @@ export class SessionService {
                 has: Object.prototype.hasOwnProperty.call(this.windowToSession, numericKey),
                 value: Object.prototype.hasOwnProperty.call(this.windowToSession, numericKey) ? this.windowToSession[numericKey] : undefined
             };
+            // Inspect the window once up front so stale protected bridge tabs from an earlier failed switch are reused
+            // instead of creating a second bridge, and so every later cleanup path knows the complete bridge set.
+            const nativeTabs = await this.#queryNativeTabs(numericWindowId);
+            const bridgeTabIds = this.#collectBridgeTabIds(nativeTabs);
+            let bridgeTabId = bridgeTabIds.length > 0 ? bridgeTabIds[0] : null;
+            for (const existingBridgeTabId of bridgeTabIds) this.#ensureBridgeProtection(existingBridgeTabId);
             const sameSession = sourceSessionId !== null && String(sourceSessionId) === normalizedTargetId;
             if (sameSession) {
                 let mountedLogicalId = null;
@@ -349,6 +356,7 @@ export class SessionService {
                         mountedLogicalId = candidate.logicalId;
                     }
                 }
+                const bridgeCleanup = await this.#cleanupBridgeTabs(numericWindowId, bridgeTabIds);
                 this.bookmarkShadow?.scheduleFlush?.();
                 return {
                     windowId: numericWindowId,
@@ -357,12 +365,11 @@ export class SessionService {
                     mountedLogicalId,
                     unmountedLogicalIds: [],
                     unmountResult: null,
-                    bridgeTabId: null,
-                    bridgeClosed: false,
+                    bridgeTabId,
+                    bridgeClosed: bridgeCleanup.bridgeClosed,
                     unchanged: true
                 };
             }
-            const nativeTabs = await this.#queryNativeTabs(numericWindowId);
             const normalizeNativeId = id => {
                 const numeric = Number(id);
                 return Number.isFinite(numeric) ? numeric : id;
@@ -394,12 +401,13 @@ export class SessionService {
             if (logicalIdsToUnmount.length > 0 && (!this.liveSync || typeof this.liveSync.unmountLogicalIds !== 'function')) {
                 throw makeCodedError('LIVE_SYNC_UNMOUNT_UNAVAILABLE', `liveSync.unmountLogicalIds is required to unmount ${logicalIdsToUnmount.length} logical tab(s)`);
             }
-            let bridgeTab = null;
-            let bridgeTabId = null;
             if (logicalIdsToUnmount.length > 0 || unboundNativeTabIdsToClose.length > 0) {
-                // Default to an internal extension URL so a racing tabs.onCreated observer classifies the bridge as internal before addProtectedTabId runs.
-                bridgeTab = await this.#createBridgeTab(numericWindowId, this.#resolveBridgeUrl(bridgeUrl));
-                bridgeTabId = bridgeTab.id;
+                if (bridgeTabId === null) {
+                    // Default to an internal extension URL so a racing tabs.onCreated observer classifies the bridge as internal before addProtectedTabId runs.
+                    const bridgeTab = await this.#createBridgeTab(numericWindowId, this.#resolveBridgeUrl(bridgeUrl));
+                    bridgeTabId = bridgeTab.id;
+                    bridgeTabIds.push(bridgeTabId);
+                }
             }
             let bindingChanged = false;
             try {
@@ -436,11 +444,10 @@ export class SessionService {
                         mountedLogicalId = candidate.logicalId;
                     }
                 }
-                let bridgeClosed = false;
-                if (bridgeTabId !== null && mountedLogicalId !== null) {
-                    bridgeClosed = await this.#closeBridgeTab(bridgeTabId);
-                }
-                // If mountedLogicalId is null (empty target or mountTarget=false), the protected bridge tab intentionally remains as the window's live tab so Chrome does not close the window.
+                // Close every bridge tracked by this switch once a target is mounted or another native tab keeps the window alive.
+                // If these bridges are the only remaining tabs, the cleanup helper keeps one protected survivor.
+                const bridgeCleanup = await this.#cleanupBridgeTabs(numericWindowId, bridgeTabIds);
+                const bridgeClosed = bridgeCleanup.bridgeClosed;
                 this.bookmarkShadow?.scheduleFlush?.();
                 return {
                     windowId: numericWindowId,
@@ -459,12 +466,12 @@ export class SessionService {
                 } else {
                     await this.#ensureBindingRestoredIfDiverged(numericWindowId, previousBindingSnapshot);
                 }
-                if (bridgeTabId !== null) {
+                if (bridgeTabIds.length > 0) {
                     try {
-                        await this.#cleanupBridgeTabAfterSwitchFailure(numericWindowId, bridgeTabId);
+                        await this.#cleanupBridgeTabs(numericWindowId, bridgeTabIds);
                     } catch (cleanupError) {
-                        console.warn(`[SessionService] Bridge cleanup after failed switch did not complete for tab ${bridgeTabId}`, cleanupError);
-                        this.#ensureBridgeProtection(bridgeTabId);
+                        console.warn(`[SessionService] Bridge cleanup after failed switch did not complete for window ${numericWindowId}`, cleanupError);
+                        for (const trackedBridgeTabId of bridgeTabIds) this.#ensureBridgeProtection(trackedBridgeTabId);
                     }
                 }
                 throw error;
@@ -966,6 +973,20 @@ export class SessionService {
         return false;
     }
 
+    #collectBridgeTabIds(tabs) {
+        const bridgeTabIds = [];
+        const seen = new Set();
+        for (const tab of Array.isArray(tabs) ? tabs : []) {
+            if (!tab || !Number.isSafeInteger(tab.id) || seen.has(tab.id)) continue;
+            const isProtectedBridge = this.protectedBridgeTabIds.has(tab.id);
+            const isBridgeUrl = this.#isWorkspaceBridgeUrl(tab.url) || this.#isWorkspaceBridgeUrl(tab.pendingUrl);
+            if (!isProtectedBridge && !isBridgeUrl) continue;
+            seen.add(tab.id);
+            bridgeTabIds.push(tab.id);
+        }
+        return bridgeTabIds;
+    }
+
     async #queryNativeTabs(windowId) {
         if (!this.chrome?.tabs?.query) return [];
         const tabs = await this.chrome.tabs.query({ windowId });
@@ -1084,30 +1105,55 @@ export class SessionService {
         }
     }
 
-    async #cleanupBridgeTabAfterSwitchFailure(windowId, bridgeTabId) {
+    /**
+     * Closes every bridge tab tracked by one switch whenever the window would still retain at least one native tab.
+     * Extra stale protected bridges are removed even when no target is mounted; one protected bridge survives if the
+     * tracked bridges are the only tabs left so Chrome never receives a last-tab removal that destroys the window.
+     */
+    async #cleanupBridgeTabs(windowId, bridgeTabIds) {
+        const trackedBridgeTabIds = [];
+        const seen = new Set();
+        for (const rawTabId of Array.isArray(bridgeTabIds) ? bridgeTabIds : []) {
+            const numericTabId = Number(rawTabId);
+            if (!Number.isSafeInteger(numericTabId) || seen.has(numericTabId)) continue;
+            seen.add(numericTabId);
+            trackedBridgeTabIds.push(numericTabId);
+        }
+        if (trackedBridgeTabIds.length === 0) return { bridgeClosed: false, closedBridgeIds: [] };
         let tabs;
         try {
             tabs = await this.#queryNativeTabs(windowId);
         } catch (error) {
             console.warn('[SessionService] Failed to inspect window before bridge cleanup', error);
-            this.#ensureBridgeProtection(bridgeTabId);
-            return false;
+            for (const tabId of trackedBridgeTabIds) this.#ensureBridgeProtection(tabId);
+            return { bridgeClosed: false, closedBridgeIds: [] };
         }
-        const tabIds = tabs.map(tab => tab?.id).filter(id => id !== undefined && id !== null);
-        const bridgePresent = tabIds.some(id => Number(id) === Number(bridgeTabId));
-        if (!bridgePresent) {
-            // Bridge tab already vanished (or the window was destroyed); release stale protection in both sets.
-            this.#releaseBridgeProtection(bridgeTabId);
-            return true;
+        const liveTabIds = tabs.map(tab => tab?.id).filter(id => id !== undefined && id !== null);
+        const liveNumericIds = new Set(liveTabIds.map(id => Number(id)));
+        const trackedNumericIds = new Set(trackedBridgeTabIds);
+        const hasOtherNativeTab = liveTabIds.some(id => !trackedNumericIds.has(Number(id)));
+        let survivorBridgeId = null;
+        if (!hasOtherNativeTab) {
+            // Prefer the reused or newly created primary bridge as the survivor when no other tab keeps the window alive.
+            const liveTrackedBridgeId = trackedBridgeTabIds.find(tabId => liveNumericIds.has(tabId));
+            if (liveTrackedBridgeId !== undefined) survivorBridgeId = liveTrackedBridgeId;
         }
-        const hasOtherNativeTab = tabIds.some(id => Number(id) !== Number(bridgeTabId));
-        if (hasOtherNativeTab) {
-            // Source or other native tabs keep the window alive, so closing the bridge cannot drop the window to zero tabs.
-            return this.#closeBridgeTab(bridgeTabId);
+        const closedBridgeIds = [];
+        for (const tabId of trackedBridgeTabIds) {
+            if (!this.protectedBridgeTabIds.has(tabId)) this.#ensureBridgeProtection(tabId);
+            if (survivorBridgeId !== null && tabId === survivorBridgeId) continue;
+            if (!liveNumericIds.has(tabId)) {
+                // Bridge tab already vanished (or the window was destroyed); release stale protection in both sets.
+                this.#releaseBridgeProtection(tabId);
+                closedBridgeIds.push(tabId);
+                continue;
+            }
+            if (await this.#closeBridgeTab(tabId)) closedBridgeIds.push(tabId);
         }
-        // Source tabs were already unmounted and the bridge is now the last native tab: leave it open only while fully protected.
-        this.#ensureBridgeProtection(bridgeTabId);
-        return false;
+        return {
+            bridgeClosed: closedBridgeIds.length === trackedBridgeTabIds.length,
+            closedBridgeIds
+        };
     }
 
     async #restoreBindingAfterFailedSwitch(windowId, previousBindingSnapshot, targetSessionId, previousTargetLastBoundWindow) {
