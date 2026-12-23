@@ -12,6 +12,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -127,12 +128,19 @@ class MruCheck(ActiveTabReloadCheck):
 
     def select_native(self, name):
         tab_id = self.live_ids[name]
-        self.sidebar.evaluate("async id => { const tab = await chrome.tabs.get(id); await chrome.windows.update(tab.windowId, {focused:true}); await chrome.tabs.update(id, {active:true}); }", tab_id)
         logical_id = self.logical_ids[name]
-        if self.evidence.get("headless"):
-            # Headless Chromium reports every window focused and does not emit windows.onFocusChanged; a real user focusing an already-active tab in another window would trigger that focus observer. Mirror only that missing native event here.
-            self.send_message({"type": "TEST_OBSERVE_VISIT", "logicalId": logical_id, "windowId": self.window_id if any(self.node(name)["liveTabIds"]) else None})
-        self.wait_until(lambda: self.query().get("context", {}).get("currentLogicalId") == logical_id, f"native focus {name}")
+        def activate_and_confirm():
+            self.sidebar.evaluate("async id => { const tab = await chrome.tabs.get(id); await chrome.windows.update(tab.windowId, {focused:true}); await chrome.tabs.update(id, {active:true}); }", tab_id)
+            if self.evidence.get("headless"):
+                # Headless Chromium reports every window focused and does not emit windows.onFocusChanged; a real user focusing an already-active tab in another window would trigger that focus observer. Mirror only that missing native event here.
+                self.send_message({"type": "TEST_OBSERVE_VISIT", "logicalId": logical_id, "windowId": self.window_id if any(self.node(name)["liveTabIds"]) else None})
+            return self.query().get("context", {}).get("currentLogicalId") == logical_id
+        # A background UI flow can finish a native focus/tab change just after the previous step; retry the real activation instead of relying on a single event timing window.
+        deadline = time.monotonic() + 15
+        while not activate_and_confirm():
+            if time.monotonic() > deadline:
+                raise AssertionError(f"Timed out: native focus {name}")
+            self.fixture.wait_for_timeout(100)
         self.wait_until(lambda: (lambda visits: bool(visits) and visits[0]["logicalId"] == logical_id)(self.state()["visits"]), f"visit recorded for {name}")
 
     def active_native_tab(self, window_id=None):
@@ -140,8 +148,10 @@ class MruCheck(ActiveTabReloadCheck):
         return self.worker.evaluate("async windowId => { const [tab] = await chrome.tabs.query({windowId, active: true}); return tab; }", target_window)
 
     def configure_popup(self, popup):
-        popup.set_viewport_size({"width": 520, "height": 480})
+        # The popup page can be reported by Playwright before its first extension URL commit; attach diagnostics immediately and wait for the real popup document.
         popup.on("pageerror", lambda error: self.evidence["page_errors"].append(str(error)))
+        popup.wait_for_url("**/mru/popup.html*")
+        popup.set_viewport_size({"width": 520, "height": 480})
         expect(popup.locator("h1")).to_have_text("Recent tabs")
         expect(popup.get_by_role("combobox", name="Search recent tabs")).to_be_visible()
         return popup
