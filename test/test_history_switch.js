@@ -1,148 +1,66 @@
-
-// test/test_history_switch.js
 const assert = require('assert');
 
-// 1. Setup Mock Environment
+// Unmounting the active live tab must activate the previous native history tab when
+// selectLastActiveTab is enabled, while keeping logical records durable in IndexedDB.
 async function runTest() {
-    console.log("Starting test_history_switch.js...");
+    console.log('Starting test_history_switch.js...');
+    const {
+        listeners,
+        startBackgroundForTest,
+        createBackgroundStore,
+        getBookmarkCallCounts
+    } = await import('./mock_chrome.js');
 
-    // Import mock chrome
-    const { listeners } = await import('./mock_chrome.js');
-
-    // Setup Global State
-    // We need to initialize background logic.
-    // Since background.js is a script, we can "import" it, but it executes immediately.
-    // We rely on mock_chrome to provide the environment.
-
-    // Note: mock_chrome.js sets globals.
-    // We need to import background.js to register listeners.
-    await import('../src/background.js');
-
-    // Helper to wait
-    const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-    // small helper that waits for the active tab reduces flakiness
-    const waitForActiveTab = async (windowId, expectedTabId, timeoutMs = 500) => {
-        const start = Date.now();
-        while (Date.now() - start < timeoutMs) {
-            const tabs = await chrome.tabs.query({ windowId });
-            const active = tabs.find(t => t.active);
-            if (active && active.id === expectedTabId) return;
-            await wait(10);
-        }
-        throw new Error(`Timed out waiting for active tab ${expectedTabId}`);
-    };
-
-    // 2. Setup Scenario
-    // Create a window
-    const window = await chrome.windows.create({ focused: true });
-
-    // Create tabs
-    const tab1 = await chrome.tabs.create({ windowId: window.id, active: true, index: 0, title: "Tab 1" });
-    const tab2 = await chrome.tabs.create({ windowId: window.id, active: false, index: 1, title: "Tab 2" });
-    const tab3 = await chrome.tabs.create({ windowId: window.id, active: false, index: 2, title: "Tab 3" });
-
-    // Trigger initialization of background (usually done on install/startup)
-    if (listeners['onInstalled']) listeners['onInstalled']();
-
-    await wait(100);
-
-    // Enable the option
-    await chrome.storage.local.set({
-        selectLastActiveTab: true,
-        maxTabHistory: 10
+    await chrome.windows.create({ id: 1, focused: true, type: 'normal' });
+    await chrome.tabs.create({ id: 201, windowId: 1, active: true, index: 0, url: 'https://example.test/1', title: 'Tab 1' });
+    await chrome.tabs.create({ id: 202, windowId: 1, active: false, index: 1, url: 'https://example.test/2', title: 'Tab 2' });
+    await chrome.tabs.create({ id: 203, windowId: 1, active: false, index: 2, url: 'https://example.test/3', title: 'Tab 3' });
+    await chrome.storage.local.set({ selectLastActiveTab: true, maxTabHistory: 10 });
+    const runtime = await startBackgroundForTest({ store: createBackgroundStore() });
+    await runtime.init({ isInstallation: true });
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const send = message => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Timed out: ${message.type}`)), 5000);
+        listeners.onMessage(message, {}, response => {
+            clearTimeout(timer);
+            resolve(structuredClone(response));
+        });
     });
 
-    // Manually trigger onChanged because mock doesn't do it automatically
-    if (listeners['storage.onChanged']) {
-        listeners['storage.onChanged']({
-            selectLastActiveTab: { newValue: true },
-            maxTabHistory: { newValue: 10 }
-        }, 'local');
+    // Activation sequence Tab 1 -> Tab 2 -> Tab 3. Mock tabs.update emits onActivated.
+    for (const tabId of [201, 202, 203]) {
+        await chrome.tabs.update(tabId, { active: true });
+        await wait(5);
     }
+    const sessionId = runtime.sessionService.getWindowSession(1);
+    assert.ok(sessionId, 'window bound to a logical session');
+    const pageBefore = await runtime.repository.getContainerPage(sessionId, { limit: 10 });
+    const logicalByNative = id => pageBefore.items.find(item => [...(runtime.repository.liveByLogicalId.get(item.logicalId) || [])].includes(id));
+    const logical3 = logicalByNative(203);
+    assert.ok(logical3, 'Tab 3 mapped to a logical record');
+    const unmount3 = await send({ type: 'UNMOUNT_LOGICAL_TAB', windowId: 1, logicalId: logical3.logicalId });
+    assert.equal(unmount3.success, true);
+    await wait(20);
+    const activeAfter3 = (await chrome.tabs.query({ windowId: 1, active: true }))[0];
+    assert.strictEqual(activeAfter3?.id, 202, 'Tab 2 should be active after closing Tab 3');
 
-    console.log("Tabs created:", tab1.id, tab2.id, tab3.id);
-
-    // 3. Simulate Activation Sequence: Tab 1 -> Tab 2 -> Tab 3
-    // Tab 1 is already active from creation (implicitly) but let's be explicit
-    await chrome.tabs.update(tab1.id, { active: true });
-    await waitForActiveTab(window.id, tab1.id);
-
-    await chrome.tabs.update(tab2.id, { active: true });
-    await waitForActiveTab(window.id, tab2.id);
-
-    await chrome.tabs.update(tab3.id, { active: true });
-    await waitForActiveTab(window.id, tab3.id);
-
-    // Current Active: Tab 3
-    // History (expected): [Tab 1, Tab 2, Tab 3]
-
-    // 4. Test Unmount Tab 3 -> Should go to Tab 2
-    console.log("Unmounting Tab 3 (Active)...");
-
-    // We use message passing to simulate UI action "UNMOUNT_LOGICAL_TAB"
-    // First we need the logical ID for Tab 3
-    // Background should have mapped them.
-
-    // To get logical ID, we can ask background state (via message)
-    // Or we can cheat and look at `state` if we exported it, but we didn't.
-    // So we use "GET_CURRENT_SESSION_STATE"
-
-    let response = await new Promise(resolve => {
-        listeners['onMessage']({ type: "GET_CURRENT_SESSION_STATE", windowId: window.id }, {}, resolve);
-    });
-
-    const session = response.session;
-    assert(session, "Session should be created");
-
-    const logicalTab3 = session.logicalTabs.find(t => t.liveTabIds.includes(tab3.id));
-    assert(logicalTab3, "Logical tab 3 should exist");
-
-    // Trigger Unmount
-    await new Promise(resolve => {
-        listeners['onMessage']({
-            type: "UNMOUNT_LOGICAL_TAB",
-            windowId: window.id,
-            logicalId: logicalTab3.logicalId
-        }, {}, resolve);
-    });
-
-    await wait(100);
-
-    // Verify Tab 2 is active
-    let tabs = await chrome.tabs.query({ windowId: window.id });
-    let activeTab = tabs.find(t => t.active);
-    console.log("Active tab after closing Tab 3:", activeTab.id);
-    assert.strictEqual(activeTab.id, tab2.id, "Tab 2 should be active after closing Tab 3");
-
-    // 5. Test Unmount Tab 2 -> Should go to Tab 1
-    console.log("Unmounting Tab 2 (Active)...");
-
-    // Fetch session again to be safe
-    response = await new Promise(resolve => {
-        listeners['onMessage']({ type: "GET_CURRENT_SESSION_STATE", windowId: window.id }, {}, resolve);
-    });
-    const logicalTab2 = response.session.logicalTabs.find(t => t.liveTabIds.includes(tab2.id))
-    assert(logicalTab2, "Logical tab 2 should exist");;
-
-    await new Promise(resolve => {
-        listeners['onMessage']({
-            type: "UNMOUNT_LOGICAL_TAB",
-            windowId: window.id,
-            logicalId: logicalTab2.logicalId
-        }, {}, resolve);
-    });
-
-    await wait(100);
-
-    tabs = await chrome.tabs.query({ windowId: window.id });
-    activeTab = tabs.find(t => t.active);
-    console.log("Active tab after closing Tab 2:", activeTab.id);
-    assert.strictEqual(activeTab.id, tab1.id, "Tab 1 should be active after closing Tab 2");
-
-    console.log("Test Passed!");
+    const pageMid = await runtime.repository.getContainerPage(sessionId, { limit: 10 });
+    const logical2 = pageMid.items.find(item => [...(runtime.repository.liveByLogicalId.get(item.logicalId) || [])].includes(202));
+    assert.ok(logical2, 'Tab 2 mapped to a logical record');
+    const unmount2 = await send({ type: 'UNMOUNT_LOGICAL_TAB', windowId: 1, logicalId: logical2.logicalId });
+    assert.equal(unmount2.success, true);
+    await wait(20);
+    const activeAfter2 = (await chrome.tabs.query({ windowId: 1, active: true }))[0];
+    assert.strictEqual(activeAfter2?.id, 201, 'Tab 1 should be active after closing Tab 2');
+    const remainingNodes = (await runtime.repository.store.readAll('nodes')).filter(node => node.sessionId === sessionId);
+    assert.equal(remainingNodes.length, 3, 'All logical tabs remain saved after unmount');
+    assert.equal((await runtime.repository.getLiveLinksForWindow(1)).length, 1, 'Only the remaining live tab keeps a live link');
+    assert.equal(getBookmarkCallCounts().getSubTree || 0, 0);
+    assert.equal(Object.values(getBookmarkCallCounts()).reduce((sum, count) => sum + count, 0), 0);
+    console.log('Test Passed!');
 }
 
-runTest().catch(e => {
-    console.error("Test Failed:", e);
+runTest().catch(error => {
+    console.error('Test Failed:', error);
     process.exit(1);
 });

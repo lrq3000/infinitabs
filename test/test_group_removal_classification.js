@@ -1,243 +1,164 @@
-// Inherited classifier regression: the real MOVE_LOGICAL_TABS handler reparents
-// A/B logically before native synchronization. Closing the last native member C
-// must not let that group's removal flatten saved G(S,C,A,B).
+// Repository-backed group deletion/native-ungroup/transfer regressions.
+// Oracles assert stable logical ids, child preservation semantics from the core contract
+// (`childrenBehavior: 'preserve-in-parent'`, `deleteGroupIncludingChildren` distinct), native
+// tab/group effects, and zero bookmark API calls on ordinary group paths.
 const assert = require('node:assert/strict');
 const { GroupLifecycleFixture: Fixture } = require('./group_lifecycle_fixture.js');
 const { GroupLifecycleSuite } = require('./group_lifecycle_suite.js');
-const suite = new GroupLifecycleSuite('group removal', 12);
+const suite = new GroupLifecycleSuite('group removal', 6);
+
+async function createLogicalGroupFor(f, windowId, tabs, { name = 'Saved group', color = 'blue' } = {}) {
+    const nativeGroupId = await chrome.tabs.group({ tabIds: tabs.map(tab => tab.id) });
+    await Fixture.until(async () => (await f.logical(tabs[0]))?.groupId, 'logical group created for native group');
+    const session = await f.session(windowId);
+    const logicalGroupId = (await f.logical(tabs[0])).groupId;
+    const groupEntry = session.groups[logicalGroupId];
+    assert.ok(groupEntry, 'logical group container exists');
+    return { nativeGroupId, logicalGroupId, groupEntry };
+}
+
+async function addSavedChild(f, windowId, logicalGroupId, title, url) {
+    const sessionId = f.sessions.get(windowId);
+    const receipt = await f.runtime.repository.createTab({ sessionId, containerId: logicalGroupId, url, title });
+    await receipt.materialized;
+    return receipt.value;
+}
 
 async function main() {
-    const f = await new Fixture().prepare(12);
-    const fixtures = [];
-    for (let windowId = 1; windowId <= 12; windowId++) {
-        const group = f.addGroup(windowId), bookmarks = {}, live = {};
-        let folder;
-        for (const name of 'ABSCD') {
-            if (name === 'S') folder = await f.folder(windowId);
-            if (name === 'S' && windowId === 5) continue; // Empty LiveOnly preservation.
-            const url = `https://example.test/removal/${windowId}/${name}`;
-            bookmarks[name] = await chrome.bookmarks.create({ parentId: 'SC'.includes(name) ? folder.id : f.sessions.get(windowId), title: name, url });
-            if (name !== 'S') live[name] = f.addTab(windowId, name === 'C' ? group.id : -1, { title: name, url, active: name === 'A' });
-        }
-        fixtures.push({ windowId, group, folder, bookmarks, live });
-    }
+    const f = await new Fixture().prepare(6);
     await f.start();
-    // Native movement/grouping model for this specific interleaving. It calls the
-    // actual registered listeners; it never imports/patches production state.
-    let beforeMove;
-    chrome.tabs.move = async (id, { index }) => {
-        if (beforeMove) { const hook = beforeMove; beforeMove = null; await hook(); }
-        const tab = f.tabs.get(id);
-        const ordered = [...f.tabs.values()].filter(t => t.windowId === tab.windowId).sort((a, b) => a.index - b.index);
-        ordered.splice(ordered.indexOf(tab), 1);
-        ordered.splice(index, 0, tab);
-        ordered.forEach((item, i) => { item.index = i; });
-        await f.listeners['tabs.onMoved'](id, { windowId: tab.windowId, toIndex: index });
-        return structuredClone(tab);
-    };
-    chrome.tabs.group = async ({ tabIds, groupId }) => {
-        const tabs = [].concat(tabIds).map(id => f.tabs.get(id));
-        assert.ok(tabs.every(Boolean));
-        if (groupId === undefined) {
-            const group = f.addGroup(tabs[0].windowId, '', 'grey');
-            groupId = group.id;
-            await f.listeners['tabGroups.onCreated'](structuredClone(group));
-        }
-        assert.ok(f.groups.has(groupId), 'Grouping must not target a removed native group');
-        for (const tab of tabs) {
-            tab.groupId = groupId;
-            await f.listeners['tabs.onUpdated'](tab.id, { groupId }, structuredClone(tab));
-        }
-        return groupId;
-    };
-    chrome.tabGroups.update = async (id, changes) => {
-        Object.assign(f.groups.get(id), changes);
-        await f.listeners['tabGroups.onUpdated'](structuredClone(f.groups.get(id)));
-    };
-    async function check(name, run) {
-        await suite.check(name, run, () => { f.hooks = {}; beforeMove = null; });
-    }
-    async function assertPreserved(fixture, childNames = 'SC', closed = 'C') {
-        const { windowId, folder, bookmarks, live } = fixture;
-        const session = await f.session(windowId);
-        assert.ok(session.groups[folder.id], 'Original saved folder identity must survive');
-        assert.equal((await chrome.bookmarks.get(folder.id))[0]?.title, 'Saved group [blue]');
-        assert.deepEqual((await chrome.bookmarks.getChildren(folder.id)).map(node => node.id),
-            [...childNames].map(name => bookmarks[name].id));
-        for (const name of childNames) {
-            const logical = session.logicalTabs.find(t => t.bookmarkId === bookmarks[name].id);
-            assert.equal(logical.groupId, folder.id);
-            assert.deepEqual(logical.liveTabIds, !live[name] || closed.includes(name) ? [] : [live[name].id]);
-        }
-        assert.ok((await f.logical(live.A)) && (await f.logical(live.B)) && (await f.logical(live.D)), 'Unrelated live mappings retained');
-    }
+    f.mock.resetBookmarkCallCounts();
 
-    for (const index of [0, 5, 8]) await check(`closing last native C during logical move preserves G (${index === 0 ? 'immediate' : index === 5 ? 'held removal' : 'before native read'})`, async () => {
-        const fixture = fixtures[index], { windowId, folder, group, live, bookmarks } = fixture;
-        let removal, gateFailure;
-        const entered = Fixture.gate(), release = Fixture.gate();
-        const closeDuringMove = async () => {
-            assert.equal((await f.logical(live.A)).groupId, folder.id, 'A is already logically in G');
-            assert.equal((await chrome.tabs.get(live.A.id)).groupId, -1, 'A is not yet natively in G');
-            if (index !== 5) await f.close(live.C.id);
-            else {
-                f.tabs.delete(live.C.id);
-                f.groups.delete(group.id);
-                await f.listeners['tabs.onRemoved'](live.C.id, { windowId, isWindowClosing: false });
-                f.hooks.getChildren = async id => {
-                    if (id === folder.id) { delete f.hooks.getChildren; entered.release(); await release.promise; }
-                };
-                if (process.env.GROUP_REMOVAL_SKIP_GATE === '1') delete f.hooks.getChildren; // Negative fixture probe only.
-                removal = f.listeners['tabGroups.onRemoved'](structuredClone(group));
-                // This model specifically holds the folder read. If production
-                // no longer reaches it, fail that assumption, not the later RPC.
-                try {
-                    await GroupLifecycleSuite.waitFor(entered.promise,
-                        `Held-removal model assumption failed: expected getChildren(${folder.id}) to enter the folder gate`,
-                        Number(process.env.GROUP_REMOVAL_GATE_TIMEOUT_MS || 2000));
-                } catch (error) { gateFailure = error; }
-            }
-        };
-        if (index === 8) {
-            f.hooks.tab = async id => {
-                if (![live.A.id, live.B.id].includes(id)) return;
-                delete f.hooks.tab;
-                await closeDuringMove();
-            };
-        } else beforeMove = closeDuringMove;
-        const before = await f.session(windowId);
-        let response;
-        try {
-            response = await f.send({ type: 'MOVE_LOGICAL_TABS', windowId,
-                logicalIds: before.logicalTabs.filter(t => [bookmarks.A.id, bookmarks.B.id].includes(t.bookmarkId)).map(t => t.logicalId),
-                targetLogicalId: folder.id, position: 'inside' });
-        } finally {
-            release.release();
-            if (removal) await GroupLifecycleSuite.waitFor(removal, 'Held-removal handler did not settle after releasing its folder gate');
+    await suite.check('DELETE_LOGICAL_GROUP preserves children in parent and ungroups native members', async () => {
+        const sessionId = f.sessions.get(1);
+        const A = await f.createTab(1, -1, { title: 'A', url: 'https://example.test/a', active: true });
+        const B = await f.createTab(1, -1, { title: 'B', url: 'https://example.test/b' });
+        const C = await f.createTab(1, -1, { title: 'C', url: 'https://example.test/c' });
+        const D = await f.createTab(1, -1, { title: 'D', url: 'https://example.test/d' });
+        await f.drain();
+        const { nativeGroupId, logicalGroupId } = await createLogicalGroupFor(f, 1, [C, D], { name: 'Research', color: 'blue' });
+        const saved = await addSavedChild(f, 1, logicalGroupId, 'Saved S', 'https://example.test/s');
+        const before = await f.session(1);
+        const ids = new Map(before.logicalTabs.map(tab => [tab.title, tab.logicalId]));
+        const response = await f.send({ type: 'DELETE_LOGICAL_GROUP', windowId: 1, groupId: logicalGroupId });
+        assert.equal(response.success, true, JSON.stringify(response));
+        const after = await f.session(1);
+        assert.equal(after.groups[logicalGroupId], undefined, 'group container removed');
+        const byTitle = new Map(after.logicalTabs.map(tab => [tab.title, tab]));
+        for (const title of ['A', 'B', 'C', 'D']) {
+            assert.equal(byTitle.get(title).logicalId, ids.get(title));
+            assert.equal(byTitle.get(title).groupId, null, `${title} reparented to session root`);
         }
-        if (gateFailure) throw gateFailure;
-        assert.equal(response.success, true);
-        await assertPreserved(fixture, 'SCAB');
-        const nativeGroup = (await chrome.tabs.get(live.A.id)).groupId;
-        assert.notEqual(nativeGroup, -1);
-        assert.notEqual(nativeGroup, group.id);
-        assert.equal((await chrome.tabs.get(live.B.id)).groupId, nativeGroup);
-        assert.deepEqual([...(f.groups.values())].filter(g => g.windowId === windowId).map(g => [g.title, g.color]), [['Saved group', 'blue']]);
+        const flat = await f.flatten(sessionId);
+        const savedRow = flat.find(row => row.logicalId === saved.logicalId);
+        assert.ok(savedRow, 'saved-only child preserved');
+        assert.equal(savedRow.containerId, sessionId, 'saved-only child moved to parent container');
+        assert.equal((await chrome.tabs.get(C.id)).groupId, -1);
+        assert.equal((await chrome.tabs.get(D.id)).groupId, -1);
+        assert.equal((await f.runtime.repository.getNativeGroupLinks(1)).length, 0);
+        assert.equal((await f.logical(C)).logicalId, ids.get('C'));
+        assert.deepEqual((await f.logical(C)).liveTabIds, [C.id]);
+        void nativeGroupId;
+        assert.equal(f.bookmarkCallTotal(), 0);
     });
 
-    await check('normal Close preserves history even when group event precedes tab event', async () => {
-        await f.close(fixtures[1].live.C.id, true);
-        await assertPreserved(fixtures[1]);
+    await suite.check('DELETE_MOUNTED_TABS_IN_GROUP removes only live tabs and keeps saved-only children and group', async () => {
+        const sessionId = f.sessions.get(2);
+        const C = await f.createTab(2, -1, { title: 'Mounted C', url: 'https://example.test/mc', active: true });
+        await f.drain();
+        const { logicalGroupId } = await createLogicalGroupFor(f, 2, [C]);
+        const saved = await addSavedChild(f, 2, logicalGroupId, 'Saved inside', 'https://example.test/saved-inside');
+        const cLogicalId = (await f.logical(C)).logicalId;
+        const response = await f.send({ type: 'DELETE_MOUNTED_TABS_IN_GROUP', windowId: 2, groupId: logicalGroupId });
+        assert.equal(response.success, true, JSON.stringify(response));
+        assert.ok((await f.session(2)).groups[logicalGroupId], 'group container remains');
+        assert.equal(await f.runtime.repository.getNode(cLogicalId), null, 'mounted logical node deleted');
+        assert.equal(f.tabs.has(C.id), false, 'mounted native tab closed');
+        const savedRow = await f.runtime.repository.getNode(saved.logicalId);
+        assert.ok(savedRow && savedRow.containerId === logicalGroupId, 'saved-only child remains in group');
+        assert.equal((await f.logical(C)), undefined);
+        const flat = await f.flatten(sessionId);
+        assert.deepEqual(flat.filter(row => row.kind === 'tab').map(row => row.title), ['Saved inside']);
+        assert.equal((await f.runtime.repository.getLiveLinksForWindow(2)).length, 0);
+        assert.equal(f.bookmarkCallTotal(), 0);
     });
-    await check('genuine native Ungroup flattens saved and live children', async () => {
-        const fixture = fixtures[2], { windowId, group, folder, live, bookmarks } = fixture;
-        f.groups.delete(group.id);
-        live.C.groupId = -1;
-        await f.listeners['tabGroups.onRemoved'](structuredClone(group));
-        assert.equal((await chrome.bookmarks.get(folder.id)).length, 0);
-        for (const name of 'SC') assert.equal((await chrome.bookmarks.get(bookmarks[name].id))[0].parentId, f.sessions.get(windowId));
-        const logical = await f.logical(live.C);
-        assert.equal(logical.groupId, null);
-        assert.deepEqual(logical.liveTabIds, [live.C.id]);
+
+    await suite.check('native group removal preserves logical group and saved children', async () => {
+        const sessionId = f.sessions.get(3);
+        const C = await f.createTab(3, -1, { title: 'C', url: 'https://example.test/nc', active: true });
+        await f.drain();
+        const { logicalGroupId } = await createLogicalGroupFor(f, 3, [C]);
+        const saved = await addSavedChild(f, 3, logicalGroupId, 'Saved child', 'https://example.test/saved-child');
+        const cLogicalId = (await f.logical(C)).logicalId;
+        await f.close(C.id, true); // native group removal event precedes/with tab removal
+        await f.drain();
+        const rows = await f.flatten(sessionId);
+        const groupRow = rows.find(row => row.kind === 'group');
+        assert.ok(groupRow && groupRow.logicalId === logicalGroupId, 'logical group container survives native group removal');
+        const savedRow = rows.find(row => row.logicalId === saved.logicalId);
+        assert.ok(savedRow && savedRow.containerId === logicalGroupId, 'saved child remains logically grouped');
+        const cNode = await f.runtime.repository.getNode(cLogicalId);
+        assert.ok(cNode, 'closed live tab keeps its logical record unmounted');
+        assert.deepEqual((await f.logical(C) || {}).liveTabIds ?? [], []);
+        assert.equal((await f.runtime.repository.getNativeGroupLinks(3)).length, 0, 'native link removed on group removal');
+        assert.equal(f.bookmarkCallTotal(), 0);
     });
-    for (const index of [3, 4]) await check(`LiveOnly deletion preserves ${index === 3 ? 'saved children' : 'empty folder'}`, async () => {
-        const fixture = fixtures[index];
-        const response = await f.send({ type: 'DELETE_MOUNTED_TABS_IN_GROUP', windowId: fixture.windowId, groupId: fixture.folder.id });
+
+    await suite.check('genuine native ungroup moves live tab to session root while saved child stays grouped', async () => {
+        const sessionId = f.sessions.get(4);
+        const C = await f.createTab(4, -1, { title: 'C', url: 'https://example.test/gu', active: true });
+        await f.drain();
+        const { logicalGroupId } = await createLogicalGroupFor(f, 4, [C]);
+        const saved = await addSavedChild(f, 4, logicalGroupId, 'Saved G', 'https://example.test/saved-g');
+        const cLogicalId = (await f.logical(C)).logicalId;
+        // Native Ungroup: Chrome removes the group id and emits tabs.onUpdated groupId:-1 first.
+        C.groupId = -1;
+        await f.emit('tabs.onUpdated', C.id, { groupId: -1 }, structuredClone(C));
+        await Fixture.until(async () => (await f.logical(C))?.groupId === null, 'ungrouped live tab moves to session root');
+        const cRow = await f.logical(C);
+        assert.equal(cRow.logicalId, cLogicalId, 'ungroup keeps stable logicalId');
+        assert.equal(cRow.containerId, sessionId);
+        const savedRow = await f.runtime.repository.getNode(saved.logicalId);
+        assert.equal(savedRow.containerId, logicalGroupId, 'saved-only child stays in logical group');
+        assert.ok((await f.session(4)).groups[logicalGroupId]);
+        assert.equal((await chrome.tabs.get(C.id)).groupId, -1);
+        assert.equal(f.bookmarkCallTotal(), 0);
+    });
+
+    await suite.check('transferring a live member to another native group keeps saved children in original group', async () => {
+        const sessionId = f.sessions.get(5);
+        const C = await f.createTab(5, -1, { title: 'C', url: 'https://example.test/tc', active: true });
+        const D = await f.createTab(5, -1, { title: 'D', url: 'https://example.test/td' });
+        await f.drain();
+        const first = await createLogicalGroupFor(f, 5, [C], { name: 'Group One', color: 'blue' });
+        const second = await createLogicalGroupFor(f, 5, [D], { name: 'Group Two', color: 'red' });
+        const saved = await addSavedChild(f, 5, first.logicalGroupId, 'Saved One', 'https://example.test/saved-one');
+        const cLogicalId = (await f.logical(C)).logicalId;
+        // Native transfer to the second group.
+        await chrome.tabs.group({ tabIds: [C.id], groupId: second.nativeGroupId });
+        await Fixture.until(async () => (await f.logical(C))?.groupId === second.logicalGroupId, 'transferred tab joins second logical group');
+        const cRow = await f.logical(C);
+        assert.equal(cRow.logicalId, cLogicalId);
+        assert.equal(cRow.containerId, second.logicalGroupId);
+        assert.equal((await f.runtime.repository.getNode(saved.logicalId)).containerId, first.logicalGroupId);
+        const rows = await f.flatten(sessionId);
+        const groups = rows.filter(row => row.kind === 'group');
+        assert.equal(groups.length, 2);
+        assert.equal(f.bookmarkCallTotal(), 0);
+    });
+
+    await suite.check('deleting an empty logical group removes it without closing unrelated native tabs', async () => {
+        const sessionId = f.sessions.get(6);
+        const receipt = await f.runtime.repository.createGroup({ sessionId, containerId: sessionId, name: 'Empty group', color: 'grey' });
+        await receipt.materialized;
+        const A = await f.createTab(6, -1, { title: 'Keep A', url: 'https://example.test/keep', active: true });
+        await f.drain();
+        const response = await f.send({ type: 'DELETE_LOGICAL_GROUP', windowId: 6, groupId: receipt.value.logicalId });
         assert.equal(response.success, true);
-        await assertPreserved(fixture, index === 3 ? 'S' : '');
-        assert.equal((await chrome.bookmarks.get(fixture.bookmarks.C.id)).length, 0);
-        assert.equal(f.tabs.has(fixture.live.C.id), false);
-    });
-    await check('stale removal must not dissolve a still-alive mapped native group', async () => {
-        const fixture = fixtures[6];
-        await f.listeners['tabGroups.onRemoved'](structuredClone(fixture.group));
-        await assertPreserved(fixture, 'SC', '');
-        const tab = await f.createTab(fixture.windowId, fixture.group.id);
-        assert.equal((await f.logical(tab)).groupId, fixture.folder.id, 'Primary live binding must still work');
-    });
-    await check('native transfer into another group is not Ungroup', async () => {
-        const fixture = fixtures[7], other = f.addGroup(fixture.windowId, 'Other', 'red');
-        f.groups.delete(fixture.group.id);
-        fixture.live.C.groupId = other.id;
-        await f.listeners['tabGroups.onRemoved'](structuredClone(fixture.group));
-        await assertPreserved(fixture, 'SC', '');
-    });
-    await check('failed logical bookmark write releases the extended ownership scope', async () => {
-        const fixture = fixtures[9], { windowId, folder, group, live } = fixture;
-        const move = chrome.bookmarks.move;
-        try {
-            chrome.bookmarks.move = async () => { throw new Error('Injected logical write failure'); };
-            const response = await f.send({ type: 'MOVE_LOGICAL_TABS', windowId,
-                logicalIds: [(await f.logical(live.A)).logicalId], targetLogicalId: folder.id, position: 'inside' });
-            assert.ok(response.error, 'Logical write failure must be observable');
-        } finally { chrome.bookmarks.move = move; }
-        live.A.groupId = group.id;
-        await f.listeners['tabs.onUpdated'](live.A.id, { groupId: group.id }, structuredClone(live.A));
-        assert.equal((await f.logical(live.A)).groupId, folder.id, 'Later genuine native grouping must be imported');
-        assert.equal((await chrome.bookmarks.get(fixture.bookmarks.A.id))[0].parentId, folder.id);
-    });
-    for (const failsFirst of [false, true]) await check(`overlapping public moves retain ownership after first ${failsFirst ? 'failure' : 'success'}`, async () => {
-        const fixture = fixtures[failsFirst ? 11 : 10], { windowId, folder, live } = fixture;
-        const firstRelease = Fixture.gate(), secondRelease = Fixture.gate();
-        const moveTab = chrome.tabs.move, moveBookmark = chrome.bookmarks.move;
-        let firstEntered = false, secondEntered = false, nativeCalls = 0, bookmarkCalls = 0;
-        let first, second;
-        chrome.tabs.move = async (id, options) => {
-            if (id === live.A.id) {
-                nativeCalls++;
-                if (!failsFirst && nativeCalls === 1) { firstEntered = true; await firstRelease.promise; }
-                else if (nativeCalls === (failsFirst ? 1 : 2)) { secondEntered = true; await secondRelease.promise; }
-            }
-            return moveTab(id, options);
-        };
-        chrome.bookmarks.move = async (id, options) => {
-            if (id === fixture.bookmarks.A.id && ++bookmarkCalls === 1 && failsFirst) {
-                firstEntered = true;
-                await firstRelease.promise;
-                throw new Error('Injected first overlapping logical move failure');
-            }
-            return moveBookmark(id, options);
-        };
-        const move = async () => f.send({ type: 'MOVE_LOGICAL_TABS', windowId,
-            logicalIds: [(await f.logical(live.A)).logicalId], targetLogicalId: folder.id, position: 'inside' });
-        try {
-            first = move();
-            await Fixture.until(() => firstEntered, 'first public move owns A and reaches its held API');
-            second = move();
-            await Fixture.until(() => secondEntered, 'second public move also owns A and reaches its held native API');
-            firstRelease.release();
-            const response = await first;
-            assert.ok(failsFirst ? response.error : response.success);
-            assert.equal((await f.logical(live.A)).groupId, folder.id);
-            // The first operation has returned. The second still owns A while
-            // its native move is held; temporary group feedback and C's removal
-            // must not flatten the canonical destination or import an interim move.
-            live.A.groupId = -1;
-            await f.listeners['tabs.onUpdated'](live.A.id, { groupId: -1 }, structuredClone(live.A));
-            await f.close(live.C.id);
-            await assertPreserved(fixture, 'SCA');
-        } finally {
-            firstRelease.release(); secondRelease.release();
-            try {
-                await Promise.all([first, second].filter(Boolean));
-            } finally {
-                chrome.tabs.move = moveTab;
-                chrome.bookmarks.move = moveBookmark;
-            }
-        }
-        await assertPreserved(fixture, 'SCA');
-        const nativeGroupId = (await chrome.tabs.get(live.A.id)).groupId;
-        assert.notEqual(nativeGroupId, -1);
-        assert.equal(f.groups.get(nativeGroupId).title, 'Saved group');
-        assert.deepEqual((await chrome.tabs.query({ windowId })).map(tab => tab.id), [live.B.id, live.A.id, live.D.id]);
-        // With the LAST owner released, a genuine native Ungroup must work.
-        // A leaked ownership entry would preserve G here and fail the assertion.
-        const removed = f.groups.get(nativeGroupId);
-        f.groups.delete(nativeGroupId);
-        live.A.groupId = -1;
-        await f.listeners['tabGroups.onRemoved'](structuredClone(removed));
-        assert.equal((await chrome.bookmarks.get(folder.id)).length, 0);
-        assert.equal((await f.logical(live.A)).groupId, null);
+        assert.equal(await f.runtime.repository.getNode(receipt.value.logicalId), null);
+        assert.deepEqual((await chrome.tabs.query({ windowId: 6 })).map(tab => tab.id), [A.id]);
+        assert.deepEqual((await f.logical(A)).liveTabIds, [A.id]);
+        assert.equal(f.bookmarkCallTotal(), 0);
     });
 }
 
