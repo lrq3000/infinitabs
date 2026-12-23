@@ -56,7 +56,8 @@ class MockEvent {
  * counts so tests can prove a window never drops to zero native tabs.
  */
 class IntegrationChrome {
-    constructor({ extensionId = 'it-extension' } = {}) {
+    constructor({ extensionId = 'it-extension', emitRemovedOnWindowClose = true } = {}) {
+        this.emitRemovedOnWindowClose = emitRemovedOnWindowClose;
         this.nextTabId = 1;
         this.nextWindowId = 100;
         this.nextGroupId = 100;
@@ -296,9 +297,17 @@ class IntegrationChrome {
             remove: async windowId => {
                 const win = this.windowsById.get(windowId);
                 if (!win) throw new Error(`No window with id: ${windowId}`);
-                for (const tabId of [...win.tabIds]) this.tabsById.delete(tabId);
+                const closingTabIds = [...win.tabIds];
+                for (const tabId of closingTabIds) this.tabsById.delete(tabId);
                 this.windowsById.delete(windowId);
                 this.windowRemoveCalls.push(windowId);
+                // Real Chrome delivers tabs.onRemoved with isWindowClosing:true for every tab of a removed window.
+                // Tests can disable this delivery to model mocks/browsers where window-close events arrive late or not at all.
+                if (this.emitRemovedOnWindowClose) {
+                    for (const tabId of closingTabIds) {
+                        this.tabsEvents.onRemoved.emit(tabId, { windowId, isWindowClosing: true });
+                    }
+                }
             },
             update: async (windowId, info = {}) => {
                 const win = this.windowsById.get(windowId);
@@ -1098,4 +1107,108 @@ test('D: cross-session native move migrates the logical node and routes destinat
         && message.windowId === 1
         && message.sessionId === sessionB.sessionId), false, 'session B must not be routed to window 1');
     assert.equal(chromeMock.bookmarkAccessCount, 0);
+});
+
+// ---------------------------------------------------------------------------
+// E. Workspace restore with live candidate attachments in old windows (cross-lane B1 witness)
+// ---------------------------------------------------------------------------
+
+const setupRestoreWitness = async ({ emitRemovedOnWindowClose }) => {
+    const chromeMock = new IntegrationChrome({ emitRemovedOnWindowClose });
+    const harness = await createIntegrationHarness({ chrome: chromeMock });
+    const { repository, sessionService, liveSync } = harness;
+    const sessionA = await sessionService.createSession({ name: 'Restore Witness A' });
+    const sessionB = await sessionService.createSession({ name: 'Restore Witness B' });
+    chromeMock.addWindow(1, [
+        { id: 7101, url: 'https://restore-a-candidate.test/', title: 'Restore A Candidate', active: true },
+        { id: 7102, url: 'https://restore-a-other.test/', title: 'Restore A Other' }
+    ]);
+    chromeMock.addWindow(2, [
+        { id: 7201, url: 'https://restore-b.test/', title: 'Restore B', active: true }
+    ]);
+    await sessionService.bindWindowToSession(1, sessionA.sessionId);
+    await sessionService.bindWindowToSession(2, sessionB.sessionId);
+    await repository.materializePending();
+    await drainLiveQueues(liveSync);
+    const candidateAId = repository.liveByNativeTabId.get(7101);
+    const candidateBId = repository.liveByNativeTabId.get(7201);
+    assert.ok(candidateAId && candidateBId, 'old windows must own live candidate attachments before restore');
+    const activeA = await repository.updateSessionMeta(sessionA.sessionId, { lastActiveLogicalId: candidateAId });
+    await activeA.materialized;
+    const activeB = await repository.updateSessionMeta(sessionB.sessionId, { lastActiveLogicalId: candidateBId });
+    await activeB.materialized;
+    const candidateA = await repository.getNode(candidateAId);
+    const candidateB = await repository.getNode(candidateBId);
+    return { ...harness, sessionA, sessionB, candidateA, candidateB };
+};
+
+const assertRestoreWitness = async ({ emitRemovedOnWindowClose }) => {
+    const setup = await setupRestoreWitness({ emitRemovedOnWindowClose });
+    const { chromeMock, repository, sessionService, liveSync, sessionA, sessionB, candidateA, candidateB } = setup;
+    const snapshot = {
+        id: `restore-witness-${emitRemovedOnWindowClose ? 'events' : 'no-events'}`,
+        timestamp: 1,
+        sessions: [
+            { sessionId: sessionA.sessionId, windowId: 1, state: 'normal' },
+            { sessionId: sessionB.sessionId, windowId: 2, state: 'normal' }
+        ]
+    };
+    const result = await sessionService.restoreWorkspace(snapshot, { closeOldWindows: true });
+    await drainLiveQueues(liveSync);
+    await repository.materializePending();
+    const replacementA = result.restored.find(entry => entry.sessionId === sessionA.sessionId);
+    const replacementB = result.restored.find(entry => entry.sessionId === sessionB.sessionId);
+    assert.ok(replacementA && replacementB);
+    assert.equal(result.rolledBack, false);
+    assert.notEqual(replacementA.windowId, 1);
+    assert.notEqual(replacementB.windowId, 2);
+    assert.deepEqual([...result.closedWindowIds].sort((left, right) => left - right), [1, 2]);
+    assert.equal(replacementA.mountedLogicalId, candidateA.logicalId, 'restore must report the candidate as mounted in the replacement window');
+    assert.equal(replacementB.mountedLogicalId, candidateB.logicalId);
+
+    // Replacement windows must actually contain the mounted candidate tabs natively, not only their initial empty tab.
+    const tabsA = chromeMock.getTabs(replacementA.windowId);
+    const tabsB = chromeMock.getTabs(replacementB.windowId);
+    assert.equal(tabsA.length, 1);
+    assert.equal(tabsA[0].url, candidateA.url);
+    assert.equal(tabsA[0].active, true);
+    assert.equal(tabsA[0].windowId, replacementA.windowId);
+    assert.equal(tabsB.length, 1);
+    assert.equal(tabsB[0].url, candidateB.url);
+    assert.equal(tabsB[0].active, true);
+
+    // Old windows and their native tabs are confirmed closed.
+    assert.equal(chromeMock.windowsById.has(1), false);
+    assert.equal(chromeMock.windowsById.has(2), false);
+    assert.equal(chromeMock.tabsById.has(7101), false);
+    assert.equal(chromeMock.tabsById.has(7102), false);
+    assert.equal(chromeMock.tabsById.has(7201), false);
+
+    // liveLinks point only to native tabs inside replacement windows; old-window links are detached even without events.
+    const linksAfter = await readAllLiveLinks(repository);
+    const linkA = linksAfter.find(link => link.logicalId === candidateA.logicalId);
+    const linkB = linksAfter.find(link => link.logicalId === candidateB.logicalId);
+    assert.ok(linkA, 'replacement window must own a live link for candidate A');
+    assert.ok(linkB, 'replacement window must own a live link for candidate B');
+    assert.equal(linkA.nativeTabId, tabsA[0].id);
+    assert.equal(linkA.windowId, replacementA.windowId);
+    assert.equal(linkA.sessionId, sessionA.sessionId);
+    assert.equal(linkB.nativeTabId, tabsB[0].id);
+    assert.equal(linkB.windowId, replacementB.windowId);
+    assert.equal(repository.liveByNativeTabId.get(tabsA[0].id), candidateA.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(tabsB[0].id), candidateB.logicalId);
+    assert.equal(linksAfter.some(link => link.nativeTabId === 7101 || link.nativeTabId === 7201), false, 'old-window live links must be detached');
+    assert.equal(linksAfter.every(link => link.windowId !== 1 && link.windowId !== 2), true, 'no live link may keep pointing at a closed old window');
+    assert.equal(repository.liveByNativeTabId.has(7101), false);
+    assert.equal(repository.liveByNativeTabId.has(7201), false);
+    assert.equal(repository.liveByNativeTabId.has(7102), false);
+    assert.equal(chromeMock.bookmarkAccessCount, 0);
+};
+
+test('E1: restoreWorkspace mounts the candidate in the replacement window when an old window still holds its live attachment (onRemoved delivered)', async () => {
+    await assertRestoreWitness({ emitRemovedOnWindowClose: true });
+});
+
+test('E2: restoreWorkspace detaches old-window live links defensively when window close events are not delivered', async () => {
+    await assertRestoreWitness({ emitRemovedOnWindowClose: false });
 });

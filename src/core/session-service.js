@@ -7,8 +7,8 @@
 //     Imports/adopts current native tabs into the bound session. When a transient protected bridge tab exists, options.excludeNativeTabIds lists the native tab ids the implementation must skip so placeholders never become logical records.
 //   unmountLogicalIds(logicalIds) -> Promise<{ unmountedIds: string[], failedIds: string[] }>
 //     Closes the live native tabs attached to the supplied logical ids and detaches their live links. It must not close unrelated or protected bridge tabs.
-//   focusOrMountLogicalTab(windowId, logicalId) -> Promise<unknown> | unknown
-//     Focuses an existing native attachment for logicalId in windowId or mounts a new native tab attached to that logical id.
+//   focusOrMountLogicalTab(windowId, logicalId, options?) -> Promise<unknown> | unknown
+//     Focuses an existing native attachment for logicalId in windowId or mounts a new native tab attached to that logical id. options.mountInWindow=true restricts focus reuse to target-window attachments (used by restoreWorkspace while old windows still exist).
 //   isInternalTab?(tab) -> boolean
 //     Reports whether a native tab is an extension helper/MRU/bridge tab that must never be saved, unmounted, or imported as logical state.
 //   getOwnership?() -> unknown
@@ -580,8 +580,9 @@ export class SessionService {
 
     /**
      * Restores a workspace snapshot by validating every session through LogicalRepository, creating and binding replacement windows (windowRuntime hooks or chrome.windows),
-     * mounting each session's last active or first logical tab through liveSync.focusOrMountLogicalTab (or bindWindowToSession initial import when no explicit mount hook exists),
-     * and closing the pre-existing normal/popup windows only after every replacement succeeded. Failures during replacement roll back created windows and leave originals open.
+     * mounting each session's last active or first logical tab through liveSync.focusOrMountLogicalTab with { mountInWindow: true } (or bindWindowToSession initial import when no explicit mount hook exists),
+     * so each replacement window receives its own live attachment even while old windows still hold live attachments for the same logical tab; mountedLogicalId is only reported when the mount result confirms attachment in the replacement window,
+     * and closing the pre-existing normal/popup windows only after every replacement succeeded, then defensively detaching confirmed-closed old-window live links in case onRemoved delivery is delayed. Failures during replacement roll back created windows and leave originals open.
      * options: { missingSession: 'throw'|'skip' | skipMissingSessions: boolean, closeOldWindows: boolean, closeExisting: boolean, syncLive: boolean, bridgeUrl?: string }.
      */
     async restoreWorkspace(snapshot, options = {}) {
@@ -669,18 +670,28 @@ export class SessionService {
                     if (hasFocusMount) {
                         const candidate = await this.#resolveMountCandidate(session);
                         if (candidate) {
-                            await this.liveSync.focusOrMountLogicalTab(win.id, candidate.logicalId);
-                            replacement.mountedLogicalId = candidate.logicalId;
-                            if (replacement.initialTabId !== null) {
-                                const tabIds = await this.#queryTabIdsForWindow(win.id);
-                                if (tabIds.length > 1 && tabIds.includes(replacement.initialTabId)) {
-                                    try {
-                                        await this.chrome.tabs.remove(replacement.initialTabId);
-                                        replacement.initialTabId = null;
-                                    } catch (error) {
-                                        console.warn(`[SessionService] Failed to close initial restore tab ${replacement.initialTabId}`, error);
+                            // mountInWindow keeps focus reuse scoped to this replacement window: an old window that still
+                            // holds a live attachment for the candidate is ignored (and closed later), while a fresh native tab
+                            // is mounted into win.id so the replacement window never ends up empty.
+                            const mountResult = await this.liveSync.focusOrMountLogicalTab(win.id, candidate.logicalId, { mountInWindow: true });
+                            if (this.#isMountAttachedInReplacementWindow(mountResult, win.id, candidate.logicalId)) {
+                                replacement.mountedLogicalId = candidate.logicalId;
+                                if (replacement.initialTabId !== null) {
+                                    const tabIds = await this.#queryTabIdsForWindow(win.id);
+                                    if (tabIds.length > 1 && tabIds.includes(replacement.initialTabId)) {
+                                        try {
+                                            await this.chrome.tabs.remove(replacement.initialTabId);
+                                            replacement.initialTabId = null;
+                                        } catch (error) {
+                                            console.warn(`[SessionService] Failed to close initial restore tab ${replacement.initialTabId}`, error);
+                                        }
                                     }
                                 }
+                            } else {
+                                // Never claim mountedLogicalId for skipped/conflict/focus-failed results or a focus located in
+                                // another window. Restore still succeeds so the replacement window stays usable even when the
+                                // candidate could not be attached now.
+                                console.warn(`[SessionService] Workspace restore did not attach ${candidate.logicalId} in replacement window ${win.id}`, mountResult);
                             }
                         }
                     }
@@ -710,6 +721,10 @@ export class SessionService {
                     }
                     // Drop stale bindings for old windows that were actually closed so snapshots never include destroyed windows.
                     for (const closedWindowId of closedWindowIds) delete this.windowToSession[String(closedWindowId)];
+                    // Defensive post-close reconciliation: delayed or undelivered tabs.onRemoved events must not leave liveLinks rows
+                    // pointing into destroyed windows after a successful restore. Only confirmed-closed old windows and confirmed-absent
+                    // native tabs are cleaned; expectedLogicalId keeps a racing onRemoved handler or recycled native id safe.
+                    await this.#detachLiveLinksInClosedWindows(closedWindowIds);
                 }
                 const restoredAt = this.clock();
                 const restoredSessions = replacements.map(replacement => ({
@@ -1123,12 +1138,69 @@ export class SessionService {
     }
 
     /**
+     * Returns true only when a focusOrMountLogicalTab result proves the candidate logical tab is attached to a native
+     * tab inside the target replacement window. Used by restoreWorkspace so mountedLogicalId is never reported for
+     * skipped/conflict/focus-failed outcomes, a focus result located in another window, or a repository mapping that
+     * does not point the returned native tab at the candidate logical record.
+     */
+    #isMountAttachedInReplacementWindow(result, windowId, logicalId) {
+        if (!result || typeof result !== 'object') return false;
+        if (result.action !== 'mounted' && result.action !== 'focused') return false;
+        if (result.logicalId !== logicalId) return false;
+        if (result.windowId !== windowId) return false;
+        if (!Number.isSafeInteger(result.tabId)) return false;
+        const liveMapping = this.repository?.liveByNativeTabId;
+        if (liveMapping && typeof liveMapping.get === 'function' && liveMapping.get(result.tabId) !== logicalId) return false;
+        return true;
+    }
+
+    /**
+     * Defensively detaches live links owned by old windows that restoreWorkspace has just confirmed closed. Chrome
+     * normally emits tabs.onRemoved for every tab of a removed window, which detaches the link asynchronously; if that
+     * event is delayed or never delivered, a liveLinks row could keep pointing into a destroyed window and mislead later
+     * focus/mount decisions. Only links whose recorded window is in closedWindowIds and whose native tab is affirmatively
+     * confirmed absent are detached, and expectedLogicalId prevents detaching a live record whose native id was recycled
+     * or reassigned to another logical owner during a racing onRemoved handler.
+     */
+    async #detachLiveLinksInClosedWindows(closedWindowIds) {
+        if (!Array.isArray(closedWindowIds) || closedWindowIds.length === 0) return;
+        const repository = this.repository;
+        if (!repository || typeof repository.getLiveLinksForWindow !== 'function' || typeof repository.detachLive !== 'function') return;
+        for (const closedWindowId of closedWindowIds) {
+            if (!Number.isSafeInteger(closedWindowId)) continue;
+            let links;
+            try {
+                links = await repository.getLiveLinksForWindow(closedWindowId);
+            } catch (error) {
+                console.warn(`[SessionService] Failed to read live links for closed restore window ${closedWindowId}`, error);
+                continue;
+            }
+            for (const link of Array.isArray(links) ? links : []) {
+                if (!link || !Number.isSafeInteger(link.nativeTabId) || !Number.isSafeInteger(link.windowId)) continue;
+                if (link.windowId !== closedWindowId) continue;
+                const confirmedAbsent = await this.#isNativeTabConfirmedAbsent(link.nativeTabId);
+                if (!confirmedAbsent) continue;
+                try {
+                    const detachOptions = typeof link.logicalId === 'string' && link.logicalId.length > 0
+                        ? { expectedLogicalId: link.logicalId }
+                        : {};
+                    const detachReceipt = await repository.detachLive(link.nativeTabId, detachOptions);
+                    if (detachReceipt?.materialized) await detachReceipt.materialized;
+                } catch (error) {
+                    console.warn(`[SessionService] Failed to detach closed-window live link ${link.nativeTabId}`, error);
+                }
+            }
+        }
+    }
+
+    /**
      * Returns true only when Chrome affirmatively confirms the native tab no longer exists. A transient tabs.get
      * rejection (for example while Chrome tears down or moves a tab) is not absence, so it falls through to a single
      * global chrome.tabs.query({}) check mirroring LiveTabSync's liveness convention. If both reads fail or return
-     * unusable results, liveness is uncertain and false is returned so callers keep bridge protection intact.
+     * unusable results, liveness is uncertain and false is returned so callers keep bridge protection intact and
+     * closed-window live-link cleanup preserves uncertain links.
      */
-    async #isBridgeTabConfirmedAbsent(tabId) {
+    async #isNativeTabConfirmedAbsent(tabId) {
         if (typeof this.chrome?.tabs?.get === 'function') {
             try {
                 const result = await this.chrome.tabs.get(tabId);
@@ -1180,7 +1252,7 @@ export class SessionService {
         for (const tabId of candidateIds) {
             if (windowTabIds.has(tabId)) continue;
             // Release only on confirmed absence; uncertain liveness keeps protection so a live id is never unprotected.
-            const confirmedAbsent = await this.#isBridgeTabConfirmedAbsent(tabId);
+            const confirmedAbsent = await this.#isNativeTabConfirmedAbsent(tabId);
             if (confirmedAbsent) {
                 this.#releaseBridgeProtection(tabId);
             } else if (!this.protectedBridgeTabIds.has(tabId)) {

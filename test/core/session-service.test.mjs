@@ -319,15 +319,16 @@ class MockLiveSync {
         return { unmountedIds, failedIds };
     }
 
-    async focusOrMountLogicalTab(windowId, logicalId) {
-        this.calls.focus.push({ windowId, logicalId });
+    async focusOrMountLogicalTab(windowId, logicalId, options = {}) {
+        this.calls.focus.push({ windowId, logicalId, options: structuredClone(options ?? {}) });
         if (this.onFocus) await this.onFocus(windowId, logicalId);
         const links = await this.repository.getLiveLinksForLogical(logicalId);
         for (const link of links) {
             if (link.windowId !== windowId) continue;
             try {
                 await this.chrome.tabs.update(link.nativeTabId, { active: true });
-                return { logicalId, nativeTabId: link.nativeTabId, focused: true };
+                // Mirror the real LiveTabSync result shape so SessionService target-window verification is exercised.
+                return { action: 'focused', tabId: link.nativeTabId, logicalId, windowId };
             } catch {
                 // Fall through to mount a fresh native tab when the old attachment disappeared.
             }
@@ -344,7 +345,7 @@ class MockLiveSync {
         }, logicalId);
         await attach.materialized;
         this.mountedTabs.push({ windowId, logicalId, nativeTabId: tab.id });
-        return { logicalId, nativeTabId: tab.id, mounted: true };
+        return { action: 'mounted', tabId: tab.id, logicalId, windowId };
     }
 }
 
@@ -1083,6 +1084,71 @@ test('restoreWorkspace validates via repository, mounts replacements, closes old
     assert.equal(service.favoriteWorkspaces[0].name, 'My Workspace');
     assert.equal(chromeMock.storageData.favoriteWorkspaces[0].name, 'My Workspace');
     await assert.rejects(() => service.saveFavoriteWorkspace('   '), /empty/i);
+});
+
+test('restoreWorkspace requests mountInWindow and only reports mountedLogicalId for target-window attachment results', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync } = harness;
+    const sessionA = await createSession(harness, 'Mount Guard A');
+    const sessionB = await createSession(harness, 'Mount Guard B');
+    const [tabA] = await createTabs(repo, sessionA.sessionId, [{ url: 'https://mount-guard-a1.test/', title: 'Mount Guard A1' }]);
+    await createTabs(repo, sessionA.sessionId, [{ url: 'https://mount-guard-a2.test/', title: 'Mount Guard A2' }]);
+    const [tabB] = await createTabs(repo, sessionB.sessionId, [{ url: 'https://mount-guard-b.test/', title: 'Mount Guard B' }]);
+    // lastActiveLogicalId makes the mount candidate deterministic for each session.
+    const activeA = await repo.setLastActiveLogical(sessionA.sessionId, tabA.logicalId);
+    await activeA.materialized;
+    const activeB = await repo.setLastActiveLogical(sessionB.sessionId, tabB.logicalId);
+    await activeB.materialized;
+    const oldWinA = chromeMock.addWindow({ id: 801, tabs: [] });
+    const oldWinB = chromeMock.addWindow({ id: 802, tabs: [] });
+    await service.bindWindowToSession(oldWinA.id, sessionA.sessionId, { syncLive: false });
+    await service.bindWindowToSession(oldWinB.id, sessionB.sessionId, { syncLive: false });
+    service.windowRuntime = {
+        getAll: async () => chromeMock.api.windows.getAll(),
+        create: async data => chromeMock.api.windows.create(data),
+        remove: async id => chromeMock.api.windows.remove(id),
+        update: async (id, info) => chromeMock.api.windows.update(id, info)
+    };
+
+    const calls = [];
+    liveSync.focusOrMountLogicalTab = async (windowId, logicalId, options = {}) => {
+        calls.push({ windowId, logicalId, options: structuredClone(options) });
+        if (logicalId === tabA.logicalId) {
+            // A focus result located in a different window proves the original old window was focused, not the replacement.
+            return { action: 'focused', tabId: 9901, logicalId, windowId: 801 };
+        }
+        return { action: 'skipped', reason: 'not-found', logicalId };
+    };
+    const originalWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => { warnings.push(args); };
+    let result;
+    try {
+        result = await service.restoreWorkspace({
+            id: 'mount-guard',
+            sessions: [
+                { sessionId: sessionA.sessionId, windowId: 801 },
+                { sessionId: sessionB.sessionId, windowId: 802 }
+            ]
+        });
+    } finally {
+        console.warn = originalWarn;
+    }
+    assert.equal(warnings.length, 2, 'non-attached mount results must be reported as warnings');
+    assert.equal(result.restored.length, 2);
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every(call => call.options.mountInWindow === true), 'restore must request mountInWindow for replacement windows');
+    const restoredA = result.restored.find(entry => entry.sessionId === sessionA.sessionId);
+    const restoredB = result.restored.find(entry => entry.sessionId === sessionB.sessionId);
+    assert.ok(restoredA && restoredB);
+    assert.equal(restoredA.windowId, calls.find(call => call.logicalId === tabA.logicalId).windowId);
+    assert.equal(calls.find(call => call.logicalId === tabB.logicalId).options.mountInWindow, true);
+    assert.equal(restoredA.mountedLogicalId, null, 'focus result in another window must not be reported as mounted in the replacement');
+    assert.equal(restoredB.mountedLogicalId, null, 'skipped mount result must not be reported as mounted');
+    // Non-attached mounts do not abort restore; replacement windows stay usable with their initial tab.
+    assert.equal(chromeMock.getTabs(restoredA.windowId).length, 1);
+    assert.equal(chromeMock.getTabs(restoredB.windowId).length, 1);
+    assert.equal(service.restoringWorkspace, false);
 });
 
 test('switchSession closes and releases the protected bridge when unmountLogicalIds rejects while source tabs remain', async () => {

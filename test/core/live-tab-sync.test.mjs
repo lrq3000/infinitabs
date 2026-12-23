@@ -669,6 +669,101 @@ test('double concurrent focusOrMountLogicalTab mounts one native tab, focuses ex
     assert.equal((await repository.getNode(saved.logicalId)).url, 'https://saved.test/page');
 });
 
+test('focusOrMountLogicalTab mountInWindow ignores live links in other windows, while default still focuses them across windows', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const saved = await harness.createLogicalTab({ url: 'https://mount-in-window.test/page', title: 'Mount In Window' });
+    mock.addWindow(2);
+    harness.windowSessions.set(2, harness.sessionId);
+    const oldTab = mock.seedTab({ windowId: 1, id: 701, url: saved.url, title: saved.title, active: false });
+    await harness.attachNative(oldTab, saved.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(oldTab.id), saved.logicalId);
+
+    // Default behavior is unchanged: an existing live attachment is focused even when it lives in another window,
+    // so no duplicate native tab is created for the same logical record.
+    const defaultFocus = await liveTabSync.focusOrMountLogicalTab(2, saved.logicalId);
+    assert.equal(defaultFocus.action, 'focused');
+    assert.equal(defaultFocus.tabId, oldTab.id);
+    assert.equal(defaultFocus.windowId, 1);
+    assert.equal(defaultFocus.logicalId, saved.logicalId);
+    assert.equal((await mock.tabs.query({ windowId: 2 })).length, 0, 'default focus must not mount while the old-window tab exists');
+    assert.equal((await harness.readLiveLinks()).length, 1);
+
+    // Reset observations so the mountInWindow assertions prove no old-window focus was performed.
+    mock.setTabSilently(oldTab.id, { active: false });
+    mock.tabUpdates.length = 0;
+    mock.windowUpdates.length = 0;
+    const mounted = await liveTabSync.focusOrMountLogicalTab(2, saved.logicalId, { mountInWindow: true });
+    assert.equal(mounted.action, 'mounted');
+    assert.equal(mounted.logicalId, saved.logicalId);
+    assert.equal(mounted.windowId, 2);
+    assert.notEqual(mounted.tabId, oldTab.id);
+    assert.equal(mock.tabUpdates.some(entry => entry.tabId === oldTab.id), false, 'mountInWindow must not focus the old-window tab');
+    assert.equal(mock.windowUpdates.some(entry => entry.windowId === 1), false, 'mountInWindow must not focus the old window');
+    const targetTabs = await mock.tabs.query({ windowId: 2 });
+    assert.equal(targetTabs.length, 1);
+    assert.equal(targetTabs[0].id, mounted.tabId);
+    assert.equal(targetTabs[0].url, saved.url);
+    const linksAfterMount = await harness.readLiveLinks();
+    assert.equal(linksAfterMount.length, 2, 'the old-window link stays attached until its window closes');
+    const oldLink = linksAfterMount.find(link => link.nativeTabId === oldTab.id);
+    const newLink = linksAfterMount.find(link => link.nativeTabId === mounted.tabId);
+    assert.ok(oldLink && newLink);
+    assert.equal(oldLink.logicalId, saved.logicalId);
+    assert.equal(oldLink.windowId, 1);
+    assert.equal(newLink.logicalId, saved.logicalId);
+    assert.equal(newLink.windowId, 2);
+    assert.equal(repository.liveByNativeTabId.get(oldTab.id), saved.logicalId);
+    assert.equal(repository.liveByNativeTabId.get(mounted.tabId), saved.logicalId);
+    assert.equal(mock.tabsById.has(oldTab.id), true, 'old-window native tab must remain untouched');
+    assert.equal(mock.tabsById.get(oldTab.id).active, false);
+
+    // When the logical tab is already attached inside the target window, mountInWindow focuses that tab and does not duplicate it.
+    mock.tabUpdates.length = 0;
+    const focusedInTarget = await liveTabSync.focusOrMountLogicalTab(2, saved.logicalId, { mountInWindow: true });
+    assert.equal(focusedInTarget.action, 'focused');
+    assert.equal(focusedInTarget.tabId, mounted.tabId);
+    assert.equal(focusedInTarget.windowId, 2);
+    assert.equal(focusedInTarget.logicalId, saved.logicalId);
+    assert.equal((await mock.tabs.query({ windowId: 2 })).length, 1, 'target-window attachment must be reused without duplicate');
+    assert.equal((await harness.readLiveLinks()).length, 2);
+    assert.equal((await harness.readNodes()).length, 1);
+    assert.ok(mock.tabUpdates.some(entry => entry.tabId === mounted.tabId && entry.properties.active === true));
+});
+
+test('focusOrMountLogicalTab mountInWindow still detaches stale links before mounting in the target window', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const saved = await harness.createLogicalTab({ url: 'https://stale-mount.test/page', title: 'Stale Mount' });
+    mock.addWindow(2);
+    harness.windowSessions.set(2, harness.sessionId);
+    const staleAttach = await repository.attachLive({
+        nativeTabId: 999,
+        windowId: 1,
+        nativeGroupId: -1,
+        lastKnownIndex: 0,
+        lastKnownUrl: saved.url,
+        lastKnownTitle: saved.title
+    }, saved.logicalId);
+    await staleAttach.materialized;
+    const oldTab = mock.seedTab({ windowId: 1, id: 650, url: saved.url, title: saved.title });
+    await harness.attachNative(oldTab, saved.logicalId);
+    assert.equal(repository.liveByNativeTabId.has(999), true);
+
+    const result = await liveTabSync.focusOrMountLogicalTab(2, saved.logicalId, { mountInWindow: true });
+    assert.equal(result.action, 'mounted');
+    assert.equal(result.windowId, 2);
+    assert.equal(result.logicalId, saved.logicalId);
+    const links = await harness.readLiveLinks();
+    assert.equal(links.some(link => link.nativeTabId === 999), false, 'confirmed-absent stale link must still be detached');
+    assert.equal(repository.liveByNativeTabId.has(999), false);
+    assert.equal(links.some(link => link.nativeTabId === oldTab.id && link.windowId === 1), true, 'live other-window link stays untouched');
+    assert.equal(links.some(link => link.nativeTabId === result.tabId && link.windowId === 2), true, 'new target-window link is attached');
+    assert.equal((await repository.getNode(saved.logicalId)).url, saved.url, 'logical node is reused instead of recreated');
+});
+
 test('unmountLogicalIds awaits journal durable before tabs.remove, keeps the logical node, and detaches live link after close', async () => {
     const harness = await createSyncHarness();
     const { mock, liveTabSync, repository } = harness;

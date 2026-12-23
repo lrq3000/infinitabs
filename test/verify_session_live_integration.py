@@ -958,6 +958,114 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
         return { errorMessage, survivorId: survivor.id, retry };
     });
 
+    // ------------------------------------------------------------------
+    // Scenario 8: workspace restore mounts live candidates into replacement windows while old windows still exist
+    // ------------------------------------------------------------------
+    await runScenario('8-workspace-restore-preserves-live-candidates', async () => {
+        const stack = await createStack({ prefix: 'restore' });
+        const { repository, sessionService } = stack;
+        const sessionA = await sessionService.createSession({ name: 'Restore Workspace A' });
+        const sessionB = await sessionService.createSession({ name: 'Restore Workspace B' });
+        const oldWinA = await stack.createLocalWindow([
+            { url: `${baseUrl}/restore-a1?title=Restore%20A1`, title: 'Restore A1' },
+            { url: `${baseUrl}/restore-a2?title=Restore%20A2`, title: 'Restore A2' }
+        ]);
+        const oldWinB = await stack.createLocalWindow([
+            { url: `${baseUrl}/restore-b1?title=Restore%20B1`, title: 'Restore B1' }
+        ]);
+        await sessionService.bindWindowToSession(oldWinA, sessionA.sessionId);
+        await sessionService.bindWindowToSession(oldWinB, sessionB.sessionId);
+        await waitFor(async () => (await repository.getLiveLinksForWindow(oldWinA)).length === 2
+            && (await repository.getLiveLinksForWindow(oldWinB)).length === 1, 'restore source live links imported', 20000);
+        const oldTabsA = await chrome.tabs.query({ windowId: oldWinA });
+        const oldTabsB = await chrome.tabs.query({ windowId: oldWinB });
+        const candidateATab = oldTabsA.find(tab => tab.title === 'Restore A2');
+        const candidateBTab = oldTabsB.find(tab => tab.title === 'Restore B1');
+        const candidateAId = candidateATab ? repository.liveByNativeTabId.get(candidateATab.id) : null;
+        const candidateBId = candidateBTab ? repository.liveByNativeTabId.get(candidateBTab.id) : null;
+        check('restore setup bound old windows to live logical candidates', Boolean(candidateATab && candidateBTab && candidateAId && candidateBId),
+            { oldTabsA, oldTabsB, candidateAId, candidateBId });
+        const lastActiveA = await repository.updateSessionMeta(sessionA.sessionId, { lastActiveLogicalId: candidateAId });
+        await lastActiveA.materialized;
+        const lastActiveB = await repository.updateSessionMeta(sessionB.sessionId, { lastActiveLogicalId: candidateBId });
+        await lastActiveB.materialized;
+        const oldNativeTabIdsA = oldTabsA.map(tab => tab.id);
+        const expectedAUrl = `${baseUrl}/restore-a2?title=Restore%20A2`;
+        const expectedBUrl = `${baseUrl}/restore-b1?title=Restore%20B1`;
+        // Protect the verification harness window: production restore closes every normal/popup window returned by
+        // windows.getAll, so this wrapper delegates real Chrome APIs for user windows while hiding the disposable harness.
+        const originalRuntime = sessionService.windowRuntime;
+        sessionService.windowRuntime = {
+            getAll: async () => (await chrome.windows.getAll({})).filter(win => win.id !== harnessWindowId),
+            create: async data => chrome.windows.create(data),
+            remove: async id => {
+                if (id === harnessWindowId) throw new Error('refusing to close the verification harness window');
+                return chrome.windows.remove(id);
+            },
+            update: async (id, info) => chrome.windows.update(id, info)
+        };
+        let restoreResult = null;
+        let replacementA = null;
+        let replacementB = null;
+        try {
+            restoreResult = await sessionService.restoreWorkspace({
+                id: 'restore-workspace-snapshot',
+                timestamp: 1,
+                sessions: [
+                    { sessionId: sessionA.sessionId, windowId: oldWinA, state: 'normal' },
+                    { sessionId: sessionB.sessionId, windowId: oldWinB, state: 'normal' }
+                ]
+            }, { closeOldWindows: true });
+            replacementA = restoreResult.restored.find(entry => entry.sessionId === sessionA.sessionId);
+            replacementB = restoreResult.restored.find(entry => entry.sessionId === sessionB.sessionId);
+            check('restore returned replacement windows with mounted candidates', Boolean(replacementA && replacementB)
+                && restoreResult.rolledBack === false
+                && replacementA.mountedLogicalId === candidateAId && replacementB.mountedLogicalId === candidateBId
+                && restoreResult.closedWindowIds.includes(oldWinA) && restoreResult.closedWindowIds.includes(oldWinB),
+                { restoreResult, candidateAId, candidateBId });
+            await stack.waitTitles(replacementA.windowId, ['Restore A2']);
+            await stack.waitTitles(replacementB.windowId, ['Restore B1']);
+            await waitFor(async () => {
+                const links = await stack.readLinks();
+                return links.some(link => link.logicalId === candidateAId && link.windowId === replacementA.windowId)
+                    && links.some(link => link.logicalId === candidateBId && link.windowId === replacementB.windowId)
+                    && !links.some(link => link.windowId === oldWinA || link.windowId === oldWinB);
+            }, 'replacement live links settled after old-window close', 20000);
+            await sleep(150);
+            const finalTabsA = await chrome.tabs.query({ windowId: replacementA.windowId });
+            const finalTabsB = await chrome.tabs.query({ windowId: replacementB.windowId });
+            const linksAfter = await stack.readLinks();
+            const allWindows = await chrome.windows.getAll({});
+            const oldWindowAClosed = !allWindows.some(win => win.id === oldWinA);
+            const oldWindowBClosed = !allWindows.some(win => win.id === oldWinB);
+            const linkA = linksAfter.find(link => link.logicalId === candidateAId && link.windowId === replacementA.windowId);
+            const linkB = linksAfter.find(link => link.logicalId === candidateBId && link.windowId === replacementB.windowId);
+            check('old windows closed after replacement candidates mounted', oldWindowAClosed && oldWindowBClosed
+                && sessionService.getWindowSession(oldWinA) === null && sessionService.getWindowSession(oldWinB) === null,
+                { oldWindowAClosed, oldWindowBClosed, bindings: sessionService.windowToSession });
+            check('replacement windows contain the live candidate tabs, not empty initial tabs', finalTabsA.length === 1
+                && finalTabsA[0].url === expectedAUrl && finalTabsA[0].active === true
+                && finalTabsB.length === 1 && finalTabsB[0].url === expectedBUrl && finalTabsB[0].active === true,
+                { finalTabsA: finalTabsA.map(tab => ({ id: tab.id, url: tab.url, active: tab.active })), finalTabsB: finalTabsB.map(tab => ({ id: tab.id, url: tab.url, active: tab.active })) });
+            check('live links point to new native tabs in replacement windows only', Boolean(linkA) && Boolean(linkB)
+                && linkA.nativeTabId === finalTabsA[0].id && linkB.nativeTabId === finalTabsB[0].id
+                && repository.liveByNativeTabId.get(finalTabsA[0].id) === candidateAId
+                && repository.liveByNativeTabId.get(finalTabsB[0].id) === candidateBId
+                && linksAfter.every(link => link.windowId !== oldWinA && link.windowId !== oldWinB)
+                && !oldNativeTabIdsA.some(tabId => linksAfter.some(link => link.nativeTabId === tabId)),
+                { linkA, linkB, linksAfter });
+            check('replacement session bindings persisted', sessionService.getWindowSession(replacementA.windowId) === sessionA.sessionId
+                && sessionService.getWindowSession(replacementB.windowId) === sessionB.sessionId,
+                sessionService.windowToSession);
+        } finally {
+            sessionService.windowRuntime = originalRuntime;
+            await stack.dispose({
+                removeWindows: [oldWinA, oldWinB, replacementA?.windowId, replacementB?.windowId].filter(id => Number.isSafeInteger(id))
+            });
+        }
+        return { restoreResult, replacementA, replacementB };
+    });
+
     return {
         checks,
         scenarios,
@@ -1015,7 +1123,7 @@ class SessionLiveIntegrationVerification:
 
 def verify_result(result):
     scenarios = result["scenarios"]
-    assert len(scenarios) == 7, scenarios
+    assert len(scenarios) == 8, scenarios
     for scenario in scenarios:
         assert scenario["checks"] > 0, scenario
     assert result["checks"], result

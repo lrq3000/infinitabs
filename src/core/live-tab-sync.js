@@ -1140,6 +1140,12 @@ export class LiveTabSync {
      * Focuses an existing live native tab when possible; otherwise mounts the saved logical tab in a new native tab.
      * Concurrent calls for the same (windowId, logicalId) share one in-flight promise so double clicks create at most
      * one native tab.
+     * options.mountInWindow (boolean, default false) scopes focus reuse to live attachments already present in the
+     * target windowId. Workspace restore uses it while old windows still hold live attachments for the same logical tab:
+     * links whose native tab exists in another window are ignored untouched (never focused or detached; that old window
+     * closes afterwards and its onRemoved event detaches the link), while confirmed-absent stale links are still cleaned
+     * and a fresh native tab is mounted in the target window for the same logical record. The logical repository supports
+     * multiple native live links per logicalId, so the temporary coexistence of the old-window and target-window links is valid.
      */
     async focusOrMountLogicalTab(windowId, logicalId, options = {}) {
         if (typeof logicalId !== 'string' || logicalId.length === 0) throw new TypeError('logicalId must be a non-empty string');
@@ -1156,6 +1162,7 @@ export class LiveTabSync {
     }
 
     async #focusOrMountLogicalTabInternal(windowId, logicalId, options = {}) {
+        const mountInWindow = options.mountInWindow === true;
         const links = await this.repository.getLiveLinksForLogical(logicalId);
         const orderedLinks = [...(links || [])].sort((left, right) => {
             const leftSameWindow = left.windowId === windowId ? 0 : 1;
@@ -1166,13 +1173,20 @@ export class LiveTabSync {
             const located = await this.#locateNativeTab(link.nativeTabId);
             if (located.exists === true && located.tab) {
                 const nativeTab = located.tab;
+                const targetWindowId = nativeTab.windowId ?? link.windowId ?? windowId;
+                if (mountInWindow && targetWindowId !== windowId) {
+                    // This live attachment belongs to another window (typically an old window that workspace restore
+                    // will close after every replacement is mounted). Leave both the tab and its live link untouched so
+                    // no focus is stolen and no old-window attachment is detached early; the caller's tabs.onRemoved
+                    // (or closed-window cleanup) detaches it later. Continue to stale-link cleanup and mounting below.
+                    continue;
+                }
                 try {
                     await this.chrome.tabs.update(link.nativeTabId, { active: true });
-                    const targetWindowId = nativeTab.windowId ?? link.windowId ?? windowId;
                     if (this.chrome.windows && typeof this.chrome.windows.update === 'function') {
                         try { await this.chrome.windows.update(targetWindowId, { focused: true }); } catch { /* Focusing the window is best effort. */ }
                     }
-                    return { action: 'focused', tabId: link.nativeTabId, logicalId };
+                    return { action: 'focused', tabId: link.nativeTabId, logicalId, windowId: targetWindowId };
                 } catch (error) {
                     // The native tab exists (tabs.get succeeded); only activation failed. Keep the live link intact and
                     // never fall through to mounting a duplicate native tab for the same logical record.
@@ -1186,6 +1200,12 @@ export class LiveTabSync {
                 }
             }
             if (located.exists === null) {
+                if (mountInWindow && link.windowId !== windowId) {
+                    // Liveness of an attachment recorded in another window is uncertain and irrelevant to the target
+                    // window scope. Leave it untouched so a transient failure on an old window cannot block mounting in
+                    // the replacement window; the target-window attachment below is still guarded by its own liveness checks.
+                    continue;
+                }
                 // Liveness is uncertain because both tabs.get and the query fallback failed; preserve the live link
                 // rather than treating a transient rejection as closure and mounting a duplicate.
                 const message = located.error instanceof Error ? located.error.message : 'unable to confirm native tab liveness';
