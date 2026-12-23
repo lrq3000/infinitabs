@@ -436,7 +436,12 @@ class LiveFlowVerification:
         self.check("mount: FOCUS_OR_MOUNT_TAB succeeds", mount.get("success") is True, mount)
         remounted_row = self.wait_for_tab_node(session_id, lambda row: row.get("logicalId") == logical1 and len(row.get("liveTabIds") or []) == 1, "remounted live link for exact logicalId", timeout=8.0)
         remounted_native_id = remounted_row["liveTabIds"][0]
-        self.check("mount: new native tab uses stored logical URL and keeps exact logicalId", self.page.evaluate("async id => (await chrome.tabs.get(id)).url", remounted_native_id) == final_url, remounted_row)
+        remounted_url_state = self.wait_for(
+            lambda: self._native_tab_url_or_none(remounted_native_id) == final_url,
+            "remounted native tab committed the stored logical URL",
+            timeout=8.0,
+        )
+        self.check("mount: new native tab uses stored logical URL and keeps exact logicalId", bool(remounted_url_state), remounted_row)
         nodes_after_mount = self.page.evaluate("sessionId => window.__it.flatten(sessionId, sessionId)", session_id)
         self.check("mount: no duplicate logical node created", len(nodes_after_mount) == len(nodes_before_mount), {"before": len(nodes_before_mount), "after": len(nodes_after_mount)})
 
@@ -481,6 +486,13 @@ class LiveFlowVerification:
         if live_only:
             return [row for row in rows if row.get("liveTabIds")]
         return rows
+
+    def _native_tab_url_or_none(self, tab_id):
+        try:
+            native = self.page.evaluate("async id => await chrome.tabs.get(id)", tab_id)
+            return native.get("url") or native.get("pendingUrl") or None
+        except Exception:
+            return None
 
     def _container_urls(self, session_id, container_id):
         response = self.page.evaluate("({ sessionId, containerId }) => window.__it.send({ type: 'GET_CONTAINER_PAGE', sessionId, containerId, limit: 100 })", {"sessionId": session_id, "containerId": container_id})
