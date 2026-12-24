@@ -18,7 +18,7 @@ concurrency:
 jobs:
   node-and-chromium:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -26,9 +26,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+      - name: Core IndexedDB and repository Node tests
+        # Deterministic cross-platform runner: test/run_core_tests.mjs enumerates test/core/*.test.mjs instead of relying on shell glob expansion. This also runs the committed static cutover guard in test/core/background-runtime.test.mjs (background.js and src/core must not call loadSessionFromBookmarks/reloadSessionAndPreserveState or hot-path bookmark getSubTree) and the small CI-scale benchmark smoke; the manual 1,000,000-row benchmark is intentionally not run in CI.
+        run: node test/run_core_tests.mjs
       - name: Node regressions
         run: |
-          for test in test/test_move_logical_tabs.js test/test_move_group_feedback.js test/test_active_tab_sync.js test/test_switch_session.js test/test_add_new_tab.js test/test_history_switch.js test/test_sidebar_quick_drag.js test/test_group_folder_resolution.js test/test_group_removal_classification.js test/test_group_metadata_interleavings.js test/test_group_lifecycle_fixture.js test/test_startup_restore.js; do
+          for test in test/test_move_logical_tabs.js test/test_move_group_feedback.js test/test_active_tab_sync.js test/test_switch_session.js test/test_add_new_tab.js test/test_history_switch.js test/test_sidebar_quick_drag.js test/test_sidebar_autoscroll.js test/test_chrome_tabs_create.js test/test_group_folder_resolution.js test/test_group_removal_classification.js test/test_group_metadata_interleavings.js test/test_group_lifecycle_fixture.js test/test_startup_restore.js; do
             node "$test"
           done
       - name: Install documented browser runtime
@@ -37,15 +40,28 @@ jobs:
           python -m playwright install --with-deps chromium --no-shell
       - name: Mount oracle and settling helper regressions
         run: python -m unittest discover -s test -p 'test_*.py'
-      - name: Chromium movement, mounting and active-state regressions
+      - name: Chromium IndexedDB core, shadow and session regressions
         run: |
           mkdir -p evidence
-          python test/verify_move_logical_tabs.py --headless --artifacts-dir evidence
-          python test/verify_mount_logical_tabs.py --headless --artifacts-dir evidence
-          python test/verify_active_tab_reload.py --headless --artifacts-dir evidence
-          python test/verify_group_lifecycle.py --headless --artifacts-dir evidence
-          python test/verify_startup_restore.py --headless --artifacts-dir evidence
-          python test/verify_new_empty_session.py --headless --artifacts-dir evidence
+          python test/verify_indexeddb_core.py --artifacts-dir evidence
+          python test/verify_logical_repository.py --artifacts-dir evidence
+          python test/verify_relabel_atomicity.py --artifacts-dir evidence
+          python test/verify_bookmark_gateway.py --artifacts-dir evidence
+          python test/verify_bookmark_shadow.py --artifacts-dir evidence
+          python test/verify_repository_shadow_integration.py --artifacts-dir evidence
+          python test/verify_live_tab_sync.py --headless
+          python test/verify_session_service.py --artifacts-dir evidence
+          python test/verify_session_live_integration.py --artifacts-dir evidence
+          python test/verify_indexeddb_live_flows.py --artifacts-dir evidence
+          python test/verify_core_fault_injection.py --artifacts-dir evidence
+      - name: Chromium sidebar, MRU and options regressions
+        run: |
+          python test/verify_sidebar_core_deltas.py --headless --artifacts-dir evidence
+          python test/verify_sidebar_autoscroll.py --headless --artifacts-dir evidence
+          python test/verify_search_highlight.py --artifacts-dir evidence
+          python test/verify_bookmark_shadow_settings.py --artifacts-dir evidence
+          python test/verify_options_checkbox.py --artifacts-dir evidence
+          python test/verify_mru_switcher.py --headless --artifacts-dir evidence
       - name: Preserve exact-source browser evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

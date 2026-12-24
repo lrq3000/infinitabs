@@ -17,413 +17,6 @@ from playwright.sync_api import expect, sync_playwright
 from verify_active_tab_reload import ActiveTabReloadCheck
 
 
-# Lane B3 runs against the unmerged legacy background, so this test-only extension page shim translates the
-# real background's full-state STATE_UPDATED pushes into bounded logical queries/deltas for the sidebar.
-# Every command (focus/unmount/delete/move) still forwards to the real background and uses real bookmarks/native tabs.
-SIDEBAR_PROTOCOL_SHIM = r"""
-(() => {
-  if (!globalThis.chrome?.runtime?.sendMessage || !globalThis.chrome?.runtime?.onMessage) return;
-  if (!/(?:^|\/)sidebar\.html$/.test(globalThis.location?.pathname || '')) return;
-  if (globalThis.__INFINITABS_SIDEBAR_BRIDGE_SHIM__) return;
-  globalThis.__INFINITABS_SIDEBAR_BRIDGE_SHIM__ = true;
-  const LABEL_GAP = 1048576;
-  const MAX_LABEL = Number.MAX_SAFE_INTEGER;
-  const originalSendMessage = chrome.runtime.sendMessage.bind(chrome.runtime);
-  const originalAddListener = chrome.runtime.onMessage.addListener.bind(chrome.runtime.onMessage);
-  const listeners = new Set();
-  let mirror = null;
-  let sidebarWindowId = null;
-  let queue = Promise.resolve();
-  const clone = value => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
-  const enqueue = task => {
-    const run = queue.then(task, task);
-    queue = run.catch(() => {});
-    return run;
-  };
-  const parseGroupTitle = fullTitle => {
-    const match = /^(.*?) \[([a-z]+)\]$/.exec(fullTitle || '');
-    return match ? { name: match[1].trim(), color: match[2].toLowerCase() } : { name: fullTitle || 'Group', color: 'grey' };
-  };
-  function dispatch(message) {
-    for (const listener of [...listeners]) {
-      try { listener(message, {}, () => {}); } catch (error) { console.error('[sidebar shim listener]', error); }
-    }
-  }
-  function contentKey(node) {
-    return JSON.stringify({
-      kind: node.kind,
-      containerId: node.containerId,
-      label: node.label,
-      url: node.url ?? null,
-      title: node.title ?? null,
-      name: node.name ?? null,
-      color: node.color ?? null,
-      childCount: node.childCount ?? 0,
-      logicalTabCount: node.logicalTabCount ?? 0,
-      liveTabIds: node.kind === 'tab' ? node.liveTabIds : null
-    });
-  }
-  function assignLabels(desiredIds, previousLabels) {
-    const labels = new Map(previousLabels ? [...previousLabels] : []);
-    for (const id of [...labels.keys()]) if (!desiredIds.includes(id)) labels.delete(id);
-    if (!desiredIds.some(id => labels.has(id))) {
-      desiredIds.forEach((id, index) => labels.set(id, (index + 1) * LABEL_GAP));
-      return labels;
-    }
-    let index = 0;
-    while (index < desiredIds.length) {
-      if (labels.has(desiredIds[index])) { index += 1; continue; }
-      const start = index;
-      while (index < desiredIds.length && !labels.has(desiredIds[index])) index += 1;
-      const end = index - 1;
-      const count = end - start + 1;
-      const leftLabel = start > 0 ? labels.get(desiredIds[start - 1]) : null;
-      const rightLabel = index < desiredIds.length ? labels.get(desiredIds[index]) : null;
-      if (leftLabel !== null && rightLabel !== null && rightLabel - leftLabel >= count + 1) {
-        const step = Math.floor((rightLabel - leftLabel) / (count + 1));
-        for (let m = 1; m <= count; m += 1) labels.set(desiredIds[start + m - 1], leftLabel + m * step);
-      } else if (leftLabel !== null) {
-        for (let m = 1; m <= count; m += 1) labels.set(desiredIds[start + m - 1], Math.min(MAX_LABEL, leftLabel + m * LABEL_GAP));
-      } else if (rightLabel !== null) {
-        const step = Math.max(1, Math.floor(rightLabel / (count + 1)));
-        for (let m = 1; m <= count; m += 1) labels.set(desiredIds[start + m - 1], Math.max(1, rightLabel - (count - m + 1) * step));
-      } else {
-        for (let m = 1; m <= count; m += 1) labels.set(desiredIds[start + m - 1], m * LABEL_GAP);
-      }
-    }
-    return labels;
-  }
-  function buildMirrorFromLegacy(session, previous) {
-    const sameSession = Boolean(previous && previous.sessionId === session.sessionId);
-    const labelMaps = sameSession ? new Map(previous.labelMaps) : new Map();
-    const legacyIds = new Map();
-    const descriptors = new Map();
-    const groups = session.groups || {};
-    const logicalTabs = Array.isArray(session.logicalTabs) ? session.logicalTabs : [];
-    const tabInternalId = tab => tab.bookmarkId !== undefined && tab.bookmarkId !== null ? `bm:${tab.bookmarkId}` : `tab:${tab.url || tab.logicalId}`;
-    for (const tab of logicalTabs) {
-      const internalId = tabInternalId(tab);
-      legacyIds.set(internalId, tab.logicalId);
-      descriptors.set(internalId, {
-        logicalId: internalId,
-        sessionId: session.sessionId,
-        kind: 'tab',
-        containerId: tab.groupId || session.sessionId,
-        label: 0,
-        revision: 1,
-        url: tab.url || tab.lastSavedUrl || '',
-        title: tab.title || tab.lastSavedTitle || tab.url || '',
-        liveTabIds: Array.isArray(tab.liveTabIds) ? [...tab.liveTabIds] : [],
-        ...(tab.favIconUrl ? { favIconUrl: tab.favIconUrl } : {})
-      });
-    }
-    for (const group of Object.values(groups)) {
-      const display = parseGroupTitle(group.title || 'Group');
-      const childTabs = logicalTabs.filter(tab => tab.groupId === group.groupId)
-        .sort((left, right) => (left.indexInGroup ?? 0) - (right.indexInGroup ?? 0));
-      descriptors.set(group.groupId, {
-        logicalId: group.groupId,
-        sessionId: session.sessionId,
-        kind: 'group',
-        containerId: session.sessionId,
-        label: 0,
-        revision: 1,
-        name: display.name,
-        color: display.color,
-        childCount: childTabs.length,
-        logicalTabCount: childTabs.length
-      });
-      legacyIds.set(group.groupId, group.groupId);
-    }
-    const rootEntries = [];
-    for (const group of Object.values(groups)) {
-      rootEntries.push({ kind: 'group', id: group.groupId, index: Number.isFinite(group.indexInSession) ? group.indexInSession : 0 });
-    }
-    for (const tab of logicalTabs) {
-      if (tab.groupId) continue;
-      rootEntries.push({ kind: 'tab', id: tabInternalId(tab), index: Number.isFinite(tab.indexInSession) ? tab.indexInSession : 0 });
-    }
-    rootEntries.sort((left, right) => left.index - right.index || (left.kind === 'group' ? -1 : 1));
-    const orderByContainer = new Map();
-    orderByContainer.set(session.sessionId, rootEntries.map(entry => entry.id));
-    for (const group of Object.values(groups)) {
-      const childIds = logicalTabs.filter(tab => tab.groupId === group.groupId)
-        .sort((left, right) => (left.indexInGroup ?? left.indexInSession ?? 0) - (right.indexInGroup ?? right.indexInSession ?? 0))
-        .map(tabInternalId);
-      orderByContainer.set(group.groupId, childIds);
-    }
-    const containers = new Map();
-    for (const [containerId, ids] of orderByContainer) {
-      const labels = assignLabels(ids, labelMaps.get(containerId));
-      labelMaps.set(containerId, labels);
-      containers.set(containerId, ids);
-      for (const id of ids) {
-        const node = descriptors.get(id);
-        if (node) node.label = labels.get(id) ?? LABEL_GAP;
-      }
-    }
-    const nodes = new Map();
-    for (const node of descriptors.values()) {
-      const old = sameSession ? previous.nodes.get(node.logicalId) : null;
-      node.revision = old ? (contentKey(old) === contentKey(node) ? old.revision : old.revision + 1) : 1;
-      nodes.set(node.logicalId, node);
-    }
-    let activeId = null;
-    if (session.lastActiveLogicalTabId) {
-      const activeTab = logicalTabs.find(tab => tab.logicalId === session.lastActiveLogicalTabId);
-      if (activeTab) activeId = tabInternalId(activeTab);
-    }
-    return {
-      sessionId: session.sessionId,
-      windowId: session.windowId ?? (previous ? previous.windowId : sidebarWindowId),
-      name: session.name ?? '',
-      activeId,
-      nodes,
-      containers,
-      labelMaps,
-      legacyIds,
-      logicalTabCount: logicalTabs.length,
-      rootItemCount: rootEntries.length
-    };
-  }
-  function computeDelta(previous, next) {
-    const upserts = [];
-    const moved = [];
-    const deleted = [];
-    const liveChanges = [];
-    for (const [id, node] of next.nodes) {
-      const old = previous.nodes.get(id);
-      if (!old) { upserts.push(node); continue; }
-      const oldKey = contentKey(old);
-      const newKey = contentKey(node);
-      if (oldKey !== newKey) upserts.push(node);
-      if (old.kind === 'tab' && JSON.stringify(old.liveTabIds) !== JSON.stringify(node.liveTabIds)) {
-        liveChanges.push({ logicalId: id, liveTabIds: [...node.liveTabIds], revision: node.revision });
-      }
-    }
-    for (const [id, old] of previous.nodes) {
-      if (!next.nodes.has(id)) deleted.push({ logicalId: id, revision: (old.revision || 0) + 1 });
-    }
-    const containerIds = new Set([...previous.containers.keys(), ...next.containers.keys()]);
-    for (const containerId of containerIds) {
-      const oldIds = previous.containers.get(containerId) || [];
-      const newIds = next.containers.get(containerId) || [];
-      if (JSON.stringify(oldIds) === JSON.stringify(newIds)) continue;
-      for (let index = 0; index < newIds.length; index += 1) {
-        if (oldIds[index] === newIds[index]) continue;
-        const id = newIds[index];
-        const node = next.nodes.get(id);
-        if (!node) continue;
-        const anchorLogicalId = index > 0 ? newIds[index - 1] : null;
-        moved.push({ logicalId: id, containerId, anchorLogicalId, relation: anchorLogicalId ? 'after' : 'before', revision: node.revision });
-      }
-    }
-    return { upserts, moved, deleted, liveChanges };
-  }
-  function dispatchDelta(previous, next) {
-    if (!next) return;
-    const windowId = sidebarWindowId ?? next.windowId;
-    if (!previous || previous.sessionId !== next.sessionId) {
-      dispatch({
-        type: 'SESSION_META',
-        windowId,
-        sessionId: next.sessionId,
-        sessionMeta: {
-          sessionId: next.sessionId,
-          name: next.name,
-          lastActiveLogicalId: next.activeId,
-          logicalTabCount: next.logicalTabCount,
-          rootItemCount: next.rootItemCount
-        }
-      });
-      return;
-    }
-    const delta = computeDelta(previous, next);
-    const activeChanged = previous.activeId !== next.activeId;
-    const nameChanged = previous.name !== next.name;
-    if (!delta.upserts.length && !delta.moved.length && !delta.deleted.length && !delta.liveChanges.length && !activeChanged && !nameChanged) return;
-    dispatch({
-      type: 'LOGICAL_NODES_CHANGED',
-      windowId,
-      sessionId: next.sessionId,
-      upserts: delta.upserts,
-      moved: delta.moved,
-      deleted: delta.deleted,
-      liveChanges: delta.liveChanges,
-      activeLogicalId: activeChanged ? next.activeId : null,
-      sessionMeta: {
-        name: next.name,
-        lastActiveLogicalId: next.activeId,
-        logicalTabCount: next.logicalTabCount
-      }
-    });
-  }
-  function makeMeta() {
-    if (!mirror) return null;
-    return {
-      sessionId: mirror.sessionId,
-      name: mirror.name,
-      lastActiveLogicalId: mirror.activeId,
-      logicalTabCount: mirror.logicalTabCount,
-      rootItemCount: mirror.rootItemCount,
-      activeNativeTabId: null
-    };
-  }
-  function cloneNode(node) { return node ? clone(node) : null; }
-  function buildPage(message) {
-    const containerId = message.containerId;
-    const limit = Math.max(1, Math.min(200, Number.isSafeInteger(message.limit) ? message.limit : 100));
-    const ids = mirror.containers.get(containerId) || [];
-    const items = ids.map(id => mirror.nodes.get(id)).filter(Boolean).sort((left, right) => left.label - right.label);
-    const page = { containerId, items: [], hasMoreBefore: false, hasMoreAfter: false, childCount: items.length };
-    if (message.anchorLogicalId) {
-      const anchorIndex = items.findIndex(item => item.logicalId === message.anchorLogicalId);
-      if (anchorIndex !== -1) {
-        const beforeTarget = Math.floor(limit / 2);
-        const afterTarget = limit - 1 - beforeTarget;
-        const start = Math.max(0, anchorIndex - beforeTarget);
-        const end = Math.min(items.length, anchorIndex + 1 + afterTarget);
-        page.items = items.slice(start, end);
-        page.hasMoreBefore = start > 0;
-        page.hasMoreAfter = end < items.length;
-        return page;
-      }
-    }
-    if (message.direction === 'prev') {
-      if (message.beforeLabel === null || message.beforeLabel === undefined) {
-        const start = Math.max(0, items.length - limit);
-        page.items = items.slice(start);
-        page.hasMoreBefore = start > 0;
-        return page;
-      }
-      const filtered = items.filter(item => item.label < message.beforeLabel);
-      page.items = filtered.slice(-limit);
-      page.hasMoreBefore = filtered.length > page.items.length;
-      page.hasMoreAfter = filtered.length < items.length;
-      return page;
-    }
-    if (message.afterLabel !== null && message.afterLabel !== undefined) {
-      const filtered = items.filter(item => item.label > message.afterLabel);
-      page.items = filtered.slice(0, limit);
-      page.hasMoreBefore = filtered.length < items.length;
-      page.hasMoreAfter = filtered.length > page.items.length;
-      return page;
-    }
-    page.items = items.slice(0, limit);
-    page.hasMoreAfter = items.length > limit;
-    return page;
-  }
-  function buildSearch(message) {
-    const query = String(message.query || '').toLowerCase();
-    const terms = [];
-    const regex = /"([^"]+)"|(\S+)/g;
-    let match;
-    while ((match = regex.exec(query)) !== null) terms.push((match[1] || match[2]).toLowerCase());
-    if (!mirror) return { matches: [], nextCursor: null, searchToken: message.searchToken ?? null };
-    const orderedTabs = [];
-    const rootIds = mirror.containers.get(mirror.sessionId) || [];
-    for (const id of rootIds) {
-      const node = mirror.nodes.get(id);
-      if (!node) continue;
-      if (node.kind === 'tab') orderedTabs.push(node);
-      else {
-        for (const childId of mirror.containers.get(id) || []) {
-          const child = mirror.nodes.get(childId);
-          if (child?.kind === 'tab') orderedTabs.push(child);
-        }
-      }
-    }
-    let matches = orderedTabs.filter(node => {
-      if (message.liveOnly && !(node.liveTabIds?.length > 0)) return false;
-      const text = `${node.title || ''}\n${node.url || ''}`.toLowerCase();
-      return terms.length === 0 ? true : terms.some(term => text.includes(term));
-    });
-    const offset = message.cursor ? Math.max(0, Number(message.cursor) || 0) : 0;
-    const limit = Math.max(1, Math.min(200, Number.isSafeInteger(message.limit) ? message.limit : 100));
-    const pageMatches = matches.slice(offset, offset + limit).map(node => ({ ...clone(node), liveTabIds: [...(node.liveTabIds || [])] }));
-    const nextCursor = offset + limit < matches.length ? String(offset + limit) : null;
-    return { matches: pageMatches, nextCursor, searchToken: message.searchToken ?? null };
-  }
-  function internalToLegacy(logicalId) {
-    if (logicalId === null || logicalId === undefined) return logicalId;
-    return mirror?.legacyIds?.get(logicalId) ?? logicalId;
-  }
-  function mapLegacyMessage(message) {
-    const copy = { ...message };
-    if ('logicalId' in copy) copy.logicalId = internalToLegacy(copy.logicalId);
-    if (Array.isArray(copy.logicalIds)) copy.logicalIds = copy.logicalIds.map(internalToLegacy);
-    if ('targetLogicalId' in copy) copy.targetLogicalId = internalToLegacy(copy.targetLogicalId);
-    if ('anchorLogicalId' in copy) copy.anchorLogicalId = internalToLegacy(copy.anchorLogicalId);
-    if (Array.isArray(copy.logicalIdsToKeep)) copy.logicalIdsToKeep = copy.logicalIdsToKeep.map(internalToLegacy);
-    return copy;
-  }
-  async function refreshMirror(windowId) {
-    const response = await originalSendMessage({ type: 'GET_CURRENT_SESSION_STATE', windowId });
-    const session = response?.session ?? null;
-    if (!session) { mirror = null; return null; }
-    mirror = buildMirrorFromLegacy(session, mirror);
-    return mirror;
-  }
-  async function handleLegacyStateUpdated(message) {
-    const windowId = message.windowId ?? sidebarWindowId;
-    return enqueue(async () => {
-      try {
-        const previous = mirror;
-        await refreshMirror(windowId);
-        if (mirror) dispatchDelta(previous, mirror);
-        else if (previous) dispatch({ type: 'SESSION_META', windowId, sessionId: previous.sessionId, sessionMeta: null });
-      } catch (error) {
-        console.warn('[sidebar shim] state update failed', error);
-      }
-    });
-  }
-  const shimTransport = async message => {
-    if (!message || typeof message !== 'object') return originalSendMessage(message);
-    if (message.type === 'GET_SESSION_META') {
-      sidebarWindowId = message.windowId ?? sidebarWindowId;
-      return enqueue(async () => {
-        await refreshMirror(message.windowId ?? sidebarWindowId);
-        return makeMeta();
-      });
-    }
-    if (message.type === 'GET_SESSIONS_LIST') {
-      const legacy = await originalSendMessage({ type: 'GET_SESSION_LIST' }).catch(() => null);
-      const sessions = Array.isArray(legacy?.sessions) ? legacy.sessions.map(s => ({ ...s, logicalTabCount: s.logicalTabCount ?? 0 })) : [];
-      return { sessions };
-    }
-    if (message.type === 'GET_CONTAINER_PAGE') {
-      return enqueue(async () => {
-        const page = buildPage(message);
-        return { ...page, items: page.items.map(cloneNode) };
-      });
-    }
-    if (message.type === 'GET_LOGICAL_ITEMS') {
-      return enqueue(async () => ({
-        items: (Array.isArray(message.logicalIds) ? message.logicalIds : [])
-          .map(id => cloneNode(mirror?.nodes.get(id)))
-          .filter(Boolean)
-      }));
-    }
-    if (message.type === 'SEARCH_LOGICAL_NODES') {
-      return enqueue(async () => buildSearch(message));
-    }
-    return originalSendMessage(mapLegacyMessage(message));
-  };
-  chrome.runtime.onMessage.addListener = function(listener) {
-    listeners.add(listener);
-    return originalAddListener((message, sender, sendResponse) => {
-      if (message?.type === 'STATE_UPDATED') {
-        void handleLegacyStateUpdated(message);
-        return undefined;
-      }
-      return listener(message, sender, sendResponse);
-    });
-  };
-  globalThis.__INFINITABS_SIDEBAR_TRANSPORT__ = shimTransport;
-})();
-"""
-
-
 class ScrollFixtureHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         name = parse_qs(urlparse(self.path).query).get("row", ["initial"])[0]
@@ -439,6 +32,82 @@ class ScrollFixtureHandler(BaseHTTPRequestHandler):
 
 
 class SidebarScrollCheck(ActiveTabReloadCheck):
+    # Rebuild the legacy-shaped snapshot used by polling helpers from the merged background's bounded
+    # protocol queries (GET_SESSION_META + paged GET_CONTAINER_PAGE), never from a full-session query.
+    SESSION_SNAPSHOT_SCRIPT = """async ({ windowId }) => {
+        const call = message => new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`${message.type} timed out`)), 15000);
+            chrome.runtime.sendMessage(message).then(response => {
+                clearTimeout(timer);
+                resolve(response);
+            }, error => {
+                clearTimeout(timer);
+                reject(error);
+            });
+        });
+        const meta = await call({ type: 'GET_SESSION_META', windowId });
+        if (!meta || !meta.sessionId) return null;
+        const sessionId = meta.sessionId;
+        const logicalTabs = [];
+        const groups = {};
+        const walkContainer = async containerId => {
+            let afterLabel = null;
+            for (;;) {
+                const request = { type: 'GET_CONTAINER_PAGE', sessionId, containerId, direction: 'next', limit: 200 };
+                if (afterLabel !== null) request.afterLabel = afterLabel;
+                const page = await call(request) || {};
+                const items = Array.isArray(page.items) ? page.items : [];
+                for (const item of items) {
+                    if (!item) continue;
+                    if (item.kind === 'group') {
+                        groups[item.logicalId] = {
+                            groupId: item.logicalId,
+                            logicalId: item.logicalId,
+                            sessionId,
+                            title: `${item.name || 'Group'} [${item.color || 'grey'}]`,
+                            name: item.name || 'Group',
+                            color: item.color || 'grey',
+                            bookmarkId: null,
+                            indexInSession: logicalTabs.length
+                        };
+                        await walkContainer(item.logicalId);
+                    } else {
+                        logicalTabs.push({
+                            ...item,
+                            sessionId,
+                            groupId: item.containerId && item.containerId !== sessionId ? item.containerId : null,
+                            indexInSession: logicalTabs.length,
+                            liveTabIds: Array.isArray(item.liveTabIds) ? [...item.liveTabIds] : [],
+                            bookmarkId: null,
+                            lastSavedUrl: item.url ?? null,
+                            lastSavedTitle: item.title ?? ''
+                        });
+                    }
+                }
+                const last = items[items.length - 1];
+                if (page.hasMoreAfter !== true || !last || !Number.isFinite(last.label) || last.label === afterLabel) break;
+                afterLabel = last.label;
+            }
+        };
+        await walkContainer(sessionId);
+        return {
+            sessionId,
+            name: meta.name ?? '',
+            windowId,
+            rootFolderId: null,
+            lastActiveLogicalTabId: meta.lastActiveLogicalId ?? null,
+            lastActiveLogicalId: meta.lastActiveLogicalId ?? null,
+            logicalTabs,
+            groups
+        };
+    }"""
+
+    def session(self):
+        snapshot = self.sidebar.evaluate(self.SESSION_SNAPSHOT_SCRIPT, {"windowId": self.window_id})
+        assert snapshot, "Missing session snapshot from bounded protocol queries"
+        self.evidence["last_session_response"] = {"session": snapshot}
+        return snapshot
+
     def url(self, index):
         return f"{self.base_url}?row={index}"
 
@@ -523,27 +192,67 @@ class SidebarScrollCheck(ActiveTabReloadCheck):
         self.base_url = base_url
         self.mode = "compact"
         self.prepare(base_url)
-        # Reload the real sidebar page under the lane-local test shim so the bounded logical sidebar runs
-        # against deterministic query responses while all mutations still flow through the real background.
-        self.context.add_init_script(SIDEBAR_PROTOCOL_SHIM)
-        self.sidebar.reload()
-        self.sidebar.wait_for_load_state()
         self.evidence["page_console"] = []
         self.sidebar.on("console", lambda message: self.evidence["page_console"].append({"type": message.type, "text": message.text}))
         session = self.session()
-        self.sidebar.evaluate("""async ({sessionId, baseUrl}) => {
-            await chrome.storage.local.set({confirmDeleteLogicalTab: false});
-            for (let index = 0; index < 54; index++) {
-                if (index === 50) globalThis.fixtureGroup = await chrome.bookmarks.create({parentId: sessionId, title: 'Scroll fixture group [blue]'});
-                await chrome.bookmarks.create({parentId: index >= 50 ? fixtureGroup.id : sessionId,
-                    title: `Scroll fixture ${index}`, url: `${baseUrl}?row=${index}`});
+        # Seed the fixture through the real Smart Bookmark Shadow import path: flush once to create the
+        # session shadow folder, create 54 ordinary bookmarks under it, then let flush reconcile the
+        # bookmark inbox into logical rows. This uses the shipped import path rather than poking storage.
+        root_folder_id = self.sidebar.evaluate("""async sessionId => {
+            const call = message => new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error(`${message.type} timed out`)), 15000);
+                chrome.runtime.sendMessage(message).then(response => { clearTimeout(timer); resolve(response); },
+                    error => { clearTimeout(timer); reject(error); });
+            });
+            const flush = await call({ type: 'FLUSH_BOOKMARK_SHADOW' });
+            if (!flush || !flush.ok) throw new Error('Initial shadow flush failed: ' + JSON.stringify(flush));
+            const db = await new Promise((resolve, reject) => {
+                const request = indexedDB.open('infinitabs-core');
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+            try {
+                const rows = await new Promise((resolve, reject) => {
+                    const transaction = db.transaction('shadowContainers', 'readonly');
+                    const request = transaction.objectStore('shadowContainers').getAll();
+                    request.onsuccess = () => resolve(request.result || []);
+                    request.onerror = () => reject(request.error);
+                });
+                const record = rows.find(row => row.containerId === sessionId);
+                return record?.bookmarkContainerId ?? null;
+            } finally {
+                db.close();
             }
-        }""", {"sessionId": session["sessionId"], "baseUrl": base_url})
-        # A normal native-tab creation uses the existing canonical bookmark reload, without calling background internals or fabricating STATE_UPDATED messages.
-        self.sidebar.evaluate("windowId => chrome.tabs.create({windowId, url: 'about:blank', active: false})", self.window_id)
-        self.wait_until(lambda: any(tab["url"] == self.url(53) for tab in self.session()["logicalTabs"]), "generated saved rows loaded")
-        # Bounded virtual rendering keeps only visible+overscan rows in the DOM, so verify the loaded total
-        # through the viewport's diagnostics and a visible generated row instead of an off-screen grouped row.
+        }""", session["sessionId"])
+        assert root_folder_id, "Session shadow folder was not created"
+        self.sidebar.evaluate("""async ({ rootFolderId, baseUrl }) => {
+            await chrome.storage.local.set({ confirmDeleteLogicalTab: false });
+            for (let index = 0; index < 54; index += 1) {
+                await chrome.bookmarks.create({ parentId: rootFolderId, title: `Scroll fixture ${index}`, url: `${baseUrl}?row=${index}` });
+            }
+        }""", {"rootFolderId": root_folder_id, "baseUrl": base_url})
+        # Let bookmark onCreated handlers persist inbox rows, then reconcile them into logical nodes.
+        self.sidebar.wait_for_timeout(500)
+        import_rows = []
+        for _ in range(10):
+            flush = self.send_message({"type": "FLUSH_BOOKMARK_SHADOW"})
+            assert flush and flush.get("ok"), flush
+            imported = [tab for tab in self.session()["logicalTabs"] if (tab.get("url") or "").startswith(base_url + "?row=")]
+            if len(imported) >= 54:
+                import_rows = imported
+                break
+            self.sidebar.wait_for_timeout(150)
+        assert len(import_rows) >= 54, f"Expected 54 imported fixture rows, got {len(import_rows)}"
+        by_url = {tab["url"]: tab for tab in import_rows}
+        group_children = [by_url[self.url(index)]["logicalId"] for index in range(50, 54)]
+        created_group = self.send_message({"type": "CREATE_LOGICAL_GROUP", "windowId": self.window_id, "name": "Scroll fixture group", "color": "blue"})
+        assert created_group and created_group.get("success"), created_group
+        group_id = created_group["groupId"]
+        moved = self.send_message({"type": "MOVE_LOGICAL_TABS", "windowId": self.window_id, "logicalIds": group_children, "targetLogicalId": group_id, "position": "inside"})
+        assert moved and moved.get("success"), moved
+        self.wait_until(lambda: all(any(tab["url"] == self.url(index) and tab.get("groupId") == group_id
+                                        for tab in self.session()["logicalTabs"]) for index in range(50, 54)),
+                        "fixture group placement")
         self.wait_until(lambda: int(self.sidebar.locator("#tabs-container").get_attribute("data-total-rows") or 0) >= 54,
                         "bounded virtual rows know the session size")
         expect(self.row(0)).to_be_attached()
