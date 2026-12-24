@@ -46,8 +46,11 @@
         </div>
       </header>
 
-      <div id="tabs-container" class="tabs-list">
-        <!-- Tabs will be rendered here -->
+      <div id="tabs-container" class="tabs-list virtual-tabs-viewport">
+        <div id="tabs-virtual-spacer" class="virtual-tabs-spacer">
+          <div id="tabs-virtual-window" class="virtual-tabs-window"></div>
+        </div>
+        <div id="tabs-empty-state" class="tabs-empty-state" hidden></div>
       </div>
       <div id="recent-tabs-container" class="mru-root" hidden></div>
     </div>
