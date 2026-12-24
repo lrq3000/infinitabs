@@ -610,6 +610,9 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
             chrome.tabs.create = originalCreate;
             chrome.tabs.remove = originalRemove;
         }
+        // Session switching returns once the target live tab is created/attached; its HTTP document may still be
+        // loading, so wait for the mounted fixture title before snapshotting final native URLs.
+        await stack.waitTitles(switchWin, ['B Two']);
         const finalTabs = await chrome.tabs.query({ windowId: switchWin });
         const linksAfter = await stack.readLinks();
         const nodesAfter = await stack.readNodes();
@@ -620,7 +623,8 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
             && sessionService.protectedBridgeTabIds.size === 0 && liveSync.protectedTabIds.size === 0
             && !finalTabs.some(tab => tab.id === switchResult.bridgeTabId || tab.url === expectedBridgeUrl), { switchResult, finalTabs: finalTabs.map(tab => tab.url) });
         check('switch mounted session B lastActive logical tab', switchResult.mountedLogicalId === b2.logicalId
-            && finalTabs.some(tab => tab.url === `${baseUrl}/b-two?title=B%20Two`), switchResult);
+            && finalTabs.some(tab => tab.url === `${baseUrl}/b-two?title=B%20Two`),
+            { switchResult, expectedLogicalId: b2.logicalId, finalTabs: finalTabs.map(tab => ({ id: tab.id, url: tab.url, pendingUrl: tab.pendingUrl, status: tab.status })) });
         check('switch left window with a surviving native tab and observed target removals', finalTabs.length >= 1
             && removeSamples.some(sample => sample.windowId === switchWin && Number.isSafeInteger(sample.before) && sample.before >= 2)
             && removeSamples.every(sample => sample.windowId !== null && Number.isSafeInteger(sample.before) && sample.before >= 2), { removeSamples, finalTabs: finalTabs.length });

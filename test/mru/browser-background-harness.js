@@ -6,6 +6,8 @@ import { LogicalStore } from './core/logical-store.js';
 import { MutationPipeline } from './core/mutation-pipeline.js';
 import { LogicalRepository } from './core/logical-repository.js';
 import { SessionService } from './core/session-service.js';
+import { SessionEventBridge } from './core/session-event-bridge.js';
+import { LogicalSearch } from './core/logical-search.js';
 import { createMruChromeAdapter } from './mru/wiring.js';
 
 const bookmarkAccess = [];
@@ -36,6 +38,22 @@ const repository = new LogicalRepository({
     clock: () => Date.now()
 });
 const sessionService = new SessionService({ chrome, repository, storage: chrome.storage.local });
+const eventBridge = new SessionEventBridge({
+    repository,
+    getWindowToSession: () => sessionService.windowToSession,
+    sendMessage: message => {
+        try {
+            const result = chrome.runtime.sendMessage(message);
+            return result && typeof result.catch === 'function' ? result.catch(() => {}) : Promise.resolve();
+        } catch {
+            return Promise.resolve();
+        }
+    },
+    maxPageSize: 200,
+    chrome
+});
+sessionService.setEventBridge(eventBridge);
+const logicalSearch = new LogicalSearch({ repository });
 let mru = null;
 
 const seedStorageKey = 'mruTestSeed';
@@ -111,6 +129,7 @@ const runtime = {
                 await repository.init();
                 await sessionService.init();
                 await restoreFixtureBindings();
+                eventBridge.start();
             })().catch(error => { readyPromise = null; throw error; });
         }
         return readyPromise;
@@ -291,11 +310,34 @@ async function seedFixture(message) {
     return { logicalIds, liveTabIds, sessionIds: { source: sourceSessionId, saved: savedSessionId }, windows: windows.map(win => win.id) };
 }
 
+const decorateNode = item => {
+    const liveSet = repository.liveByLogicalId?.get?.(item?.logicalId);
+    const liveTabIds = liveSet && typeof liveSet[Symbol.iterator] === 'function'
+        ? [...liveSet].filter(Number.isInteger).sort((a, b) => a - b)
+        : [];
+    return { ...item, liveTabIds };
+};
+
 async function handleMessage(message) {
     if (!message || typeof message.type !== 'string') return undefined;
     if (message.type.startsWith('MRU_')) {
         await runtime.ready();
         return mru.handleMessage(message);
+    }
+    if (['GET_SESSION_META', 'GET_CONTAINER_PAGE', 'GET_LOGICAL_ITEMS', 'GET_SESSIONS_LIST'].includes(message.type)) {
+        await runtime.ready();
+        const result = await eventBridge.handleMessage(message);
+        if (message.type === 'GET_CONTAINER_PAGE' && result && Array.isArray(result.items)) {
+            return { ...result, items: result.items.map(decorateNode) };
+        }
+        if (message.type === 'GET_LOGICAL_ITEMS' && result && Array.isArray(result.items)) {
+            return { ...result, items: result.items.map(decorateNode) };
+        }
+        return result;
+    }
+    if (message.type === 'SEARCH_LOGICAL_NODES') {
+        await runtime.ready();
+        return logicalSearch.search(message);
     }
     switch (message.type) {
         case 'GET_SESSION_LIST': {

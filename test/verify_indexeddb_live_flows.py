@@ -289,18 +289,36 @@ class LiveFlowVerification:
         harness_url = f"chrome-extension://{extension_id}/mru/verify-live-flows.html"
         existing.goto(harness_url, wait_until="domcontentloaded")
         existing.wait_for_function("() => Boolean(window.__it && typeof window.__it.send === 'function')", timeout=10000)
-        # The default page may already have been imported as an about:blank logical tab by the
-        # onInstalled startup bind. Open a fresh normal window whose only initial tab is the
-        # internal mru/verify-live-flows.html harness page so flows start from a clean session.
+        # A normal window whose only tab is the internal mru/ harness page is classified as an internal window
+        # by the real MRU adapter and intentionally not bound to a session. Seed the fresh window with a real
+        # fixture tab first (so the window binds), open the internal harness alongside it, then delete the
+        # bootstrap logical tab to leave a clean bound session whose only native tab is the excluded harness page.
+        bootstrap_url = f"{self.fixture_base}/bootstrap"
+        with self.context.expect_page() as bootstrap_info:
+            new_window_id = existing.evaluate("""async (url) => {
+                const win = await chrome.windows.create({ url, type: 'normal', focused: true });
+                return win.id;
+            }""", bootstrap_url)
+        bootstrap_page = bootstrap_info.value
+        bootstrap_page.wait_for_load_state("domcontentloaded")
         with self.context.expect_page() as new_page_info:
-            existing.evaluate("""async (url) => {
-                await chrome.windows.create({ url, type: 'normal', focused: true });
-            }""", harness_url)
+            existing.evaluate("""async ({ windowId, url }) => {
+                await chrome.tabs.create({ windowId, url, active: false });
+            }""", {"windowId": new_window_id, "url": harness_url})
         harness = new_page_info.value
         harness.wait_for_url("**/mru/verify-live-flows.html", timeout=10000)
         harness.wait_for_function("() => Boolean(window.__it && typeof window.__it.send === 'function')", timeout=10000)
         self.page = harness
-        self.window_id = harness.evaluate("async () => (await chrome.windows.getCurrent()).id")
+        self.window_id = new_window_id
+        meta = self.wait_meta_session()
+        bootstrap_rows = [row for row in self.page.evaluate("sessionId => window.__it.flatten(sessionId, sessionId)", meta["sessionId"])
+                          if row.get("kind") == "tab" and row.get("url") == bootstrap_url]
+        for row in bootstrap_rows:
+            result = self.send({"type": "DELETE_LOGICAL_TAB", "windowId": self.window_id, "logicalId": row["logicalId"]})
+            if not result.get("success"):
+                raise AssertionError(f"bootstrap logical tab cleanup failed: {result}")
+        self.wait_for(lambda: self.page.evaluate("sessionId => window.__it.tabsFor(sessionId)", meta["sessionId"]) == [],
+                      "clean bootstrapped harness session")
         # Close the initial window after the clean harness window exists.
         existing_window_id = existing.evaluate("async () => (await chrome.windows.getCurrent()).id")
         if existing_window_id != self.window_id:
