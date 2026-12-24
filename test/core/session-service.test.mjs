@@ -616,6 +616,62 @@ test('saveTabsBeforeUnloading materializes latest URL/title, maps native ids thr
     assert.equal(chromeMock.getBookmarkAccessCount(), 0);
 });
 
+test('saveTabsBeforeUnloading starts metadata updates for every tab concurrently instead of serializing per tab', async () => {
+    const harness = await createHarness({ liveSyncOptions: { importUnmapped: false } });
+    const { chromeMock, service, repo } = harness;
+    const session = await createSession(harness, 'Concurrent Save');
+    const win = chromeMock.addWindow({
+        tabs: [
+            { url: 'https://save-1.test/', title: 'Save 1' },
+            { url: 'https://save-2.test/', title: 'Save 2' },
+            { url: 'https://save-3.test/', title: 'Save 3' }
+        ]
+    });
+    const nativeTabs = chromeMock.getTabs(win.id);
+    const logicalTabs = await createTabs(repo, session.sessionId, [
+        { url: 'https://save-1.test/', title: 'Save 1' },
+        { url: 'https://save-2.test/', title: 'Save 2' },
+        { url: 'https://save-3.test/', title: 'Save 3' }
+    ]);
+    for (let index = 0; index < nativeTabs.length; index += 1) {
+        const attach = await repo.attachLive({
+            nativeTabId: nativeTabs[index].id,
+            windowId: win.id,
+            nativeGroupId: -1,
+            lastKnownIndex: index,
+            lastKnownUrl: nativeTabs[index].url,
+            lastKnownTitle: nativeTabs[index].title
+        }, logicalTabs[index].logicalId);
+        await attach.materialized;
+    }
+    for (let index = 0; index < nativeTabs.length; index += 1) {
+        const tab = chromeMock.getLiveTab(nativeTabs[index].id);
+        tab.url = `https://saved-${index + 1}.test/`;
+        tab.title = `Saved ${index + 1}`;
+    }
+    let started = 0;
+    let releaseFirst;
+    const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+    const originalUpdate = repo.updateTabMetadata.bind(repo);
+    repo.updateTabMetadata = async (logicalId, patch) => {
+        started += 1;
+        if (started === 1) await firstGate;
+        return originalUpdate(logicalId, patch);
+    };
+    let saving = null;
+    try {
+        saving = service.saveTabsBeforeUnloading(win.id, session.sessionId);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(started, 3, 'all tab metadata updates must be started before the first update completes');
+    } finally {
+        repo.updateTabMetadata = originalUpdate;
+        releaseFirst();
+        if (saving) await saving.catch(() => {});
+    }
+    const nodes = await harness.driver.readAll('nodes');
+    assert.equal(nodes.filter(node => /https:\/\/saved-\d\.test\//.test(node.url)).length, 3);
+});
+
 test('saveTabsBeforeUnloading and switchSession classify workspace bridge URLs as internal even when liveSync and protection do not', async () => {
     const harness = await createHarness({
         liveSyncOptions: {

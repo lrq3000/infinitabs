@@ -2283,6 +2283,215 @@ export class LiveTabSync {
     }
 
     /**
+     * Batched unmount path for session switches. Reads every source logical attachment concurrently, submits ONE
+     * strict journal checkpoint covering all logical tabs (when commitLiveMetadataCheckpoints is available), closes
+     * every source native tab in one chrome.tabs.remove(array) call, then confirms/detaches links concurrently.
+     * This preserves the journal-durable-before-close invariant while removing the per-tab serial close latency of
+     * the generic unmount loop. Any batch native-remove rejection falls back to per-tab verification and retry so a
+     * single failed close never leaves other source tabs open; failures are reported per logical id.
+     */
+    async #unmountLogicalIdsBatched(validLogicalIds, failedAttachmentRepairs) {
+        const entries = validLogicalIds.map(logicalId => ({
+            logicalId,
+            links: null,
+            node: null,
+            orderedLinks: [],
+            skippedInternalIds: new Set(),
+            liveTabs: [],
+            failed: false,
+            skipped: false,
+            status: null
+        }));
+        const ownedTabIds = [];
+        try {
+            // Phase 1: read all logical attachments/nodes in parallel before touching native tabs.
+            await Promise.all(entries.map(async entry => {
+                try {
+                    const [links, node] = await Promise.all([
+                        this.repository.getLiveLinksForLogical(entry.logicalId),
+                        this.repository.getNode(entry.logicalId)
+                    ]);
+                    entry.links = Array.isArray(links) ? links : [];
+                    entry.node = node;
+                } catch (error) {
+                    console.warn('[LiveTabSync] unmount failed', entry.logicalId, error);
+                    entry.failed = true;
+                }
+            }));
+            for (const entry of entries) {
+                if (entry.failed) continue;
+                if (!Array.isArray(entry.links) || entry.links.length === 0) {
+                    entry.failed = true;
+                    continue;
+                }
+                const sortedLinks = [...entry.links].sort((left, right) => left.nativeTabId - right.nativeTabId);
+                entry.orderedLinks = sortedLinks.filter(link => !this.protectedTabIds.has(link.nativeTabId));
+                if (entry.orderedLinks.length === 0) {
+                    entry.skipped = true;
+                    continue;
+                }
+                for (const link of entry.orderedLinks) {
+                    const tabId = link.nativeTabId;
+                    this.closingTabIds.add(tabId);
+                    this.ownership.add(tabId);
+                    ownedTabIds.push(tabId);
+                }
+            }
+            // Phase 2: flush queued metadata and locate live native tabs concurrently for every source attachment.
+            await Promise.all(entries.flatMap(entry => (entry.failed || entry.skipped ? [] : entry.orderedLinks.map(link => this.flushTabMetadata(link.nativeTabId)))));
+            await Promise.all(entries.map(async entry => {
+                if (entry.failed || entry.skipped) return;
+                const locatedLinks = await Promise.all(entry.orderedLinks.map(async link => ({ link, located: await this.#locateNativeTab(link.nativeTabId) })));
+                for (const { link, located } of locatedLinks) {
+                    const tab = located.exists === true ? located.tab : null;
+                    if (!tab) continue;
+                    if (this.#isInternalTab(tab)) {
+                        entry.skippedInternalIds.add(link.nativeTabId);
+                        continue;
+                    }
+                    this.#rememberNativeSnapshot(tab);
+                    entry.liveTabs.push({ link, tab });
+                }
+                if (entry.liveTabs.length === 0 && entry.orderedLinks.every(link => entry.skippedInternalIds.has(link.nativeTabId))) {
+                    entry.skipped = true;
+                }
+            }));
+            // Phase 3: build and commit ONE strict durable checkpoint for all source logical tabs before closing any tab.
+            const checkpointEntries = [];
+            const checkpointEntriesByLogical = [];
+            for (const entry of entries) {
+                if (entry.failed || entry.skipped || entry.liveTabs.length === 0) continue;
+                const primary = this.#selectPrimaryLiveAttachment(entry.liveTabs);
+                const url = getTabUrl(primary.tab) || entry.node?.url || primary.link.lastKnownUrl || '';
+                const title = typeof primary.tab.title === 'string' && primary.tab.title.length > 0
+                    ? primary.tab.title
+                    : (entry.node?.title ?? primary.link.lastKnownTitle ?? '');
+                checkpointEntries.push({
+                    links: entry.orderedLinks.map(link => ({ nativeTabId: link.nativeTabId, logicalId: entry.logicalId })),
+                    url,
+                    title
+                });
+                checkpointEntriesByLogical.push(entry);
+            }
+            if (checkpointEntries.length > 0) {
+                try {
+                    const checkpointReceipt = await this.repository.commitLiveMetadataCheckpoints(checkpointEntries);
+                    await this.#awaitReceiptDurable(checkpointReceipt);
+                } catch (error) {
+                    console.warn('[LiveTabSync] batched unmount checkpoint failed', error);
+                    for (const entry of checkpointEntriesByLogical) entry.failed = true;
+                }
+            }
+            // Phase 4: close every live source tab in one native API call; verify closure and retry individually only if the batch rejected.
+            const entriesReadyForClose = entries.filter(entry => !entry.failed && !entry.skipped && entry.liveTabs.length > 0);
+            const tabsToClose = [];
+            const windowByTabId = new Map();
+            for (const entry of entriesReadyForClose) {
+                for (const { tab } of entry.liveTabs) {
+                    if (tabsToClose.some(candidate => candidate.tab.id === tab.id)) continue;
+                    tabsToClose.push({ entry, tab });
+                    windowByTabId.set(tab.id, tab.windowId);
+                }
+            }
+            const removedTabIds = new Set();
+            const failedCloseTabs = new Set();
+            if (tabsToClose.length > 0) {
+                const tabIds = tabsToClose.map(candidate => candidate.tab.id);
+                try {
+                    await this.chrome.tabs.remove(tabIds);
+                    const gone = await Promise.all(tabIds.map(tabId => this.#confirmTabGone(tabId, windowByTabId.get(tabId))));
+                    for (let index = 0; index < tabIds.length; index += 1) {
+                        if (gone[index]) removedTabIds.add(tabIds[index]);
+                        else failedCloseTabs.add(tabIds[index]);
+                    }
+                } catch (batchError) {
+                    // Some Chrome/mock implementations reject the whole array when one id is already gone or fails; inspect
+                    // actual presence, then retry still-open tabs one at a time so one failing close never blocks the switch.
+                    const goneAfterFailure = await Promise.all(tabIds.map(tabId => this.#confirmTabGone(tabId, windowByTabId.get(tabId))));
+                    for (let index = 0; index < tabIds.length; index += 1) {
+                        if (goneAfterFailure[index]) {
+                            removedTabIds.add(tabIds[index]);
+                            continue;
+                        }
+                        const tabId = tabIds[index];
+                        try {
+                            await this.chrome.tabs.remove(tabId);
+                            if (await this.#confirmTabGone(tabId, windowByTabId.get(tabId))) removedTabIds.add(tabId);
+                            else failedCloseTabs.add(tabId);
+                        } catch (removeError) {
+                            if (await this.#confirmTabGone(tabId, windowByTabId.get(tabId))) {
+                                removedTabIds.add(tabId);
+                            } else {
+                                failedCloseTabs.add(tabId);
+                                console.warn('[LiveTabSync] failed to close native tab for unmount', tabId, removeError);
+                            }
+                        }
+                    }
+                    void batchError;
+                }
+            }
+            for (const entry of entriesReadyForClose) {
+                let removeFailed = false;
+                for (const { tab } of entry.liveTabs) {
+                    if (removedTabIds.has(tab.id)) continue;
+                    removeFailed = true;
+                    failedCloseTabs.add(tab.id);
+                    if (Array.isArray(failedAttachmentRepairs)) failedAttachmentRepairs.push({ logicalId: entry.logicalId, tab });
+                }
+                if (removeFailed) entry.failed = true;
+            }
+            // Phase 5: confirm/detach every successfully closed link concurrently; only confirmed-absent links are detached.
+            const detachTasks = [];
+            for (const entry of entries) {
+                if (entry.failed || entry.skipped) continue;
+                for (const link of entry.orderedLinks) {
+                    const tabId = link.nativeTabId;
+                    if (entry.skippedInternalIds.has(tabId)) continue;
+                    const wasLive = entry.liveTabs.some(live => live.link.nativeTabId === tabId);
+                    if (wasLive && !removedTabIds.has(tabId)) {
+                        entry.failed = true;
+                        continue;
+                    }
+                    detachTasks.push((async () => {
+                        const gone = removedTabIds.has(tabId) ? true : await this.#confirmTabGone(tabId);
+                        if (!gone) {
+                            entry.failed = true;
+                            return;
+                        }
+                        const detachResult = await this.#guardedDetachLive(tabId, {
+                            expectedLogicalId: entry.logicalId,
+                            requireNativeAbsent: !removedTabIds.has(tabId)
+                        });
+                        if (!detachResult.ok && detachResult.reason !== 'no-link' && detachResult.reason !== 'not-owner') {
+                            if (detachResult.reason === 'error') {
+                                console.warn('[LiveTabSync] failed to detach live link after unmount', tabId, detachResult.error);
+                            }
+                            entry.failed = true;
+                        }
+                    })());
+                }
+            }
+            await Promise.all(detachTasks);
+            for (const entry of entries) {
+                if (entry.failed) entry.status = 'failed';
+                else if (!entry.skipped) entry.status = 'unmounted';
+            }
+        } finally {
+            for (const tabId of ownedTabIds) {
+                this.closingTabIds.delete(tabId);
+                this.ownership.delete(tabId);
+            }
+        }
+        const unmountedIds = [];
+        const failedIds = [];
+        for (const entry of entries) {
+            if (entry.status === 'unmounted') unmountedIds.push(entry.logicalId);
+            else if (entry.status === 'failed') failedIds.push(entry.logicalId);
+        }
+        return { unmountedIds, failedIds };
+    }
+
+    /**
      * Unmounts logical tabs after a durable metadata checkpoint. Logical nodes and bookmark shadow mappings remain;
      * only confirmed-closed native tabs have their live links detached. Failures are collected per logical id.
      */
@@ -2301,19 +2510,42 @@ export class LiveTabSync {
         }
         const failedAttachmentRepairs = [];
         try {
-            for (const logicalId of uniqueIds) {
-                if (typeof logicalId !== 'string' || logicalId.length === 0) {
-                    failedIds.push(logicalId);
-                    continue;
-                }
+            const useBatchedUnmount = uniqueIds.length > 1 && typeof this.repository.commitLiveMetadataCheckpoints === 'function';
+            if (useBatchedUnmount) {
+                const validIds = uniqueIds.filter(logicalId => typeof logicalId === 'string' && logicalId.length > 0);
+                let batchResult;
                 try {
-                    const status = await this.#unmountSingleLogical(logicalId, failedAttachmentRepairs);
-                    if (status === 'unmounted') unmountedIds.push(logicalId);
-                    else if (status === 'failed') failedIds.push(logicalId);
-                    // 'skipped' protected/internal attachments are returned neither closed nor failed.
+                    batchResult = await this.#unmountLogicalIdsBatched(validIds, failedAttachmentRepairs);
                 } catch (error) {
-                    console.warn('[LiveTabSync] unmount failed', logicalId, error);
-                    failedIds.push(logicalId);
+                    console.warn('[LiveTabSync] batched unmount failed', error);
+                    batchResult = { unmountedIds: [], failedIds: validIds };
+                }
+                const unmountedSet = new Set(batchResult.unmountedIds);
+                const failedSet = new Set(batchResult.failedIds);
+                for (const logicalId of uniqueIds) {
+                    if (typeof logicalId !== 'string' || logicalId.length === 0) {
+                        failedIds.push(logicalId);
+                    } else if (unmountedSet.has(logicalId)) {
+                        unmountedIds.push(logicalId);
+                    } else if (failedSet.has(logicalId)) {
+                        failedIds.push(logicalId);
+                    }
+                }
+            } else {
+                for (const logicalId of uniqueIds) {
+                    if (typeof logicalId !== 'string' || logicalId.length === 0) {
+                        failedIds.push(logicalId);
+                        continue;
+                    }
+                    try {
+                        const status = await this.#unmountSingleLogical(logicalId, failedAttachmentRepairs);
+                        if (status === 'unmounted') unmountedIds.push(logicalId);
+                        else if (status === 'failed') failedIds.push(logicalId);
+                        // 'skipped' protected/internal attachments are returned neither closed nor failed.
+                    } catch (error) {
+                        console.warn('[LiveTabSync] unmount failed', logicalId, error);
+                        failedIds.push(logicalId);
+                    }
                 }
             }
         } finally {

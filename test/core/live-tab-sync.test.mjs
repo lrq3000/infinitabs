@@ -837,6 +837,60 @@ test('unmountLogicalIds awaits journal durable before tabs.remove, keeps the log
     assert.equal((await mock.tabs.query({ windowId: 1 })).length, 0);
 });
 
+test('unmountLogicalIds batches multiple logical tabs into one durable checkpoint and one native remove call', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const tabs = [
+        mock.seedTab({ windowId: 1, index: 0, url: 'https://batch-one.test/', title: 'One' }),
+        mock.seedTab({ windowId: 1, index: 1, url: 'https://batch-two.test/', title: 'Two' }),
+        mock.seedTab({ windowId: 1, index: 2, url: 'https://batch-three.test/', title: 'Three' })
+    ];
+    for (const tab of tabs) mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 3, 'three live tabs before batched unmount');
+    const logicalIds = tabs.map(tab => repository.liveByNativeTabId.get(tab.id));
+    assert.ok(logicalIds.every(Boolean));
+    const order = [];
+    let bulkCalls = 0;
+    let singleCalls = 0;
+    const originalSingle = repository.commitLiveMetadataCheckpoint.bind(repository);
+    repository.commitLiveMetadataCheckpoint = async (...args) => {
+        singleCalls += 1;
+        return originalSingle(...args);
+    };
+    const originalBulk = typeof repository.commitLiveMetadataCheckpoints === 'function'
+        ? repository.commitLiveMetadataCheckpoints.bind(repository)
+        : null;
+    if (originalBulk) {
+        repository.commitLiveMetadataCheckpoints = async checkpoints => {
+            bulkCalls += 1;
+            order.push('batch-checkpoint-start');
+            const receipt = await originalBulk(checkpoints);
+            const durable = receipt.durable.then(() => { order.push('batch-checkpoint-durable'); });
+            return { ...receipt, durable };
+        };
+    }
+    const removeCalls = [];
+    const originalRemove = mock.tabs.remove;
+    mock.tabs.remove = async ids => {
+        const idList = Array.isArray(ids) ? ids : [ids];
+        removeCalls.push([...idList]);
+        order.push('tabs.remove');
+        return originalRemove.call(mock.tabs, ids);
+    };
+    const result = await liveTabSync.unmountLogicalIds(logicalIds);
+    assert.equal(bulkCalls, 1, 'bulk checkpoint writer must be used once for all logical tabs');
+    assert.equal(singleCalls, 0, 'per-tab checkpoints must not serialize the switch');
+    assert.equal(removeCalls.length, 1, 'all source native tabs must close in one chrome.tabs.remove call');
+    assert.deepEqual([...removeCalls[0]].sort((a, b) => a - b), tabs.map(tab => tab.id).sort((a, b) => a - b));
+    assert.ok(order.indexOf('batch-checkpoint-durable') >= 0);
+    assert.ok(order.indexOf('batch-checkpoint-durable') < order.indexOf('tabs.remove'), `expected durable checkpoint before remove, got ${order.join(' -> ')}`);
+    assert.deepEqual([...result.unmountedIds].sort(), [...logicalIds].sort());
+    assert.deepEqual(result.failedIds, []);
+    assert.equal((await harness.readLiveLinks()).length, 0);
+    assert.equal((await harness.readNodes()).length, 3, 'logical records remain after batched unmount');
+});
+
 // ---------------------------------------------------------------------------
 // Review finding I3: strict unmount checkpoint, unmountPending, startup clearing
 // ---------------------------------------------------------------------------

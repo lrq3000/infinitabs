@@ -2151,3 +2151,59 @@ test('attachLive preserves existing unmountPending across refresh and racing che
     await optAttach.materialized;
     assert.equal((await driver.read('liveLinks', 731)).unmountPending, true);
 });
+
+test('commitLiveMetadataCheckpoints batches multiple logical tabs into one strict journal transaction and updates every node/link after materialization', async () => {
+    const { repo, driver, pipeline } = await createHarness({ createUuid: createUuidFactory('batch-checkpoint') });
+    const session = await createSessionAndFlush(repo, 'BatchCheckpoint');
+    const tabA = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://before-a.test/', title: 'Before A' });
+    const tabB = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://before-b.test/', title: 'Before B' });
+    await Promise.all([tabA.materialized, tabB.materialized]);
+    await flush(repo);
+    const attachA = await repo.attachLive({ id: 720, windowId: 1, groupId: -1, url: 'https://before-a.test/', title: 'Before A', index: 0 }, tabA.value.logicalId);
+    const attachB = await repo.attachLive({ id: 721, windowId: 1, groupId: -1, url: 'https://before-b.test/', title: 'Before B', index: 1 }, tabB.value.logicalId);
+    await Promise.all([attachA.materialized, attachB.materialized]);
+    await flush(repo);
+    const calls = [];
+    const originalEnqueue = pipeline.enqueueWrites.bind(pipeline);
+    pipeline.enqueueWrites = (writes, options) => {
+        const receipt = originalEnqueue(writes, options);
+        calls.push({ writes, options, seq: receipt.seq });
+        return receipt;
+    };
+    const gate = armTransactionGate(driver, info => info.mode === 'readwrite'
+        && info.storeNames.includes('nodes') && info.storeNames.includes('liveLinks') && info.storeNames.includes('exportOutbox'));
+    const txStart = driver.transactionLog.length;
+    const receipt = await repo.commitLiveMetadataCheckpoints([
+        { links: [{ nativeTabId: 720, logicalId: tabA.value.logicalId }], url: 'https://after-a.test/', title: 'After A' },
+        { links: [{ nativeTabId: 721, logicalId: tabB.value.logicalId }], url: 'https://after-b.test/', title: 'After B' }
+    ]);
+    await receipt.durable;
+    await gate.entered;
+    assert.equal(calls.length, 1, 'all logical checkpoints must be submitted through one strict journal plan');
+    assert.equal(calls[0].options.strict, true);
+    assert.equal(Array.isArray(receipt.value), true);
+    const journalEntries = driver.transactionLog.slice(txStart).filter(info => info.storeNames.includes('opJournal')
+        && info.operations.some(operation => operation.store === 'opJournal' && operation.op === 'put'));
+    assert.equal(journalEntries.length, 1, 'one strict journal transaction covers the whole batch');
+    assert.equal(journalEntries[0].durability, 'strict');
+    assert.equal((await driver.read('nodes', tabA.value.logicalId)).url, 'https://before-a.test/', 'journal durable must not wait for materialization');
+    gate.release();
+    gate.clear();
+    await receipt.materialized;
+    for (const [tab, nodeId, url, title] of [[tabA, tabA.value.logicalId, 'https://after-a.test/', 'After A'], [tabB, tabB.value.logicalId, 'https://after-b.test/', 'After B']]) {
+        const node = await repo.getNode(nodeId);
+        assert.equal(node.url, url);
+        assert.equal(node.title, title);
+        assert.equal(node.revision, tab.value.revision + 1);
+        const outbox = await driver.read('exportOutbox', nodeId);
+        assert.equal(outbox.operation, 'upsert');
+        assert.equal(outbox.dirtyContent, true);
+    }
+    for (const nativeTabId of [720, 721]) {
+        const link = await driver.read('liveLinks', nativeTabId);
+        assert.equal(link.unmountPending, true);
+        assert.match(link.lastKnownUrl, /https:\/\/(?:after-a|after-b)\.test\//);
+    }
+    assert.equal((await driver.readAll('opJournal')).length, 0);
+    pipeline.enqueueWrites = originalEnqueue;
+});
