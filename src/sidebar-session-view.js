@@ -15,8 +15,9 @@ const DEFAULT_OVERSCAN = 20;
 const DEFAULT_ROW_HEIGHT = 32;
 const DEFAULT_SEARCH_DEBOUNCE_MS = 200;
 const DEFAULT_REFRESH_DELAY_MS = 20;
-// Group hydration is lazy: a single root-page operation may load at most two visible group pages.
-const MAX_GROUP_HYDRATION_FETCHES = 2;
+// Group hydration is lazy: a single root-page operation may load only the groups intersecting the
+// viewport plus overscan, upgrading to a larger bounded batch only when a deep scroll needs several groups.
+const MAX_GROUP_HYDRATION_FETCHES = 4;
 // Initial labels use a spacing of 2^20; it is used for constant-time deep rank estimates and as a fallback step.
 const FALLBACK_LABEL_STEP = 1048576;
 const MAX_SAFE_LABEL = Number.MAX_SAFE_INTEGER;
@@ -227,7 +228,10 @@ export class SidebarSessionView {
         this.refreshInFlight = false;
         this.refreshQueued = false;
         this.pageLoadsInFlight = new Map();
-        this.groupHydrationInFlight = new Set();
+        // Map<groupId, symbol>: generation-safe so a stale operation can never clear a newer hydration slot.
+        this.groupHydrationInFlight = new Map();
+        this.metaRefreshInFlight = false;
+        this.countsStale = false;
         this.staleContainers = new Set();
         this.pendingContainerRefreshes = new Map();
         this.initialAnchorLogicalId = null;
@@ -352,6 +356,11 @@ export class SidebarSessionView {
 
     toggleGroupCollapsed(groupLogicalId) {
         if (!groupLogicalId) return undefined;
+        if (!this.collapsedGroups.has(groupLogicalId) && this.#groupNeedsHydration(groupLogicalId)) {
+            // An expanded group whose bounded child page has not loaded yet hydrates on first interaction
+            // instead of collapsing into an apparently empty header.
+            return this.setGroupCollapsed(groupLogicalId, false);
+        }
         const nextCollapsed = !this.collapsedGroups.has(groupLogicalId);
         return this.setGroupCollapsed(groupLogicalId, nextCollapsed);
     }
@@ -361,9 +370,10 @@ export class SidebarSessionView {
         if (collapsed) this.collapsedGroups.add(groupLogicalId);
         else this.collapsedGroups.delete(groupLogicalId);
         if (!collapsed && this.#groupNeedsHydration(groupLogicalId)) {
-            // Expanding a previously lazily skipped group loads only that group's bounded first page.
+            // Expanding or first-clicking a lazily skipped group loads only that group's bounded page.
             return this.#loadGroupOnExpand(groupLogicalId);
         }
+        this.#pruneOrphanCache();
         this.#renderWindow({ force: true });
         return undefined;
     }
@@ -478,7 +488,8 @@ export class SidebarSessionView {
             fullRenders: 0,
             needsRefresh: false,
             authoritative: false,
-            searchNeedsRerun: false
+            searchNeedsRerun: false,
+            countsNeedReconcile: false
         };
         if (!message || typeof message !== 'object' || message.type !== 'LOGICAL_NODES_CHANGED') return summary;
         if (!this.sessionId) return summary;
@@ -493,11 +504,13 @@ export class SidebarSessionView {
         summary.authoritative = authoritative;
 
         // Session metadata arrives with active changes and renames; merge only compact fields.
+        let reconciledCounts = false;
         if (message.sessionMeta && typeof message.sessionMeta === 'object') {
             const nextMeta = { ...this.meta };
             if (typeof message.sessionMeta.name === 'string') nextMeta.name = message.sessionMeta.name;
             if (message.sessionMeta.lastActiveLogicalId !== undefined) nextMeta.lastActiveLogicalId = message.sessionMeta.lastActiveLogicalId;
             if (Number.isSafeInteger(message.sessionMeta.logicalTabCount)) nextMeta.logicalTabCount = message.sessionMeta.logicalTabCount;
+            if (Number.isSafeInteger(message.sessionMeta.rootItemCount)) nextMeta.rootItemCount = message.sessionMeta.rootItemCount;
             if (nextMeta.name !== this.meta.name) summary.metaChanged = true;
             this.meta = nextMeta;
             summary.sessionMeta = { ...nextMeta };
@@ -515,6 +528,14 @@ export class SidebarSessionView {
         }
         for (const live of Array.isArray(message.liveChanges) ? message.liveChanges : []) {
             this.#applyLiveChange(live, summary, { authoritative });
+        }
+        if (summary.countsNeedReconcile) this.countsStale = true;
+        // Real bridge envelopes deliver session counts in a separate session-meta delta (or via GET_SESSION_META),
+        // never folded into the deletion entry; reconcile the bounded virtual total whenever authoritative counts arrive.
+        if (message.sessionMeta && typeof message.sessionMeta === 'object') {
+            reconciledCounts = this.#reconcileSessionCounts(message.sessionMeta);
+        } else if (summary.countsNeedReconcile) {
+            this.#scheduleAuthoritativeMetaRefresh();
         }
 
         if (typeof message.activeLogicalId === 'string' && message.activeLogicalId.length > 0) {
@@ -555,11 +576,76 @@ export class SidebarSessionView {
         if (summary.searchNeedsRerun) this.#scheduleActiveSearchRerun();
 
         if (summary.needsRefresh) this.#scheduleViewportRefresh();
+        if (reconciledCounts) this.#syncWindowMetrics();
         if (summary.patchedRows > 0 || summary.insertedRows > 0 || summary.movedRows > 0 || summary.deletedRows > 0
             || summary.movedRows > 0 || summary.fullRenders > 0) {
             this.#trimCaches();
         }
         return summary;
+    }
+
+    /**
+     * Reconciles bounded virtual totals from authoritative session counts (GET_SESSION_META or a session-meta delta).
+     * Root-only sessions derive their total directly from logicalTabCount; mixed group sessions use rootItemCount or
+     * schedule one bounded GET_SESSION_META query instead of scanning containers.
+     */
+    #reconcileSessionCounts(metaLike) {
+        if (!metaLike || typeof metaLike !== 'object' || !this.meta) return false;
+        let changed = false;
+        const root = this.containers.get(this.rootContainerId);
+        if (Number.isSafeInteger(metaLike.logicalTabCount)) {
+            if (this.meta.logicalTabCount !== metaLike.logicalTabCount) changed = true;
+            this.meta = { ...this.meta, logicalTabCount: metaLike.logicalTabCount };
+        }
+        if (Number.isSafeInteger(metaLike.rootItemCount)) {
+            if (this.meta.rootItemCount !== metaLike.rootItemCount) changed = true;
+            this.meta = { ...this.meta, rootItemCount: metaLike.rootItemCount };
+        }
+        if (root && root.loaded) {
+            const rootHasOnlyTabs = root.items.every(item => item?.kind === 'tab');
+            let nextCount = root.childCount;
+            if (Number.isSafeInteger(metaLike.rootItemCount)) {
+                nextCount = Math.max(root.items.length, metaLike.rootItemCount);
+            } else if (rootHasOnlyTabs && Number.isSafeInteger(metaLike.logicalTabCount)) {
+                nextCount = Math.max(root.items.length, metaLike.logicalTabCount);
+            } else if (!rootHasOnlyTabs && this.countsStale) {
+                // Mixed root (tabs + groups): logicalTabCount is not the root item count; ask the bounded
+                // GET_SESSION_META query for rootItemCount instead of guessing or scanning N nodes.
+                this.#scheduleAuthoritativeMetaRefresh();
+            }
+            if (Number.isSafeInteger(nextCount) && root.childCount !== nextCount) {
+                root.childCount = nextCount;
+                changed = true;
+            }
+            if (Number.isSafeInteger(metaLike.rootItemCount) && root.childCount === metaLike.rootItemCount) {
+                this.countsStale = false;
+            } else if (rootHasOnlyTabs && Number.isSafeInteger(metaLike.logicalTabCount)) {
+                this.countsStale = false;
+            }
+        }
+        return changed;
+    }
+
+    /** One bounded GET_SESSION_META refresh to repair virtual totals after an unknown offscreen deletion. */
+    #scheduleAuthoritativeMetaRefresh() {
+        if (this.metaRefreshInFlight || this.windowId === null || this.windowId === undefined || !this.sessionId) return;
+        const token = this.#captureOperation();
+        this.metaRefreshInFlight = true;
+        void (async () => {
+            try {
+                const meta = await this.sendMessage({ type: 'GET_SESSION_META', windowId: this.windowId });
+                if (!this.#isOperationCurrent(token) || !meta || meta.sessionId !== this.sessionId) return;
+                if (Number.isSafeInteger(meta.rootItemCount) && this.meta.rootItemCount !== meta.rootItemCount) {
+                    this.meta = { ...this.meta, rootItemCount: meta.rootItemCount, logicalTabCount: Number.isSafeInteger(meta.logicalTabCount) ? meta.logicalTabCount : this.meta.logicalTabCount };
+                }
+                if (this.#reconcileSessionCounts(meta)) this.#syncWindowMetrics();
+            } catch (error) {
+                // Metadata refresh is best-effort; keep the bounded estimate until the next delta.
+                this.onError?.(error);
+            } finally {
+                this.metaRefreshInFlight = false;
+            }
+        })();
     }
 
     /** Single revision gate shared by upsert, move, delete and live-change handling. */
@@ -623,13 +709,30 @@ export class SidebarSessionView {
         return null;
     }
 
+    /** True when an authoritative/upstream node fits inside a bounded loaded container window without a scan. */
+    #fitsLoadedContainerWindow(container, node) {
+        if (!container || !container.loaded) return false;
+        const items = container.items;
+        const label = Number.isSafeInteger(node.label) ? node.label : null;
+        if (items.length === 0) return container.childCount === 0 || label !== null;
+        const firstLabel = items[0].label;
+        const lastLabel = items[items.length - 1].label;
+        const insideSpan = label !== null && Number.isSafeInteger(firstLabel) && Number.isSafeInteger(lastLabel)
+            && label >= firstLabel && label <= lastLabel;
+        const fitsAfterEnd = label !== null && Number.isSafeInteger(lastLabel) && label > lastLabel && !container.hasMoreAfter;
+        const fitsBeforeStart = label !== null && Number.isSafeInteger(firstLabel) && label < firstLabel && !container.hasMoreBefore;
+        return insideSpan || fitsAfterEnd || fitsBeforeStart;
+    }
+
     #applyUpsert(rawNode, summary, { authoritative = false } = {}) {
         const node = normalizeNode(rawNode);
         if (!node) return;
         const logicalId = node.logicalId;
-        const cached = this.rowsByLogicalId.get(logicalId);
-        const currentItem = cached ? null : this.#findCachedContainerItem(logicalId);
-        const known = cached ?? currentItem?.node ?? null;
+        const cached = this.rowsByLogicalId.get(logicalId) ?? null;
+        const currentItem = this.#findCachedContainerItem(logicalId);
+        const searchIndex = this.searchState.results.findIndex(item => item.logicalId === logicalId);
+        const searchNode = searchIndex !== -1 ? this.searchState.results[searchIndex] : null;
+        const known = cached ?? currentItem?.node ?? searchNode ?? null;
         const knownRevision = Number.isSafeInteger(known?.revision) ? known.revision : -1;
         const incomingRevision = Number.isSafeInteger(node.revision) ? node.revision : (knownRevision < 0 ? 0 : knownRevision);
         const deletedRevision = this.deletedRevisions.get(logicalId);
@@ -641,7 +744,6 @@ export class SidebarSessionView {
             ...node,
             liveTabIds: Array.isArray(node.liveTabIds) ? [...node.liveTabIds] : [...(known?.liveTabIds ?? [])]
         };
-        const searchIndex = this.searchState.results.findIndex(item => item.logicalId === logicalId);
         if (this.searchState.active && this.searchState.query && (searchIndex !== -1 || nodeMatchesQuery(merged, this.searchState.query))) {
             const stillMatches = nodeMatchesQuery(merged, this.searchState.query)
                 && (!this.liveOnly || (merged.liveTabIds?.length ?? 0) > 0);
@@ -657,48 +759,60 @@ export class SidebarSessionView {
             summary.searchNeedsRerun = true;
             if (this.#isLogicalIdRendered(logicalId)) summary.patchedRows += this.#patchRenderedRowIfPresent(logicalId);
         }
-        const container = this.containers.get(merged.containerId);
-        const existingItemIndex = container ? container.items.findIndex(item => item.logicalId === logicalId) : -1;
-        const wasLoaded = Boolean(known) || existingItemIndex >= 0;
+        const targetContainer = merged.containerId ? this.containers.get(merged.containerId) ?? null : null;
+        const loadedTarget = targetContainer && targetContainer.loaded ? targetContainer : null;
 
-        if (wasLoaded && existingItemIndex >= 0) {
-            const previous = container.items[existingItemIndex];
-            const positionChanged = previous.containerId !== merged.containerId
-                || previous.label !== merged.label
-                || previous.kind !== merged.kind;
-            if (!positionChanged) {
-                container.items[existingItemIndex] = merged;
+        if (currentItem) {
+            const oldContainer = currentItem.container;
+            if (oldContainer === loadedTarget) {
+                const previous = currentItem.node;
+                const kindChanged = previous.kind !== merged.kind;
+                const labelChanged = previous.label !== merged.label;
+                if (!kindChanged && !labelChanged) {
+                    // Same position, same container: a metadata/relabel upsert must not alter any child counters.
+                    oldContainer.items[currentItem.index] = merged;
+                    this.#cacheNode(merged);
+                    summary.patchedRows += this.#patchRenderedRowIfPresent(logicalId);
+                    return;
+                }
+                if (kindChanged && oldContainer.containerId !== this.rootContainerId) {
+                    const previousTabs = previous.kind === 'tab' ? 1 : (Number.isSafeInteger(previous.logicalTabCount) ? previous.logicalTabCount : 0);
+                    const nextTabs = merged.kind === 'tab' ? 1 : (Number.isSafeInteger(merged.logicalTabCount) ? merged.logicalTabCount : 0);
+                    this.#adjustGroupNodeCounters(oldContainer.containerId, { tabDelta: nextTabs - previousTabs });
+                }
+                // Same-container relabel/reorder keeps the true child counts unchanged.
+                oldContainer.items.splice(currentItem.index, 1);
                 this.#cacheNode(merged);
-                summary.patchedRows += this.#patchRenderedRowIfPresent(logicalId);
+                this.#insertNodeIntoLoadedContainer(merged, oldContainer, { anchorLogicalId: null, relation: null });
+                this.#applyRenderedStructuralChange({ affectedLogicalIds: new Set([logicalId]), summary });
                 return;
             }
-            // Authoritative rollback can move a node back to an older container/label without an explicit moved entry.
-            if (currentItem && currentItem.container !== container) {
-                currentItem.container.items.splice(currentItem.index, 1);
-                this.#accountContainerRemoval(currentItem.container, currentItem.node);
-            } else {
-                container.items.splice(existingItemIndex, 1);
+            // Cross-container correction/rollback: move the cached row between loaded containers and update each
+            // container/owning group counter exactly once (never double-decrement or double-increment).
+            oldContainer.items.splice(currentItem.index, 1);
+            this.#accountContainerRemoval(oldContainer, currentItem.node);
+            if (loadedTarget) {
+                this.#cacheNode(merged);
+                this.#insertNodeIntoLoadedContainer(merged, loadedTarget, { anchorLogicalId: null, relation: null });
+                this.#accountContainerInsertion(loadedTarget, merged);
+                this.#applyRenderedStructuralChange({ affectedLogicalIds: new Set([logicalId]), summary });
+                return;
             }
             this.#cacheNode(merged);
-            this.#insertNodeIntoLoadedContainer(merged, container, { anchorLogicalId: null, relation: null });
-            if (!currentItem || currentItem.container !== container) this.#accountContainerInsertion(container, merged);
+            if (targetContainer) targetContainer.stale = true;
+            this.staleContainers.add(merged.containerId ?? this.rootContainerId);
             this.#applyRenderedStructuralChange({ affectedLogicalIds: new Set([logicalId]), summary });
+            summary.needsRefresh = true;
             return;
         }
 
-        if (wasLoaded && known) {
-            // Node's previous container is not loaded anymore (or was replaced). If the authoritative target container
-            // is loaded, restore/reposition there; otherwise just refresh row data in cache.
-            if (currentItem && currentItem.container !== container) {
-                currentItem.container.items.splice(currentItem.index, 1);
-                this.#accountContainerRemoval(currentItem.container, currentItem.node);
-                if (container && container.loaded) {
-                    this.#cacheNode(merged);
-                    this.#insertNodeIntoLoadedContainer(merged, container, { anchorLogicalId: null, relation: null });
-                    this.#accountContainerInsertion(container, merged);
-                    this.#applyRenderedStructuralChange({ affectedLogicalIds: new Set([logicalId]), summary });
-                    return;
-                }
+        if (known) {
+            if (loadedTarget && this.#fitsLoadedContainerWindow(loadedTarget, merged)) {
+                this.#cacheNode(merged);
+                this.#insertNodeIntoLoadedContainer(merged, loadedTarget, { anchorLogicalId: null, relation: null });
+                this.#accountContainerInsertion(loadedTarget, merged);
+                this.#applyRenderedStructuralChange({ affectedLogicalIds: new Set([logicalId]), summary });
+                return;
             }
             this.#cacheNode(merged);
             summary.patchedRows += this.#patchRenderedRowIfPresent(logicalId);
@@ -706,35 +820,25 @@ export class SidebarSessionView {
         }
 
         // Unknown node: insert only when it falls inside a loaded container window; otherwise mark stale.
-        if (container && container.loaded) {
-            const items = container.items;
-            const firstLabel = items.length ? items[0].label : null;
-            const lastLabel = items.length ? items[items.length - 1].label : null;
-            const label = Number.isSafeInteger(merged.label) ? merged.label : null;
-            const insideSpan = label !== null && firstLabel !== null && label >= firstLabel && label <= lastLabel;
-            const fitsAfterEnd = label !== null && lastLabel !== null && label > lastLabel && !container.hasMoreAfter;
-            const fitsBeforeStart = label !== null && firstLabel !== null && label < firstLabel && !container.hasMoreBefore;
-            const fitsEmptyContainer = items.length === 0 && container.childCount === 0;
-            if (insideSpan || fitsAfterEnd || fitsBeforeStart || fitsEmptyContainer) {
-                const previousCount = this.#flattenRootRows().length;
-                this.#insertNodeIntoLoadedContainer(merged, container, { anchorLogicalId: null, relation: null });
-                this.#cacheNode(merged);
-                // New node increments the real container total and owning group node counters; trimming never does.
-                this.#accountContainerInsertion(container, merged);
-                this.#applyRenderedStructuralChange({ affectedLogicalIds: new Set([logicalId]), summary });
-                if (previousCount === 0 && this.lastRenderedRows.length === 0) {
-                    this.#renderWindow({ force: true });
-                    summary.fullRenders += 1;
-                }
-                return;
+        if (loadedTarget && this.#fitsLoadedContainerWindow(loadedTarget, merged)) {
+            const previousCount = this.#flattenRootRows().length;
+            this.#insertNodeIntoLoadedContainer(merged, loadedTarget, { anchorLogicalId: null, relation: null });
+            this.#cacheNode(merged);
+            // New node increments the real container total and owning group node counters; trimming never does.
+            this.#accountContainerInsertion(loadedTarget, merged);
+            this.#applyRenderedStructuralChange({ affectedLogicalIds: new Set([logicalId]), summary });
+            if (previousCount === 0 && this.lastRenderedRows.length === 0) {
+                this.#renderWindow({ force: true });
+                summary.fullRenders += 1;
             }
+            return;
         }
         // Offscreen or unknown container: never cache N items; mark stale and refresh the viewport once.
-        if (container) container.stale = true;
+        if (targetContainer) targetContainer.stale = true;
         this.staleContainers.add(merged.containerId);
-        if (container && container.loaded) {
+        if (loadedTarget) {
             // Adjust bounded container/group counts so the scrollbar estimate reflects an offscreen insertion.
-            this.#accountContainerInsertion(container, merged);
+            this.#accountContainerInsertion(loadedTarget, merged);
         }
         summary.needsRefresh = true;
     }
@@ -928,8 +1032,8 @@ export class SidebarSessionView {
     #applyDelete(deleted, summary, { authoritative = false } = {}) {
         if (!deleted || typeof deleted.logicalId !== 'string') return;
         const logicalId = deleted.logicalId;
-        const cached = this.rowsByLogicalId.get(logicalId);
-        const currentItem = cached ? null : this.#findCachedContainerItem(logicalId);
+        const cached = this.rowsByLogicalId.get(logicalId) ?? null;
+        const currentItem = this.#findCachedContainerItem(logicalId);
         const known = cached ?? currentItem?.node ?? null;
         const knownRevision = Number.isSafeInteger(known?.revision) ? known.revision : -1;
         const incomingRevision = Number.isSafeInteger(deleted.revision) ? deleted.revision : knownRevision;
@@ -960,14 +1064,10 @@ export class SidebarSessionView {
             this.#removeNodeFromContainersWithoutCounters(logicalId);
             if (parentContainer) {
                 this.#accountContainerRemoval(parentContainer, known);
-            } else {
-                // Unknown offscreen deletion: when the root holds only tabs and session metadata reports the new
-                // logical tab count, keep the bounded scrollbar estimate coherent without loading the deleted row.
-                const root = this.containers.get(this.rootContainerId);
-                const rootHasOnlyTabs = root && root.items.every(item => item?.kind === 'tab');
-                if (rootHasOnlyTabs && Number.isSafeInteger(this.meta?.logicalTabCount)) {
-                    root.childCount = this.meta.logicalTabCount;
-                }
+            } else if (!known) {
+                // Unknown offscreen deletion: do not scan the session; mark the counts stale so the next
+                // authoritative session-meta / GET_SESSION_META reply reconciles the virtual scrollbar height.
+                summary.countsNeedReconcile = true;
             }
         }
         if (known?.kind === 'group') {
@@ -1087,6 +1187,7 @@ export class SidebarSessionView {
             hasMoreBefore: page.hasMoreBefore,
             hasMoreAfter: page.hasMoreAfter,
             childCount: page.childCount,
+            startOffset: 0,
             loaded: true,
             stale: false
         };
@@ -1136,187 +1237,320 @@ export class SidebarSessionView {
         return insertIndex;
     }
 
-    /** True when a group has no loaded container page or a stale/placeholder container that needs a bounded fetch. */
+    /** True when a group has no loaded page, a stale page, or was emptied by trimming and needs a bounded fetch. */
     #groupNeedsHydration(groupLogicalId) {
         const node = this.rowsByLogicalId.get(groupLogicalId);
         if (!node || node.kind !== 'group') return false;
         if (this.collapsedGroups.has(groupLogicalId)) return false;
         if (this.groupHydrationInFlight.has(groupLogicalId)) return false;
+        const declared = Number.isSafeInteger(node.childCount) ? node.childCount : 0;
+        if (declared <= 0) return false;
         const container = this.containers.get(groupLogicalId);
         if (!container || container.stale) return true;
+        if (container.items.length === 0 && !container.hasMoreBefore && !container.hasMoreAfter) return true;
         return false;
     }
 
-    /** Loads one group's first/last bounded page on explicit expansion without multi-group fan-out. */
+    /**
+     * Loads one bounded group page around a child offset. Top/expanded pages use direction next; deep rows use
+     * a bounded afterLabel estimate or the container end page, never scanning from rank 0 or loading unbounded rows.
+     */
+    async #fetchGroupPage(token, groupNode, { offset = 0, continuation = null } = {}) {
+        const groupId = groupNode.logicalId;
+        const declared = Number.isSafeInteger(groupNode.childCount) ? Math.max(0, groupNode.childCount) : 0;
+        const limit = this.#effectivePageLimit();
+        const request = { type: 'GET_CONTAINER_PAGE', sessionId: token.sessionId, containerId: groupId, limit };
+        if (continuation && continuation.items?.length > 0) {
+            const lastItem = continuation.items[continuation.items.length - 1];
+            request.direction = 'next';
+            if (Number.isSafeInteger(lastItem?.label)) request.afterLabel = lastItem.label;
+        } else if (offset > 0) {
+            if (declared > 0 && offset >= Math.max(0, declared - limit)) {
+                request.direction = 'prev';
+            } else {
+                request.direction = 'next';
+                request.afterLabel = Math.max(0, Math.round((offset + 1) * FALLBACK_LABEL_STEP) - 1);
+            }
+        } else {
+            request.direction = 'next';
+        }
+        let page;
+        try {
+            page = await this.sendMessage(request);
+        } catch (error) {
+            this.onError?.(error);
+            console.warn('[SidebarSessionView] Group page load failed', groupId, error);
+            return null;
+        }
+        if (!this.#isOperationCurrent(token)) return null;
+        const normalized = normalizeContainerPage(page, groupId, declared);
+        let startOffset = 0;
+        if (continuation && continuation.items?.length > 0) {
+            startOffset = Number.isSafeInteger(continuation.startOffset) ? Math.max(0, continuation.startOffset) : 0;
+        } else if (request.direction === 'prev' || request.afterLabel !== undefined) {
+            const first = normalized.items[0];
+            startOffset = first && Number.isSafeInteger(first.label)
+                ? estimateAbsoluteRowFromLabel(first.label, declared)
+                : Math.max(0, offset);
+            if (declared > 0) startOffset = Math.min(startOffset, Math.max(0, declared - 1));
+        }
+        return { request, normalized, startOffset };
+    }
+
+    /** Loads one group's bounded page on explicit expansion/first click without multi-group fan-out. */
     async #loadGroupOnExpand(groupLogicalId) {
         const node = this.rowsByLogicalId.get(groupLogicalId);
         if (!node || node.kind !== 'group') return undefined;
-        const token = this.#captureOperation();
-        const childCount = Number.isSafeInteger(node.childCount) ? node.childCount : 0;
-        if (childCount === 0) {
-            if (!this.#isOperationCurrent(token)) return undefined;
-            this.containers.set(groupLogicalId, {
-                containerId: groupLogicalId,
-                items: [], hasMoreBefore: false, hasMoreAfter: false, childCount: 0, loaded: true, stale: false
-            });
+        const declared = Number.isSafeInteger(node.childCount) ? node.childCount : 0;
+        if (declared <= 0) {
             this.#renderWindow({ force: true });
             return undefined;
         }
         if (this.groupHydrationInFlight.has(groupLogicalId)) return undefined;
-        this.groupHydrationInFlight.add(groupLogicalId);
+        const token = this.#captureOperation();
+        const marker = Symbol('group-expand');
+        this.groupHydrationInFlight.set(groupLogicalId, marker);
         try {
-            const remaining = Math.max(0, this.maxCachedItems - this.rowsByLogicalId.size);
-            const limit = Math.max(1, Math.min(this.#effectivePageLimit(), remaining > 0 ? remaining + 1 : 1));
-            let page;
-            try {
-                page = await this.sendMessage({
-                    type: 'GET_CONTAINER_PAGE',
-                    sessionId: token.sessionId,
-                    containerId: groupLogicalId,
-                    direction: 'next',
-                    limit
-                });
-            } catch (error) {
-                this.onError?.(error);
-                console.warn('[SidebarSessionView] Group expand page load failed', groupLogicalId, error);
-                return undefined;
-            }
-            if (!this.#isOperationCurrent(token)) return undefined;
-            const normalized = normalizeContainerPage(page, groupLogicalId, childCount);
-            const container = this.#createContainerWindow(normalized);
+            const result = await this.#fetchGroupPage(token, node, { offset: 0 });
+            if (!result || !this.#isOperationCurrent(token)) return undefined;
+            const container = this.#createContainerWindow(result.normalized);
+            container.startOffset = result.startOffset;
             this.containers.set(groupLogicalId, container);
-            this.#cachePageItems(normalized.items);
-            this.#trimCaches();
+            this.#cachePageItems(result.normalized.items);
+            this.#pruneOrphanCache();
             this.#renderWindow({ force: true });
+            this.#trimCaches();
             return undefined;
         } finally {
-            this.groupHydrationInFlight.delete(groupLogicalId);
+            if (this.groupHydrationInFlight.get(groupLogicalId) === marker) this.groupHydrationInFlight.delete(groupLogicalId);
         }
     }
 
-    /**
-     * Hydrates only as many visible group pages as the configured row-cache budget allows.
-     * It stops at a small per-operation fetch budget and never eagerly pipelines every group child page.
-     */
-    async #hydrateGroupsBounded(token, { maxFetches = MAX_GROUP_HYDRATION_FETCHES } = {}) {
-        if (!this.#isOperationCurrent(token)) return 0;
-        const root = this.containers.get(token.rootContainerId);
-        if (!root) return 0;
-        let fetches = 0;
-        let queue = this.#visibleRenderableItems().filter(item => item?.kind === 'group');
-        let depth = 0;
-        // Also consider nested groups already present in hydrated containers after each page arrives.
-        while (queue.length > 0 && fetches < maxFetches && depth < 12) {
-            depth += 1;
-            const nextQueue = [];
-            for (const item of queue) {
-                if (!this.#isOperationCurrent(token)) return fetches;
-                if (fetches >= maxFetches) break;
-                if (!item || item.kind !== 'group') continue;
-                if (this.collapsedGroups.has(item.logicalId)) continue;
-                if (this.containers.has(item.logicalId)) continue;
-                if (this.groupHydrationInFlight.has(item.logicalId)) continue;
-                if (this.rowsByLogicalId.size >= this.maxCachedItems) break;
-                this.groupHydrationInFlight.add(item.logicalId);
-                try {
-                    const childCount = Number.isSafeInteger(item.childCount) ? item.childCount : 0;
-                    if (childCount === 0) {
-                        this.containers.set(item.logicalId, {
-                            containerId: item.logicalId,
-                            items: [],
-                            hasMoreBefore: false,
-                            hasMoreAfter: false,
-                            childCount: 0,
-                            loaded: true,
-                            stale: false
-                        });
-                        continue;
-                    }
-                    const remaining = Math.max(1, this.maxCachedItems - this.rowsByLogicalId.size);
-                    const limit = Math.max(1, Math.min(this.#effectivePageLimit(), remaining));
-                    let page;
-                    try {
-                        page = await this.sendMessage({
-                            type: 'GET_CONTAINER_PAGE',
-                            sessionId: token.sessionId,
-                            containerId: item.logicalId,
-                            direction: 'next',
-                            limit
-                        });
-                    } catch (error) {
-                        this.onError?.(error);
-                        console.warn('[SidebarSessionView] Group page load failed', item.logicalId, error);
-                        continue;
-                    }
-                    if (!this.#isOperationCurrent(token)) return fetches;
-                    fetches += 1;
-                    const normalized = normalizeContainerPage(page, item.logicalId, childCount);
-                    this.containers.set(item.logicalId, this.#createContainerWindow(normalized));
-                    this.#cachePageItems(normalized.items);
-                    this.#trimCaches();
-                    for (const child of normalized.items) {
-                        if (child.kind === 'group') nextQueue.push(child);
-                    }
-                    if (this.rowsByLogicalId.size >= this.maxCachedItems) break;
-                } finally {
-                    this.groupHydrationInFlight.delete(item.logicalId);
+    /** Approximate number of flattened descendant rows under one group node (expanded groups only). */
+    #groupVirtualDescendantCount(groupNode) {
+        if (!groupNode || groupNode.kind !== 'group') return 0;
+        if (this.collapsedGroups.has(groupNode.logicalId)) return 0;
+        const declared = Number.isSafeInteger(groupNode.childCount) ? Math.max(0, groupNode.childCount) : 0;
+        const container = this.containers.get(groupNode.logicalId);
+        if (!container) return declared;
+        const offset = Number.isSafeInteger(container.startOffset) ? Math.max(0, container.startOffset) : 0;
+        let loadedSpan = 0;
+        for (const item of container.items) {
+            if (!item) continue;
+            loadedSpan += 1;
+            if (item.kind === 'group') loadedSpan += this.#groupVirtualDescendantCount(item);
+        }
+        if (!container.hasMoreAfter && offset === 0) {
+            // Fully loaded direct children (nested groups already include their own virtual descendants).
+            return Math.max(Number.isSafeInteger(container.childCount) ? container.childCount : 0, declared, loadedSpan);
+        }
+        const totalDeclared = Number.isSafeInteger(container.childCount)
+            ? Math.max(container.childCount, declared)
+            : declared;
+        const remaining = container.hasMoreAfter ? Math.max(0, totalDeclared - offset - container.items.length) : 0;
+        return Math.max(declared, offset + loadedSpan + remaining);
+    }
+
+    /** Viewport-relative virtual row range including overscan, used to prioritize lazy group hydration. */
+    #viewportHydrationRange() {
+        const viewport = this.#getViewport();
+        const scrollTop = Math.max(0, Number(viewport.scrollTop) || 0);
+        const height = Math.max(0, Number(viewport.height) || 0);
+        const contentTop = Math.max(0, scrollTop - this.listPaddingTop);
+        const firstVisible = Math.floor(contentTop / this.rowHeight);
+        const lastVisible = Math.max(firstVisible, Math.ceil((contentTop + height) / this.rowHeight) - 1);
+        return {
+            firstVisible,
+            lastVisible,
+            rangeStart: Math.max(0, firstVisible - this.overscan),
+            rangeEnd: lastVisible + this.overscan
+        };
+    }
+
+    /** Collects expanded groups whose child span intersects the virtual row range, recursively for loaded nested groups. */
+    #collectGroupIntersections(rangeStart, rangeEnd) {
+        const root = this.containers.get(this.rootContainerId);
+        const pending = [];
+        if (!root || !root.loaded) return pending;
+        const visitGroup = (groupNode, headerRow) => {
+            if (!groupNode || groupNode.kind !== 'group') return;
+            if (this.collapsedGroups.has(groupNode.logicalId)) return;
+            const declared = Number.isSafeInteger(groupNode.childCount) ? Math.max(0, groupNode.childCount) : 0;
+            if (declared <= 0) return;
+            const span = this.#groupVirtualDescendantCount(groupNode);
+            if (span <= 0) return;
+            const childStart = headerRow + 1;
+            const childEnd = childStart + span - 1;
+            if (childEnd < rangeStart || childStart > rangeEnd) return;
+            const container = this.containers.get(groupNode.logicalId);
+            if (!container || container.stale || (container.items.length === 0 && !container.hasMoreBefore && !container.hasMoreAfter)) {
+                pending.push({
+                    groupNode,
+                    headerRow,
+                    childStart,
+                    childEnd,
+                    offset: Math.max(0, Math.min(Math.max(0, declared - 1), rangeStart - childStart))
+                });
+                return;
+            }
+            const startOffset = Number.isSafeInteger(container.startOffset) ? Math.max(0, container.startOffset) : 0;
+            let current = childStart + startOffset;
+            for (const item of container.items) {
+                if (!item) continue;
+                if (item.kind === 'group') {
+                    const itemSpan = this.#groupVirtualDescendantCount(item);
+                    visitGroup(item, current);
+                    current += 1 + itemSpan;
+                } else {
+                    current += 1;
                 }
             }
-            queue = nextQueue;
+            const loadedStart = childStart + startOffset;
+            const loadedEnd = Math.max(loadedStart - 1, current - 1);
+            if (rangeEnd > loadedEnd && container.hasMoreAfter) {
+                pending.push({
+                    groupNode,
+                    headerRow,
+                    childStart,
+                    childEnd,
+                    container,
+                    continuation: true,
+                    offset: Math.max(0, Math.min(Math.max(0, declared - 1), Math.max(0, rangeStart - childStart)))
+                });
+            } else if (rangeStart < loadedStart && container.hasMoreBefore) {
+                pending.push({
+                    groupNode,
+                    headerRow,
+                    childStart,
+                    childEnd,
+                    container,
+                    continuation: false,
+                    before: true,
+                    offset: Math.max(0, Math.min(Math.max(0, declared - 1), Math.max(0, rangeStart - childStart)))
+                });
+            }
+        };
+        let current = this.rootWindowStartRow;
+        for (const item of root.items) {
+            if (!item) continue;
+            if (item.kind === 'group') {
+                const span = this.#groupVirtualDescendantCount(item);
+                visitGroup(item, current);
+                current += 1 + span;
+            } else {
+                current += 1;
+            }
+        }
+        return pending;
+    }
+
+    /**
+     * Hydrates only groups intersecting the viewport+overscan range (bounded by maxFetches and the row cache)
+     * and never eagerly pipelines every group child page in the session.
+     */
+    async #hydrateGroupsBounded(token, { maxFetches = MAX_GROUP_HYDRATION_FETCHES, rangeStart = null, rangeEnd = null } = {}) {
+        if (!this.#isOperationCurrent(token)) return 0;
+        if (rangeStart === null || rangeEnd === null) {
+            const range = this.#viewportHydrationRange();
+            rangeStart = range.rangeStart;
+            rangeEnd = range.rangeEnd;
+        }
+        let fetches = 0;
+        const failedGroups = new Set();
+        while (this.#isOperationCurrent(token) && fetches < maxFetches) {
+            const pending = this.#collectGroupIntersections(rangeStart, rangeEnd)
+                .filter(entry => !this.groupHydrationInFlight.has(entry.groupNode.logicalId)
+                    && !failedGroups.has(entry.groupNode.logicalId));
+            if (pending.length === 0) break;
+            const next = pending[0];
+            const groupId = next.groupNode.logicalId;
+            const marker = Symbol('group-hydrate');
+            this.groupHydrationInFlight.set(groupId, marker);
+            try {
+                const result = await this.#fetchGroupPage(token, next.groupNode, {
+                    offset: next.offset,
+                    continuation: next.continuation ? next.container : null
+                });
+                if (!result || !this.#isOperationCurrent(token)) {
+                    if (!result) failedGroups.add(groupId);
+                    if (!this.#isOperationCurrent(token)) return fetches;
+                    continue;
+                }
+                fetches += 1;
+                if (next.continuation && next.container) {
+                    const existingIds = new Set(next.container.items.map(item => item.logicalId));
+                    const fresh = result.normalized.items.filter(item => !existingIds.has(item.logicalId));
+                    next.container.items.push(...fresh);
+                    next.container.hasMoreAfter = result.normalized.hasMoreAfter;
+                    next.container.hasMoreBefore = next.container.hasMoreBefore || result.normalized.hasMoreBefore;
+                    if (Number.isSafeInteger(result.normalized.childCount)) {
+                        next.container.childCount = Math.max(next.container.childCount, result.normalized.childCount);
+                    }
+                    next.container.stale = false;
+                    this.#cachePageItems(fresh);
+                    if (fresh.length === 0) failedGroups.add(groupId);
+                } else {
+                    const container = this.#createContainerWindow(result.normalized);
+                    container.startOffset = result.startOffset;
+                    this.containers.set(groupId, container);
+                    this.#cachePageItems(result.normalized.items);
+                }
+            } finally {
+                if (this.groupHydrationInFlight.get(groupId) === marker) this.groupHydrationInFlight.delete(groupId);
+            }
         }
         return fetches;
     }
 
-    /** Items inside the current bounded viewport window (visible + overscan) used to prioritize group hydration. */
-    #visibleRenderableItems() {
-        const viewport = this.#getViewport();
-        const scrollTop = Math.max(0, Number(viewport.scrollTop) || 0);
-        const height = Math.max(0, Number(viewport.height) || 0);
-        const firstVisible = Math.max(0, Math.floor(scrollTop / this.rowHeight));
-        const lastVisible = Math.max(firstVisible, Math.ceil((scrollTop + height) / this.rowHeight) - 1);
-        const root = this.containers.get(this.rootContainerId);
-        if (!root) return [];
-        const items = [];
-        let absoluteRow = this.rootWindowStartRow;
-        const visit = (containerId, depth) => {
-            const container = this.containers.get(containerId);
-            if (!container) return;
-            for (const item of container.items) {
-                if (!item) continue;
-                if (absoluteRow >= firstVisible - this.overscan && absoluteRow <= lastVisible + this.overscan) {
-                    items.push(item);
-                }
-                absoluteRow += 1;
-                if (item.kind === 'group' && !this.collapsedGroups.has(item.logicalId)) {
-                    const childContainer = this.containers.get(item.logicalId);
-                    if (childContainer) {
-                        const before = absoluteRow;
-                        visit(item.logicalId, depth + 1);
-                        absoluteRow = before + childContainer.items.length;
-                    }
-                }
-            }
-        };
-        visit(this.rootContainerId, 0);
-        return items;
-    }
-
     // --- Flattened loaded rows ---
 
-    #flattenContainer(containerId, { depth = 0, inheritedColor = null, out = [] } = {}) {
+    /**
+     * Flattens the loaded bounded containers into virtual-row descriptors. Unhydrated expanded groups still
+     * advance the virtual row cursor by their declared child count (their headers remain at their true virtual
+     * positions) so scrolling/render coordinates stay aligned while only visible groups are hydrated.
+     */
+    #flattenContainer(containerId, { depth = 0, inheritedColor = null, out = [], startRow = null } = {}) {
         const container = this.containers.get(containerId);
         if (!container) return out;
+        const isRoot = containerId === this.rootContainerId;
+        let absoluteRow = Number.isSafeInteger(startRow) ? startRow : (isRoot ? this.rootWindowStartRow : 0);
+        if (!isRoot && !this.liveOnly && Number.isSafeInteger(container.startOffset)) {
+            absoluteRow += Math.max(0, container.startOffset);
+        }
         for (const node of container.items) {
             if (!node) continue;
             if (node.kind === 'group') {
                 const display = groupDisplay(node);
                 const collapsed = this.collapsedGroups.has(node.logicalId);
+                const headerRow = absoluteRow;
+                if (collapsed) {
+                    if (this.liveOnly) continue;
+                    out.push({
+                        logicalId: node.logicalId,
+                        kind: 'group',
+                        node,
+                        containerId: node.containerId,
+                        groupColor: display.color,
+                        displayName: display.name,
+                        collapsed: true,
+                        indented: depth > 0,
+                        depth,
+                        absoluteRow: headerRow
+                    });
+                    absoluteRow = headerRow + 1;
+                    continue;
+                }
                 const childRows = [];
-                if (!collapsed) {
+                const childContainer = this.containers.get(node.logicalId);
+                if (childContainer) {
+                    const childOffset = !this.liveOnly && Number.isSafeInteger(childContainer.startOffset)
+                        ? Math.max(0, childContainer.startOffset)
+                        : 0;
                     this.#flattenContainer(node.logicalId, {
                         depth: depth + 1,
                         inheritedColor: display.color,
-                        out: childRows
+                        out: childRows,
+                        startRow: headerRow + 1 + childOffset
                     });
                 }
                 if (this.liveOnly && childRows.length === 0) continue;
@@ -1327,11 +1561,15 @@ export class SidebarSessionView {
                     containerId: node.containerId,
                     groupColor: display.color,
                     displayName: display.name,
-                    collapsed,
+                    collapsed: false,
                     indented: depth > 0,
-                    depth
+                    depth,
+                    absoluteRow: headerRow
                 });
-                out.push(...childRows);
+                if (childRows.length > 0) out.push(...childRows);
+                absoluteRow = this.liveOnly
+                    ? headerRow + 1 + childRows.length
+                    : headerRow + 1 + this.#groupVirtualDescendantCount(node);
             } else {
                 if (this.liveOnly && !(node.liveTabIds && node.liveTabIds.length > 0)) continue;
                 out.push({
@@ -1341,8 +1579,10 @@ export class SidebarSessionView {
                     containerId: node.containerId,
                     groupColor: inheritedColor,
                     indented: depth > 0,
-                    depth
+                    depth,
+                    absoluteRow
                 });
+                absoluteRow += 1;
             }
         }
         return out;
@@ -1350,7 +1590,12 @@ export class SidebarSessionView {
 
     #flattenRootRows() {
         if (!this.rootContainerId) return [];
-        return this.#flattenContainer(this.rootContainerId, { depth: 0, inheritedColor: null, out: [] });
+        return this.#flattenContainer(this.rootContainerId, {
+            depth: 0,
+            inheritedColor: null,
+            out: [],
+            startRow: this.rootWindowStartRow
+        });
     }
 
     #estimateTotalRows() {
@@ -1367,7 +1612,7 @@ export class SidebarSessionView {
             if (!groupNode || groupNode.kind !== 'group' || countedGroups.has(groupNode.logicalId)) return;
             countedGroups.add(groupNode.logicalId);
             if (this.collapsedGroups.has(groupNode.logicalId)) return;
-            const groupChildCount = Number.isSafeInteger(groupNode.childCount) ? groupNode.childCount : 0;
+            const groupChildCount = Number.isSafeInteger(groupNode.childCount) ? Math.max(0, groupNode.childCount) : 0;
             extra += groupChildCount;
             const childContainer = this.containers.get(groupNode.logicalId);
             if (childContainer) {
@@ -1376,31 +1621,8 @@ export class SidebarSessionView {
                 }
             }
         };
-        for (const container of this.containers.values()) {
-            if (container.containerId === this.rootContainerId) continue;
-            // Group grandchildren are counted through their parent group nodes.
-        }
         for (const item of root.items) {
             if (item.kind === 'group') countGroupExtra(item);
-        }
-        // Nested group nodes inside loaded group containers are counted when walking the root tree.
-        const visitLoadedNestedGroups = (containerId) => {
-            const container = this.containers.get(containerId);
-            if (!container) return;
-            for (const item of container.items) {
-                if (item.kind === 'group' && !countedGroups.has(item.logicalId)) {
-                    // The parent group's childCount already includes the nested group row itself; only add its own children.
-                    countedGroups.add(item.logicalId);
-                    if (!this.collapsedGroups.has(item.logicalId)) {
-                        const nestedChildren = Number.isSafeInteger(item.childCount) ? item.childCount : 0;
-                        extra += nestedChildren;
-                        visitLoadedNestedGroups(item.logicalId);
-                    }
-                }
-            }
-        };
-        for (const item of root.items) {
-            if (item.kind === 'group') visitLoadedNestedGroups(item.logicalId);
         }
         return root.childCount + extra;
     }
@@ -1446,8 +1668,9 @@ export class SidebarSessionView {
         // Search stays a highlight overlay on the bounded tree viewport so every loaded row remains selectable.
         const searchMode = this.searchState.active;
         const allRows = this.#flattenRootRows();
-        const baseRow = this.rootWindowStartRow;
-        const estimatedTotalRows = Math.max(allRows.length === 0 ? 0 : baseRow + allRows.length, this.#estimateTotalRows());
+        const baseRow = allRows.length > 0 ? allRows[0].absoluteRow : this.rootWindowStartRow;
+        const lastLoadedRow = allRows.length > 0 ? allRows[allRows.length - 1].absoluteRow + 1 : 0;
+        const estimatedTotalRows = Math.max(allRows.length === 0 ? 0 : lastLoadedRow, this.#estimateTotalRows());
         // Scroll coordinates include the viewport's CSS top padding; ignore the padding for row-index math.
         const contentTop = Math.max(0, scrollTop - this.listPaddingTop);
         const firstVisible = Math.floor(contentTop / this.rowHeight);
@@ -1456,7 +1679,9 @@ export class SidebarSessionView {
         const renderEnd = lastVisible + this.overscan;
         const rows = [];
         for (let index = 0; index < allRows.length; index += 1) {
-            const absoluteRow = baseRow + index;
+            const absoluteRow = Number.isSafeInteger(allRows[index].absoluteRow)
+                ? allRows[index].absoluteRow
+                : baseRow + index;
             if (absoluteRow < renderStart || absoluteRow > renderEnd) continue;
             rows.push({ ...this.#makeRowDescriptor(allRows[index]), absoluteRow });
         }
@@ -1565,7 +1790,7 @@ export class SidebarSessionView {
         let message = emptyMessage;
         if (message === null) {
             if (!this.sessionId) message = 'No session active for this window. Select one above.';
-            else message = 'Empty Session';
+            else message = plan.totalRows > 0 ? null : 'Empty Session';
         }
         this.renderer.renderWindow({
             rows: plan.rows,
@@ -1586,9 +1811,9 @@ export class SidebarSessionView {
         this.#renderWindow({ force: true });
     }
 
-    /** Handles a scroll position update; triggers cursor page loads near boundaries or a bounded region seek. */
+    /** Handles a scroll position update; hydrates only groups intersecting the viewport or seeks a bounded root page. */
     handleViewportScroll(viewport = null) {
-        if (!this.sessionId) return;
+        if (!this.sessionId) return Promise.resolve(null);
         if (viewport) {
             // Explicit metrics let Node tests and non-DOM adapters drive scroll deterministically.
             this._viewportOverride = {
@@ -1598,32 +1823,61 @@ export class SidebarSessionView {
         } else {
             this._viewportOverride = null;
         }
-        const plan = this.#computeRenderPlan();
-        let regionRequested = false;
-        {
-            const root = this.containers.get(this.rootContainerId);
-            if (root && root.loaded) {
-                const loadedStart = this.rootWindowStartRow;
-                const loadedEnd = this.rootWindowStartRow + plan.allRows.length - 1;
-                const firstVisible = plan.firstVisible;
-                const lastVisible = plan.lastVisible;
-                const intersectsLoaded = firstVisible <= loadedEnd && lastVisible >= loadedStart;
-                if (!intersectsLoaded) {
-                    // Large jump into an unknown region: resolve one bounded page around the target virtual row.
-                    this.#requestRegionForVirtualRow(firstVisible, lastVisible);
-                    regionRequested = true;
-                } else {
-                    if (root.hasMoreBefore && firstVisible - this.overscan <= loadedStart) {
-                        void this.loadPage('prev');
-                    }
-                    if (root.hasMoreAfter && lastVisible + this.overscan >= loadedEnd) {
-                        void this.loadPage('next');
-                    }
-                }
-            }
+        const root = this.containers.get(this.rootContainerId);
+        if (!root || !root.loaded) {
+            this.#renderWindow({ force: true });
+            return Promise.resolve(null);
         }
-        if (regionRequested) return;
+        const range = this.#viewportHydrationRange();
+        let rootSpan = 0;
+        for (const item of root.items) {
+            if (!item) continue;
+            rootSpan += 1 + (item.kind === 'group' ? this.#groupVirtualDescendantCount(item) : 0);
+        }
+        const virtualStart = this.rootWindowStartRow;
+        const virtualEnd = virtualStart + Math.max(0, rootSpan - 1);
+        const intersectsRoot = rootSpan > 0 && range.firstVisible <= virtualEnd && range.lastVisible >= virtualStart;
+        if (!intersectsRoot) {
+            // Large jump outside the loaded root container page: resolve one bounded page around the target row.
+            return this.#requestRegionForVirtualRow(range.firstVisible, range.lastVisible) ?? Promise.resolve(null);
+        }
+        if (root.hasMoreBefore && range.firstVisible - this.overscan <= virtualStart) {
+            void this.loadPage('prev');
+        }
+        if (root.hasMoreAfter && range.lastVisible + this.overscan >= virtualEnd) {
+            void this.loadPage('next');
+        }
+        const pendingGroups = this.#collectGroupIntersections(range.rangeStart, range.rangeEnd)
+            .filter(entry => !this.groupHydrationInFlight.has(entry.groupNode.logicalId));
+        if (pendingGroups.length > 0) {
+            const key = 'root:groups';
+            const existing = this.pageLoadsInFlight.get(key);
+            if (existing) return existing;
+            const token = this.#captureOperation();
+            let promise;
+            promise = (async () => {
+                try {
+                    await this.#hydrateGroupsBounded(token, {
+                        maxFetches: MAX_GROUP_HYDRATION_FETCHES,
+                        rangeStart: range.rangeStart,
+                        rangeEnd: range.rangeEnd
+                    });
+                    if (!this.#isOperationCurrent(token)) return null;
+                    this.#renderWindow({ force: true });
+                    this.#trimCaches();
+                } catch (error) {
+                    this.onError?.(error);
+                    console.warn('[SidebarSessionView] Viewport group hydration failed', error);
+                } finally {
+                    if (this.pageLoadsInFlight.get(key) === promise) this.pageLoadsInFlight.delete(key);
+                }
+                return null;
+            })();
+            this.pageLoadsInFlight.set(key, promise);
+            return promise;
+        }
         this.#renderWindow({ force: true });
+        return Promise.resolve(null);
     }
 
     #requestRegionForVirtualRow(targetRow, lastVisibleRow = null) {
@@ -1641,7 +1895,8 @@ export class SidebarSessionView {
         // Treat the final page span as near-bottom so a normal maximum-scroll position still fetches the container end
         // with one reverse bounded page instead of estimating a label beyond the end and leaving blank virtual rows.
         const nearBottom = totalRows > 0 && (visibleLast >= totalRows - 1 || safeTarget >= Math.max(0, totalRows - Math.min(this.pageSize, 100)));
-        const promise = (async () => {
+        let promise;
+        promise = (async () => {
             try {
                 let request;
                 if (safeTarget <= 0) {
@@ -1690,13 +1945,13 @@ export class SidebarSessionView {
                 this.#pruneOrphanCache();
                 await this.#hydrateGroupsBounded(token);
                 if (!this.#isOperationCurrent(token)) return;
-                this.#trimCaches();
                 this.#renderWindow({ force: true });
+                this.#trimCaches();
             } catch (error) {
                 this.onError?.(error);
                 console.error('[SidebarSessionView] Region page load failed', error);
             } finally {
-                this.pageLoadsInFlight.delete(key);
+                if (this.pageLoadsInFlight.get(key) === promise) this.pageLoadsInFlight.delete(key);
             }
         })();
         this.pageLoadsInFlight.set(key, promise);
@@ -1717,7 +1972,8 @@ export class SidebarSessionView {
         const key = `root:${dir}`;
         if (this.pageLoadsInFlight.has(key)) return this.pageLoadsInFlight.get(key);
         const token = this.#captureOperation();
-        const promise = (async () => {
+        let promise;
+        promise = (async () => {
             try {
                 const current = this.containers.get(token.rootContainerId);
                 if (!current || current.items.length === 0) return null;
@@ -1743,26 +1999,28 @@ export class SidebarSessionView {
                     current.hasMoreAfter = normalized.hasMoreAfter;
                     current.hasMoreBefore = current.hasMoreBefore || normalized.hasMoreBefore;
                 } else {
-                    const prependedCount = freshItems.length;
                     current.items = [...freshItems, ...current.items];
                     if (Number.isSafeInteger(normalized.childCount)) current.childCount = Math.max(current.childCount, normalized.childCount);
                     current.hasMoreBefore = normalized.hasMoreBefore;
                     current.hasMoreAfter = current.hasMoreAfter || normalized.hasMoreAfter;
-                    this.rootWindowStartRow = Math.max(0, this.rootWindowStartRow - prependedCount);
+                    const prependedRows = freshItems.reduce((sum, item) => (
+                        sum + 1 + (item?.kind === 'group' ? this.#groupVirtualDescendantCount(item) : 0)
+                    ), 0);
+                    this.rootWindowStartRow = Math.max(0, this.rootWindowStartRow - prependedRows);
                 }
                 this.#cachePageItems(freshItems);
                 this.staleContainers.delete(token.rootContainerId);
                 await this.#hydrateGroupsBounded(token);
                 if (!this.#isOperationCurrent(token)) return null;
-                this.#trimCaches();
                 this.#renderWindow({ force: true });
+                this.#trimCaches();
                 return { direction: dir, items: freshItems, hasMoreBefore: current.hasMoreBefore, hasMoreAfter: current.hasMoreAfter };
             } catch (error) {
                 this.onError?.(error);
                 console.error('[SidebarSessionView] loadPage failed', error);
                 return null;
             } finally {
-                this.pageLoadsInFlight.delete(key);
+                if (this.pageLoadsInFlight.get(key) === promise) this.pageLoadsInFlight.delete(key);
             }
         })();
         this.pageLoadsInFlight.set(key, promise);
@@ -1816,6 +2074,14 @@ export class SidebarSessionView {
             const normalized = normalizeContainerPage(page, targetContainer, this.containers.get(targetContainer)?.childCount ?? 0);
             if (!this.#isOperationCurrent(token)) return;
             const container = this.#createContainerWindow(normalized);
+            if (targetContainer !== token.rootContainerId && preferEnd && normalized.items.length > 0) {
+                // An end-page refresh replaces the loaded group window with the tail slice; remember how many
+                // leading children are not present so virtual positions and later hydration requests stay aligned.
+                const declared = Number.isSafeInteger(container.childCount) && container.childCount >= normalized.items.length
+                    ? container.childCount
+                    : normalized.items.length;
+                container.startOffset = Math.max(0, declared - normalized.items.length);
+            }
             this.containers.set(targetContainer, container);
             if (targetContainer === token.rootContainerId) {
                 if (preferEnd) {
@@ -1841,11 +2107,16 @@ export class SidebarSessionView {
             }
             this.staleContainers.delete(targetContainer);
             this.#cachePageItems(normalized.items);
-            await this.#hydrateGroupsBounded(token);
-            if (!this.#isOperationCurrent(token)) return;
+            if (!(pendingTarget && targetContainer !== token.rootContainerId)) {
+                // A group end-page refresh is already the requested bounded slice; hydrating its earlier pages
+                // in the same turn would replace the tail the move explicitly asked to reveal.
+                await this.#hydrateGroupsBounded(token);
+                if (!this.#isOperationCurrent(token)) return;
+            }
             this.#pruneOrphanCache();
-            this.#trimCaches();
             this.#renderWindow({ force: true });
+            this.#trimCaches();
+            if (this.pendingContainerRefreshes.size > 0) this.refreshQueued = true;
         } catch (error) {
             this.onError?.(error);
             console.error('[SidebarSessionView] Viewport refresh failed', error);
@@ -1858,31 +2129,57 @@ export class SidebarSessionView {
         }
     }
 
-    /** Rough absolute row of the first child in a group container from loaded flattened rows, or null. */
+    /** Absolute row of the first child in a group container from the virtual flattened rows, or null. */
     #absoluteRowOfContainerStart(groupLogicalId) {
         const allRows = this.#flattenRootRows();
-        const groupIndex = allRows.findIndex(row => row.logicalId === groupLogicalId);
-        if (groupIndex === -1) return null;
-        return this.rootWindowStartRow + groupIndex + 1;
+        const group = allRows.find(row => row.logicalId === groupLogicalId);
+        return group ? group.absoluteRow + 1 : null;
     }
 
-    /** Removes node cache entries that are no longer referenced by any loaded container page. */
+    /** Removes node/container cache entries no longer reachable from the loaded root container window. */
     #pruneOrphanCache() {
+        const reachable = new Set();
         const referenced = new Set();
-        for (const container of this.containers.values()) {
+        const visit = containerId => {
+            if (reachable.has(containerId)) return;
+            const container = this.containers.get(containerId);
+            if (!container) return;
+            reachable.add(containerId);
             for (const item of container.items) {
+                if (!item) continue;
                 referenced.add(item.logicalId);
-                if (item.kind === 'group') referenced.add(item.logicalId);
+                if (item.kind === 'group' && this.containers.has(item.logicalId)) visit(item.logicalId);
             }
+        };
+        if (this.rootContainerId && this.containers.has(this.rootContainerId)) visit(this.rootContainerId);
+        for (const containerId of [...this.containers.keys()]) {
+            if (!reachable.has(containerId)) this.containers.delete(containerId);
         }
         for (const id of [...this.rowsByLogicalId.keys()]) {
             if (!referenced.has(id)) this.rowsByLogicalId.delete(id);
         }
     }
 
+    /** Deletes non-root containers emptied by trimming so repeated scrolling never accumulates container shells. */
+    #dropEmptyContainers() {
+        for (const [containerId, container] of [...this.containers]) {
+            if (containerId === this.rootContainerId) continue;
+            if (container.items.length > 0 || this.groupHydrationInFlight.has(containerId)) continue;
+            const node = this.rowsByLogicalId.get(containerId) ?? null;
+            const declared = node && Number.isSafeInteger(node.childCount) ? node.childCount : 0;
+            // Keep an empty loaded container only for a surviving zero-child group (legitimate empty group);
+            // drop orphaned/trimmed containers whose group still declares children so they can lazily refetch.
+            if (!node || declared > 0) this.containers.delete(containerId);
+        }
+    }
+
     /** Enforces the maxCachedItems bound by trimming far page ends of loaded containers outside the rendered window. */
     #trimCaches() {
-        if (this.rowsByLogicalId.size <= this.maxCachedItems) return;
+        this.#pruneOrphanCache();
+        if (this.rowsByLogicalId.size <= this.maxCachedItems) {
+            this.#dropEmptyContainers();
+            return;
+        }
         const protectedIds = new Set(this.lastRenderedRows.map(row => row.logicalId));
         // Protect ancestor group nodes of rendered rows so group headers/colors do not disappear while children render.
         for (const id of [...protectedIds]) {
@@ -1963,15 +2260,18 @@ export class SidebarSessionView {
                 this.rowsByLogicalId.delete(id);
             }
         }
+        this.#dropEmptyContainers();
+        this.#pruneOrphanCache();
     }
 
     #flattenContainerForSingle(item) {
         if (!item) return 0;
         if (item.kind !== 'group') return 1;
-        if (this.collapsedGroups.has(item.logicalId)) return 1;
-        const childContainer = this.containers.get(item.logicalId);
-        if (!childContainer) return 1;
-        return 1 + this.#flattenContainer(item.logicalId).length;
+        if (!this.liveOnly) return 1 + this.#groupVirtualDescendantCount(item);
+        if (this.collapsedGroups.has(item.logicalId)) return 0;
+        const childRows = [];
+        this.#flattenContainer(item.logicalId, { depth: 1, inheritedColor: null, out: childRows, startRow: 0 });
+        return childRows.length > 0 ? 1 + childRows.length : 0;
     }
 
     #isIdReferenced(logicalId) {

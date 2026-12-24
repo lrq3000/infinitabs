@@ -60,6 +60,7 @@ let tabsRenderer = null;
 let serverMatches = [];
 let serverMatchIndex = -1;
 let lastServerSearchQuery = '';
+let lastServerSearchToken = null;
 const mruClient = new MruClient(chrome);
 const tabDisplay = new TabDisplaySettings({ chrome, onChange: mode => {
     document.body.dataset.tabDisplay = mode;
@@ -250,7 +251,7 @@ async function buildSessionView() {
         listPaddingTop: listPaddingY,
         listPaddingBottom: listPaddingY,
         onMetaUpdated: meta => onSessionMetaUpdated(meta),
-        onSearchUpdated: () => onServerSearchUpdated(),
+        onSearchUpdated: payload => onServerSearchUpdated(payload),
         onError: error => console.warn('[InfiniTabs] Sidebar view error:', error?.message ?? error)
     });
     tabsRenderer.view = view;
@@ -658,7 +659,9 @@ function onMessage(message, sender, sendResponse) {
         if (message.windowId !== undefined && message.windowId !== null
             && currentWindowId !== null && String(message.windowId) !== String(currentWindowId)) return;
         if (message.sessionId && message.sessionId !== view.getSessionId()) {
-            void refreshCurrentSession({ sessionId: message.sessionId });
+            // This push may be a stale notification for an older session; reload the window-bound metadata
+            // without pinning the possibly stale sessionId, so a valid newer view is never cleared by mistake.
+            void refreshCurrentSession();
             return;
         }
         if (message.sessionMeta) {
@@ -674,7 +677,8 @@ function onMessage(message, sender, sendResponse) {
                 sessionMeta: {
                     name: message.sessionMeta.name,
                     lastActiveLogicalId: message.sessionMeta.lastActiveLogicalId ?? null,
-                    logicalTabCount: message.sessionMeta.logicalTabCount
+                    logicalTabCount: message.sessionMeta.logicalTabCount,
+                    ...(Number.isSafeInteger(message.sessionMeta.rootItemCount) ? { rootItemCount: message.sessionMeta.rootItemCount } : {})
                 }
             });
             syncCurrentSessionMeta(view.getMeta());
@@ -953,6 +957,7 @@ function syncMainSearchToView() {
         serverMatches = [];
         serverMatchIndex = -1;
         lastServerSearchQuery = '';
+        lastServerSearchToken = null;
     }
     view.setSearch(query);
 }
@@ -961,12 +966,15 @@ function resetServerSearchNavigation() {
     serverMatchIndex = -1;
 }
 
-function onServerSearchUpdated() {
+function onServerSearchUpdated(payload = null) {
     if (!view) return;
     serverMatches = view.getSearchResults();
     const query = view.getSearchQuery();
-    if (query !== lastServerSearchQuery) {
+    const token = payload && payload.token !== undefined ? payload.token : null;
+    if (query !== lastServerSearchQuery || (token !== null && token !== lastServerSearchToken)) {
+        // A token change is a same-query rerun (e.g. Live Only toggle); reset navigation like a new query.
         lastServerSearchQuery = query;
+        lastServerSearchToken = token;
         serverMatchIndex = -1;
     }
 }

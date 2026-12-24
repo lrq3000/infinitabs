@@ -2102,3 +2102,263 @@ test('minor: viewport refresh queues a follow-up when a delta arrives during an 
     assert.equal(view.refreshInFlight, false);
     assert.equal(view.refreshQueued, false);
 });
+
+// --- Fix3 review findings: group hydration/viewport, bounds, delta counters and reconciliation ---
+
+function makeGroupedDefs(groupCount, childrenPerGroup) {
+    return Array.from({ length: groupCount }, (_, groupIndex) => ({
+        kind: 'group',
+        logicalId: `grp-${groupIndex}`,
+        name: `Group ${groupIndex}`,
+        color: 'blue',
+        children: Array.from({ length: childrenPerGroup }, (_, childIndex) => ({
+            logicalId: `grp-${groupIndex}-c${childIndex}`,
+            title: `Group ${groupIndex} child ${childIndex}`
+        }))
+    }));
+}
+
+test('F1: scrolling deep into 100x20 grouped session hydrates visible groups and never renders Empty Session', async () => {
+    const { view, renderer, session } = await loadView({
+        groupDefs: makeGroupedDefs(100, 20),
+        sessionCount: 0,
+        pageSize: 100,
+        maxCachedItems: 2000
+    });
+    assert.equal(view.getMeta().rootItemCount, 100);
+    assert.equal(view.getDomRowCount() <= 62, true);
+    const initialCached = view.getCachedRowCount();
+    assert.ok(initialCached <= 100 + 2 * 20, `initial cached ${initialCached} only two hydrated groups`);
+    const initialFetches = session.transport.pageCalls.length;
+    assert.ok(initialFetches <= 3, `initial fetches ${initialFetches} <= root + 2 groups`);
+    const promise = view.handleViewportScroll({ scrollTop: 1000 * 32, height: 640 });
+    await promise;
+    await settleAsync();
+    const rows = view.getRenderedRows();
+    assert.ok(rows.length > 0, 'deep grouped scroll rendered rows');
+    assert.ok(rows.every(row => row.logicalId && Number.isSafeInteger(row.absoluteRow)));
+    assert.ok(rows.some(row => /^grp-\d+-c\d+$/.test(row.logicalId)), 'visible group children hydrated');
+    assert.equal(renderer.lastSnapshot.emptyMessage, null, 'valid grouped session never shows Empty Session while hydrated');
+    assert.ok(view.getDomRowCount() <= 62, `DOM bound ${view.getDomRowCount()} <= 62`);
+    assert.equal(view.getCachedRowCount() <= 2000, true);
+    assert.ok(view.containers.size <= 8, `containers bounded ${view.containers.size}`);
+    // 10x20 variant at row 150.
+    const small = await loadView({ groupDefs: makeGroupedDefs(10, 20), sessionCount: 0, pageSize: 100, maxCachedItems: 2000 });
+    await small.view.handleViewportScroll({ scrollTop: 150 * 32, height: 640 });
+    await settleAsync();
+    assert.ok(small.view.getRenderedRows().some(row => /^grp-\d+-c\d+$/.test(row.logicalId)), '10x20 deep scroll rows');
+    assert.equal(small.renderer.lastSnapshot.emptyMessage, null);
+});
+
+test('F1: arrow click on unhydrated expanded group hydrates instead of collapsing it; hydrated collapse still works', async () => {
+    const { view, renderer } = await loadView({ groupDefs: makeGroupedDefs(5, 20), sessionCount: 0, maxCachedItems: 500 });
+    assert.equal(view.containers.has('grp-4'), false);
+    assert.equal(view.isGroupCollapsed('grp-4'), false);
+    // Scroll the viewport to the unhydrated group header position so its hydrated children fall in the window.
+    renderer.viewport.scrollTop = 4 * 21 * 32;
+    await view.toggleGroupCollapsed('grp-4');
+    await settleAsync();
+    assert.equal(view.isGroupCollapsed('grp-4'), false, 'first click hydrated without collapsing');
+    assert.ok(view.containers.has('grp-4'), 'group-4 container fetched');
+    assert.ok(renderer.rows.has('grp-4-c0'), 'child row rendered after hydration');
+    await view.setGroupCollapsed('grp-4', true);
+    assert.equal(view.isGroupCollapsed('grp-4'), true);
+    assert.equal(renderer.rows.has('grp-4-c0'), false);
+    await view.setGroupCollapsed('grp-4', false);
+    assert.ok(renderer.rows.has('grp-4-c0'));
+});
+
+test('F2: containers stay bounded across region seeks for zero-child groups and mixed groups', async () => {
+    const zeroDefs = Array.from({ length: 400 }, (_, index) => ({
+        kind: 'group', logicalId: `zero-${index}`, name: `Zero ${index}`, color: 'blue', children: []
+    }));
+    const zero = await loadView({ groupDefs: zeroDefs, sessionCount: 0, pageSize: 100, maxCachedItems: 300 });
+    assert.equal(zero.view.containers.size, 1, 'zero-child groups never create empty container shells');
+    for (const row of [150, 320, 600, 900]) {
+        await zero.view.handleViewportScroll({ scrollTop: row * 32, height: 640 });
+        await settleAsync();
+        assert.ok(zero.view.containers.size <= 2, `zero-child containers bounded after row ${row}: ${zero.view.containers.size}`);
+        assert.ok(zero.view.getCachedRowCount() <= 300);
+    }
+    // Groups interspersed with batches of root tabs: repeated seeks prune unreachable group containers.
+    const defs = [];
+    for (let block = 0; block < 8; block += 1) {
+        for (let tab = 0; tab < 20; tab += 1) defs.push({ kind: 'tab', logicalId: `rt-${block}-${tab}`, title: `RT ${block}-${tab}` });
+        defs.push({ kind: 'group', logicalId: `ig-${block}`, name: `IG ${block}`, color: 'red', children: [
+            { logicalId: `ig-${block}-c0`, title: `IG child ${block}` }
+        ] });
+    }
+    const mixed = await loadView({ groupDefs: defs, sessionCount: 0, pageSize: 100, maxCachedItems: 300 });
+    const mixedContainerCap = Math.ceil(100 / 20) + 4;
+    for (const row of [10, 60, 110, 160, 90, 30, 5]) {
+        await mixed.view.handleViewportScroll({ scrollTop: row * 32, height: 640 });
+        await settleAsync();
+        assert.ok(mixed.view.containers.size <= mixedContainerCap, `mixed group containers bounded after row ${row}: ${mixed.view.containers.size}`);
+        assert.ok(mixed.view.getCachedRowCount() <= 300, `cache bounded after row ${row}`);
+    }
+});
+
+test('F3: relabel upsert of an existing loaded row keeps container/group counts unchanged', async () => {
+    const { view } = await loadView({ sessionCount: 10 });
+    const root = view.containers.get('session-1');
+    assert.equal(root.childCount, 10);
+    const original = view.getLoadedNode('tab-5');
+    const newLabel = 3 * LABEL_GAP + Math.floor(LABEL_GAP / 2);
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        upserts: [{ ...original, label: newLabel, revision: 2 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(root.childCount, 10, 'relabel existing row must not increment root childCount');
+    assert.deepEqual(root.items.map(item => item.logicalId), ['tab-0', 'tab-1', 'tab-2', 'tab-5', 'tab-3', 'tab-4', 'tab-6', 'tab-7', 'tab-8', 'tab-9']);
+    // Group child relabel preserves group/root counts as well.
+    const grouped = await loadView({ groupDefs: [{ kind: 'group', logicalId: 'g', name: 'G', color: 'blue', children: [
+        { logicalId: 'c0', title: 'C0' }, { logicalId: 'c1', title: 'C1' }
+    ] }], sessionCount: 0 });
+    const gContainer = grouped.view.containers.get('g');
+    const gNode = grouped.view.getLoadedNode('g');
+    const c0 = grouped.view.getLoadedNode('c0');
+    grouped.view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        upserts: [{ ...c0, label: 3 * LABEL_GAP, revision: 2 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(gContainer.childCount, 2);
+    assert.equal(grouped.view.getLoadedNode('g').childCount, 2);
+    assert.equal(grouped.view.containers.get('session-1').childCount, 1);
+    assert.equal(gNode.childCount, 2);
+});
+
+test('F4: authoritative committed cross-container rollback reinserts node into its old group container', async () => {
+    const { view, renderer } = await loadView({
+        groupDefs: [
+            { kind: 'tab', logicalId: 't0', title: 'T0' },
+            { kind: 'group', logicalId: 'g', name: 'G', color: 'blue', children: [
+                { logicalId: 'c0', title: 'C0' }, { logicalId: 'c1', title: 'C1' }
+            ] }
+        ],
+        sessionCount: 0
+    });
+    const root = view.containers.get('session-1');
+    const gContainer = view.containers.get('g');
+    assert.deepEqual(root.items.map(i => i.logicalId), ['t0', 'g']);
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'pending-journal',
+        upserts: [], moved: [{ logicalId: 'c0', containerId: 'session-1', anchorLogicalId: 't0', relation: 'after', revision: 2 }],
+        deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.deepEqual(root.items.map(i => i.logicalId), ['t0', 'c0', 'g']);
+    assert.deepEqual(gContainer.items.map(i => i.logicalId), ['c1']);
+    const committedC0 = structuredClone(gContainer.items[0]); // placeholder replaced below
+    const originalC0 = { ...view.getLoadedNode('c0'), containerId: 'g', revision: 1, label: 2 * LABEL_GAP };
+    // Restore the committed corrective node into the old group container with its older revision.
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed', corrective: true,
+        upserts: [originalC0], moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.deepEqual(root.items.map(i => i.logicalId), ['t0', 'g']);
+    assert.deepEqual(gContainer.items.map(i => i.logicalId), ['c0', 'c1']);
+    assert.equal(view.getLoadedNode('c0').containerId, 'g');
+    assert.equal(root.childCount, 2);
+    assert.equal(view.getLoadedNode('g').childCount, 2);
+    assert.equal(view.getLoadedNode('g').logicalTabCount, 2);
+    assert.equal(renderer.rows.has('c0'), true);
+    assert.ok(renderer.lastSnapshot.rows.some(row => row.logicalId === 'c0' && row.containerId === 'g'));
+});
+
+test('F5: collapsing an outer group hides nested group child counts from total row estimate', async () => {
+    const { view, renderer } = await loadView({
+        groupDefs: [{
+            kind: 'group', logicalId: 'outer', name: 'Outer', color: 'blue', children: [{
+                kind: 'group', logicalId: 'inner', name: 'Inner', color: 'red', children: [
+                    { logicalId: 'd0', title: 'D0' }, { logicalId: 'd1', title: 'D1' },
+                    { logicalId: 'd2', title: 'D2' }, { logicalId: 'd3', title: 'D3' }, { logicalId: 'd4', title: 'D4' }
+                ]
+            }]
+        }],
+        sessionCount: 0
+    });
+    assert.equal(renderer.lastSnapshot.totalRows, 7);
+    await view.setGroupCollapsed('outer', true);
+    assert.deepEqual([...renderer.rows.keys()], ['outer']);
+    assert.equal(renderer.lastSnapshot.totalRows, 1);
+    assert.equal(renderer.lastSnapshot.totalHeight, 32);
+});
+
+test('F6: real two-delta envelope reconciles root-only and mixed-root delete counts without scanning', async () => {
+    const big = makeBigSessionTransport({ total: 50000 });
+    const bigRenderer = new FakeRenderer({ scrollTop: 0, height: 640 });
+    const bigView = new SidebarSessionView({
+        sendMessage: big.transport.sendMessage, windowId: 7, renderer: bigRenderer,
+        pageSize: 100, maxCachedItems: 2000, overscan: 20, rowHeight: 32,
+        listPaddingTop: 10, listPaddingBottom: 10, timers: new FakeTimers()
+    });
+    await bigView.loadInitial();
+    big.meta.logicalTabCount = 49999;
+    big.meta.rootItemCount = 49999;
+    bigView.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 7, sessionId: 'big-s1', upserts: [], moved: [],
+        deleted: [{ logicalId: 'big-49999', revision: 2 }], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    bigView.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 7, sessionId: 'big-s1', upserts: [], moved: [], deleted: [], liveChanges: [],
+        activeLogicalId: null, sessionMeta: { logicalTabCount: 49999 }
+    });
+    await settleAsync();
+    assert.equal(bigView.containers.get('big-s1').childCount, 49999);
+    assert.equal(bigView.lastTotalHeight, 49999 * 32 + 20);
+    // Mixed root (root tabs + groups): rootItemCount is reconciled through bounded GET_SESSION_META, not logicalTabCount.
+    const defs = [];
+    for (let index = 0; index < 120; index += 1) {
+        if (index === 5) {
+            defs.push({ kind: 'group', logicalId: 'mx-g', name: 'MX Group', color: 'red', children: [
+                { logicalId: 'mx-c', title: 'MX child' }
+            ] });
+        } else {
+            defs.push({ kind: 'tab', logicalId: `mx-${index}`, title: `MX ${index}` });
+        }
+    }
+    const session = makeSimpleSession({ groupDefs: defs });
+    const renderer = new FakeRenderer({ scrollTop: 0, height: 640 });
+    const view = new SidebarSessionView({
+        sendMessage: session.transport.sendMessage, windowId: 11, renderer,
+        pageSize: 100, maxCachedItems: 500, overscan: 20, rowHeight: 32,
+        listPaddingTop: 10, listPaddingBottom: 10, timers: new FakeTimers()
+    });
+    await view.loadInitial();
+    assert.equal(view.containers.get('session-1').childCount, 120);
+    const initialHeight = view.lastTotalHeight;
+    session.meta.logicalTabCount = 119;
+    session.meta.rootItemCount = 119;
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', upserts: [], moved: [],
+        deleted: [{ logicalId: 'mx-110', revision: 2 }], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', upserts: [], moved: [], deleted: [], liveChanges: [],
+        activeLogicalId: null, sessionMeta: { logicalTabCount: 119 }
+    });
+    await settleAsync();
+    await settleAsync();
+    assert.equal(view.containers.get('session-1').childCount, 119);
+    assert.equal(view.getMeta().rootItemCount, 119);
+    assert.ok(view.lastTotalHeight < initialHeight, 'mixed-root total height reconciled without full scan');
+});
+
+test('minor: metadata-only upsert preserves liveTabIds on least-loaded rows', async () => {
+    const { view } = await loadView({ sessionCount: 8 });
+    const base = view.getLoadedNode('tab-0');
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        upserts: [{ ...base, title: 'Live tab', liveTabIds: [9001], revision: 2 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    const { liveTabIds: ignoredLive, ...metadataOnlyBase } = base;
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        upserts: [{ ...metadataOnlyBase, title: 'Renamed live', revision: 3 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.deepEqual(view.getLoadedNode('tab-0').liveTabIds, [9001]);
+    assert.equal(view.getLoadedNode('tab-0').title, 'Renamed live');
+});

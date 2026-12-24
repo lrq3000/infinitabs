@@ -8,9 +8,11 @@ What is real in this test:
 - real LOGICAL_NODES_CHANGED envelopes produced by repository mutations and delivered to the sidebar's listener
 
 What is substituted:
-- the Chrome runtime message hop from the sidebar to an as-yet-unmerged background router is replaced by the
-  documented test seam (`__INFINITABS_SIDEBAR_TRANSPORT__`); the seam forwards Section 12 queries directly to the
-  real in-page SessionEventBridge. MRU/workspace pushes use deterministic local responses so no live background state is touched.
+- the Chrome runtime message hop from the sidebar to the background router is replaced by the documented test
+  seam (`__INFINITABS_SIDEBAR_TRANSPORT__`); the seam forwards Section 12 queries directly to the real in-page
+  SessionEventBridge. MRU/workspace pushes use deterministic local responses so no live background state is touched.
+- SEARCH_LOGICAL_NODES uses a minimal in-page bounded search stub over the seeded session (real repository reads)
+  instead of the background paged logical search; it still exercises searchToken/liveOnly rerun and navigation.
 
 Run: python -B test/verify_sidebar_core_deltas.py --headless --artifacts-dir <existing-temp-dir>
 """
@@ -543,6 +545,7 @@ def run_flow(context, artifacts, extension, executable, db_name):
     page_console = []
     page = None
     groups_page = None
+    groups_scroll_page = None
     try:
         evidence["static_checks"]["sent_message_types"] = read_source_checks()
         init_script = (
@@ -981,6 +984,64 @@ def run_flow(context, artifacts, extension, executable, db_name):
             "groupFetches": len(group_fetches),
         })
 
+        # 9b. Deep scroll in the same 100x20 grouped session: visible unhydrated groups must hydrate lazily,
+        # painted rows align with the deep viewport, and the session never collapses to an "Empty Session" state.
+        groups_scroll_page = context.new_page()
+        groups_scroll_page.set_default_timeout(60000)
+        groups_scroll_page.on("pageerror", lambda error: page_errors.append(str(error)))
+        groups_scroll_page.on("console", lambda message: page_console.append({"type": message.type, "text": message.text}))
+        groups_scroll_page.goto(f"chrome-extension://{extension_id}/sidebar.html?scenario=groups")
+        groups_scroll_page.wait_for_function(
+            """() => {
+                const container = document.getElementById('tabs-container');
+                return Boolean(container && container.dataset.totalRows === '2100' &&
+                    document.querySelectorAll('#tabs-container .tab-item, #tabs-container .group-header').length > 0 &&
+                    window.__sidebarTestView && window.__core);
+            }""",
+            timeout=60000,
+        )
+        pre_scroll_metrics = dom_metrics(groups_scroll_page)
+        pages_before_deep_scroll = len(pre_scroll_metrics["pages"])
+        groups_scroll_page.evaluate(
+            """() => {
+                const container = document.getElementById('tabs-container');
+                container.scrollTop = 1000 * 32;
+                container.dispatchEvent(new Event('scroll'));
+            }"""
+        )
+        groups_scroll_page.wait_for_function(
+            """() => {
+                const container = document.getElementById('tabs-container');
+                const tabs = [...document.querySelectorAll('#tabs-container .tab-item')];
+                return Boolean(container && container.dataset.totalRows === '2100' && tabs.length > 0 &&
+                    tabs.some(el => /^grp-4[6-9]-c\\d+$/.test(el.dataset.id || '')) &&
+                    document.getElementById('tabs-empty-state')?.hidden === true);
+            }""",
+            timeout=20000,
+        )
+        scrolled_group_metrics = dom_metrics(groups_scroll_page)
+        scrolled_group_geometry = assert_geometry_aligned(geometry_metrics(groups_scroll_page), "groups deep scroll")
+        scrolled_new_pages = scrolled_group_metrics["pages"][pages_before_deep_scroll:]
+        assert scrolled_group_metrics["domRowCount"] <= group_dom_bound, (scrolled_group_metrics["domRowCount"], group_dom_bound)
+        assert scrolled_group_geometry["cachedRows"] <= 2000, scrolled_group_geometry
+        assert scrolled_group_geometry["containers"] <= 12, scrolled_group_geometry
+        assert scrolled_group_metrics["emptyHidden"] is True, scrolled_group_metrics
+        assert all((p.get("limit") or 0) <= 200 for p in scrolled_new_pages), scrolled_new_pages
+        assert 1 <= len(scrolled_new_pages) <= 5, scrolled_new_pages
+        assert scrolled_group_metrics["getSubTreeCalls"] == 0
+        groups_scroll_page.close()
+        groups_scroll_page = None
+        evidence["flows"].append({
+            "name": "group-deep-scroll-lazy-hydration",
+            "domRowCount": scrolled_group_metrics["domRowCount"],
+            "domBound": group_dom_bound,
+            "cachedRows": scrolled_group_geometry["cachedRows"],
+            "containers": scrolled_group_geometry["containers"],
+            "groupFetchesDuringScroll": len(scrolled_new_pages),
+            "firstRowAlignmentDelta": scrolled_group_geometry["alignmentDelta"],
+            "processedIdsSample": [logical_id for logical_id in scrolled_group_metrics["ids"] if str(logical_id).startswith("grp-4")][:12],
+        })
+
         # 10. Unbound push clears the view and exposes the explicit empty state without synthetic metadata.
         page.evaluate(
             """sessionId => {
@@ -1027,7 +1088,7 @@ def run_flow(context, artifacts, extension, executable, db_name):
         assert final["logicalItemsMaxBatch"] == 0 and final["logicalItemsCalls"] == 0
         max_dom_rows = max(flow.get("domRowCount", 0) for flow in evidence["flows"])
         assert max_dom_rows <= dom_bound, (max_dom_rows, dom_bound)
-        geometry_checks = [initial_geometry, middle_geometry, bottom_geometry]
+        geometry_checks = [initial_geometry, middle_geometry, bottom_geometry, scrolled_group_geometry]
         assert all(check["alignmentDelta"] <= 1.5 for check in geometry_checks), geometry_checks
         evidence["summary"] = {
             "domRowBoundFormula": "ceil(clientHeight / 32) + 1 + 2 * overscan(20) + padding(10 top)",
@@ -1077,11 +1138,12 @@ def run_flow(context, artifacts, extension, executable, db_name):
                 pass
         raise
     finally:
-        if groups_page is not None and not groups_page.is_closed():
-            try:
-                groups_page.close()
-            except Exception:
-                pass
+        for open_page in (groups_page, groups_scroll_page):
+            if open_page is not None and not open_page.is_closed():
+                try:
+                    open_page.close()
+                except Exception:
+                    pass
         (artifacts / "evidence.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
 
 
