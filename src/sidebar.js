@@ -1,9 +1,12 @@
 // sidebar.js
-import { parseGroupTitle } from './utils.js';
 import { MruClient, MruView } from './mru/view.js';
 import { TabRow } from './ui/tab-row.js';
 import { TabDisplaySettings } from './ui/tab-display-settings.js';
 
+// Keep the sidebar runtime on the bounded logical protocol:
+// - rows come from SidebarSessionView (paginated GET_CONTAINER_PAGE + LOGICAL_NODES_CHANGED)
+// - legacy full-session push payloads are never rendered or diffed
+// - the DOM row set stays bounded by visible rows + overscan through VirtualTabsRenderer.
 const sessionSelector = document.getElementById('session-selector');
 const renameSessionBtn = document.getElementById('rename-session-btn');
 const newSessionBtn = document.getElementById('new-session-btn');
@@ -17,6 +20,9 @@ const addNewTabBtn = document.getElementById('add-new-tab-btn');
 const themeToggleBtn = document.getElementById('theme-toggle-btn');
 const settingsBtn = document.getElementById('settings-btn');
 const tabsContainer = document.getElementById('tabs-container');
+const tabsVirtualSpacer = document.getElementById('tabs-virtual-spacer');
+const tabsVirtualWindow = document.getElementById('tabs-virtual-window');
+const tabsEmptyState = document.getElementById('tabs-empty-state');
 
 // Search Elements
 const searchInput = document.getElementById('search-input');
@@ -39,23 +45,32 @@ const crashPopupClose = document.getElementById('crash-popup-close');
 const crashPopupRestoreBtn = document.getElementById('crash-popup-restore-btn');
 const crashPopupNoBtn = document.getElementById('crash-popup-no-btn');
 
+// currentSession intentionally holds compact metadata only; logical tab rows live in the bounded SidebarSessionView.
 let currentSession = null;
 let currentWindowId = null;
 let isDarkMode = false;
 let currentMatches = [];
 let currentMatchIndex = -1;
-let lastScrolledActiveId = null;
 let showLiveOnly = false;
 let recentActive = false;
 let mruAvailable = true;
 let recentView = null;
+let view = null;
+let tabsRenderer = null;
+let serverMatches = [];
+let serverMatchIndex = -1;
+let lastServerSearchQuery = '';
+let lastServerSearchToken = null;
 const mruClient = new MruClient(chrome);
 const tabDisplay = new TabDisplaySettings({ chrome, onChange: mode => {
     document.body.dataset.tabDisplay = mode;
-    if (currentSession) renderSession(currentSession);
+    view?.refreshRendering();
 } });
 document.body.dataset.tabDisplay = tabDisplay.mode;
-window.addEventListener('pagehide', () => tabDisplay.dispose());
+window.addEventListener('pagehide', () => {
+    tabDisplay.dispose();
+    view?.dispose();
+});
 
 // Selection & Drag State
 let selectedLogicalIds = new Set();
@@ -67,8 +82,32 @@ let ignoreNextAutoScroll = false;
 // Quick-drag timing threshold
 const QUICK_DRAG_THRESHOLD_MS = 500;
 
-// Group Collapse State (persisted per group ID or just transient? Task says "can be collapsed". Transient is fine for now.)
+// Group Collapse State (mirrored into SidebarSessionView so the bounded flattened window collapses without DOM surgery)
 let collapsedGroups = new Set();
+
+// --- Runtime transport ---
+
+/**
+ * Routes every sidebar runtime request through one seam so isolated Chromium tests can supply a
+ * deterministic responder backed by the real IndexedDB repository without changing production code.
+ */
+function getRuntimeTransport() {
+    const injected = globalThis.__INFINITABS_SIDEBAR_TRANSPORT__;
+    if (injected) {
+        if (typeof injected === 'function') return injected;
+        if (typeof injected.sendMessage === 'function') return message => injected.sendMessage(message);
+    }
+    return message => chrome.runtime.sendMessage(message);
+}
+
+function sendSidebarMessage(message) {
+    // Invoke synchronously so legacy VM harnesses observe a sendMessage call immediately, then normalize to a promise.
+    try {
+        return Promise.resolve(getRuntimeTransport()(message));
+    } catch (error) {
+        return Promise.reject(error);
+    }
+}
 
 // --- Initialization ---
 
@@ -97,18 +136,22 @@ async function init() {
     settingsBtn.addEventListener('click', () => chrome.runtime.openOptionsPage());
 
     // Search Listeners
-    searchInput.addEventListener('input', performSearch);
+    searchInput.addEventListener('input', onSearchInputChanged);
     searchInput.parentElement.addEventListener('input', updateSearchClearButton);
     searchInput.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
             e.preventDefault();
             e.stopPropagation();
             clearSearch();
+            syncMainSearchToView();
         }
     });
-    searchClearBtn.addEventListener('click', clearSearch);
-    searchPrevBtn.addEventListener('click', () => navigateSearch(-1));
-    searchNextBtn.addEventListener('click', () => navigateSearch(1));
+    searchClearBtn.addEventListener('click', () => {
+        clearSearch();
+        syncMainSearchToView();
+    });
+    searchPrevBtn.addEventListener('click', () => navigateSearchWithView(-1));
+    searchNextBtn.addEventListener('click', () => navigateSearchWithView(1));
     locateCurrentBtn.addEventListener('click', scrollToActiveTab);
     document.addEventListener('keydown', onKeyDown);
 
@@ -122,6 +165,9 @@ async function init() {
     crashPopupRestoreBtn.addEventListener('click', onCrashRestore);
     crashPopupClose.addEventListener('click', onCrashPopupClose);
     crashPopupNoBtn.addEventListener('click', onCrashPopupClose);
+
+    // Build the incremental view and bounded DOM renderer after window/metadata resolution.
+    await buildSessionView();
 
     chrome.runtime.onMessage.addListener(onMessage);
 
@@ -181,6 +227,52 @@ async function init() {
     });
 }
 
+async function buildSessionView() {
+    // Dynamic import keeps the pure view module out of legacy VM harnesses that evaluate sidebar.js without imports.
+    const { SidebarSessionView } = await import('./sidebar-session-view.js');
+    const rootStyles = typeof getComputedStyle === 'function' ? getComputedStyle(document.documentElement) : null;
+    const listPaddingY = Number.parseFloat(rootStyles?.getPropertyValue('--tabs-list-padding-y') ?? '') || 10;
+    tabsRenderer = new VirtualTabsRenderer({
+        document,
+        viewport: tabsContainer,
+        spacer: tabsVirtualSpacer,
+        windowEl: tabsVirtualWindow,
+        emptyEl: tabsEmptyState,
+        chrome
+    });
+    view = new SidebarSessionView({
+        sendMessage: sendSidebarMessage,
+        windowId: currentWindowId,
+        renderer: tabsRenderer,
+        pageSize: 100,
+        maxCachedItems: 2000,
+        overscan: 20,
+        rowHeight: 32,
+        listPaddingTop: listPaddingY,
+        listPaddingBottom: listPaddingY,
+        onMetaUpdated: meta => onSessionMetaUpdated(meta),
+        onSearchUpdated: payload => onServerSearchUpdated(payload),
+        onError: error => console.warn('[InfiniTabs] Sidebar view error:', error?.message ?? error)
+    });
+    tabsRenderer.view = view;
+    // Isolated Chromium tests inject a transport; expose read-only view diagnostics only under that seam.
+    if (globalThis.__INFINITABS_SIDEBAR_TRANSPORT__) globalThis.__sidebarTestView = view;
+    view.setLiveOnly(showLiveOnly);
+
+    // Scroll rendering is throttled to at most one rAF per frame; cursor page loads are initiated by the view.
+    let scrollFrame = null;
+    tabsContainer.addEventListener('scroll', () => {
+        if (scrollFrame !== null) return;
+        scrollFrame = requestAnimationFrame(() => {
+            scrollFrame = null;
+            view?.handleViewportScroll();
+        });
+    }, { passive: true });
+    window.addEventListener('resize', () => {
+        view?.refreshRendering();
+    });
+}
+
 // --- Logic ---
 
 function setTheme(dark) {
@@ -213,14 +305,16 @@ function applyColorVar(varName, value) {
     }
 }
 
-async function loadSessionsList() {
-    const response = await chrome.runtime.sendMessage({
-        type: "GET_SESSION_LIST"
-    }).catch((err) => {
-        console.error("Failed to get session list", err);
-    });
-    const sessions = response?.sessions || [];
+function normalizeSessionSummaries(sessions) {
+    return (Array.isArray(sessions) ? sessions : []).map(s => ({
+        sessionId: s.sessionId ?? s.id,
+        name: s.name ?? '',
+        lastActiveLogicalId: s.lastActiveLogicalId ?? null,
+        logicalTabCount: Number.isSafeInteger(s.logicalTabCount) ? s.logicalTabCount : (Number.isSafeInteger(s.count) ? s.count : 0)
+    })).filter(s => s.sessionId);
+}
 
+function renderSessionsList(sessions) {
     sessionSelector.innerHTML = '<option value="" disabled>Select Session...</option>';
     sessions.forEach(s => {
         const opt = document.createElement('option');
@@ -230,26 +324,85 @@ async function loadSessionsList() {
     });
 
     // If we have a current session, select it
-    if (currentSession) {
-        sessionSelector.value = currentSession.sessionId;
+    if (currentSession?.sessionId) {
+        const exists = Array.from(sessionSelector.options || []).some(opt => opt.value === currentSession.sessionId);
+        if (exists || sessionSelector.querySelector?.(`option[value="${currentSession.sessionId}"]`)) {
+            sessionSelector.value = currentSession.sessionId;
+        }
     }
 }
 
-async function refreshCurrentSession() {
-    const response = await chrome.runtime.sendMessage({
-        type: "GET_CURRENT_SESSION_STATE",
-        windowId: currentWindowId
-    }).catch((err) => {
-        console.error("Failed to get current session state", err);
-    });
+function extractSessionSummaries(response) {
+    if (Array.isArray(response)) return response;
+    if (Array.isArray(response?.sessions)) return response.sessions;
+    return null;
+}
 
-    if (response?.session) {
-        currentSession = response.session;
+async function loadSessionsList() {
+    let response = await sendSidebarMessage({ type: 'GET_SESSIONS_LIST' }).catch((err) => {
+        console.error('Failed to get session list', err);
+        return null;
+    });
+    let sessions = extractSessionSummaries(response);
+    if (!sessions) {
+        // Transitional compatibility while a background worker only implements the legacy name.
+        response = await sendSidebarMessage({ type: 'GET_SESSION_LIST' }).catch((err) => {
+            console.error('Failed to get session list', err);
+            return null;
+        });
+        sessions = extractSessionSummaries(response) ?? [];
+    }
+    renderSessionsList(normalizeSessionSummaries(sessions));
+}
+
+function updateSessionSelectorForCurrentSession() {
+    if (!currentSession?.sessionId) return;
+    if (sessionSelector.value === currentSession.sessionId) return;
+    const opt = sessionSelector.querySelector?.(`option[value="${currentSession.sessionId}"]`);
+    if (opt) {
         sessionSelector.value = currentSession.sessionId;
-        renderSession(currentSession);
     } else {
+        // The bound session may not be in the last list yet (for example a fresh empty session).
+        loadSessionsList().then(() => {
+            if (currentSession?.sessionId) sessionSelector.value = currentSession.sessionId;
+        });
+    }
+}
+
+function syncCurrentSessionMeta(meta) {
+    if (!meta) {
         currentSession = null;
-        tabsContainer.innerHTML = '<div style="padding:10px; color:#888;">No session active for this window. Select one above.</div>';
+        return;
+    }
+    currentSession = {
+        sessionId: meta.sessionId,
+        name: meta.name ?? '',
+        lastActiveLogicalId: meta.lastActiveLogicalId ?? null,
+        logicalTabCount: Number.isSafeInteger(meta.logicalTabCount) ? meta.logicalTabCount : 0,
+        rootItemCount: Number.isSafeInteger(meta.rootItemCount) ? meta.rootItemCount : 0
+    };
+    updateSessionSelectorForCurrentSession();
+}
+
+function onSessionMetaUpdated(meta) {
+    syncCurrentSessionMeta(meta);
+}
+
+async function refreshCurrentSession({ sessionId = null } = {}) {
+    if (!view) return;
+    const meta = await view.loadInitial(sessionId ? { sessionId } : {});
+    syncCurrentSessionMeta(meta ?? view.getMeta());
+    if (!meta) {
+        currentSession = null;
+        if (sessionSelector.value) sessionSelector.value = '';
+        return;
+    }
+    if (sessionSelector.value !== meta.sessionId) {
+        updateSessionSelectorForCurrentSession();
+    }
+    const activeId = view.getActiveLogicalId();
+    if (activeId) {
+        void revealLogicalIdRow(activeId, { contextRows: 2, block: 'start', expandCollapsed: false });
     }
 }
 
@@ -257,17 +410,21 @@ async function onSessionSwitch(e) {
     const newSessionId = e.target.value;
     if (!newSessionId) return;
 
-    await chrome.runtime.sendMessage({
+    const response = await sendSidebarMessage({
         type: "SWITCH_SESSION",
         windowId: currentWindowId,
         sessionId: newSessionId
     }).catch((err) => {
         console.error("Failed to switch session", err);
-        alert("Failed to switch session. Please try again.");
+        return null;
     });
+    if (response?.error) {
+        alert("Failed to switch session. Please try again.");
+        return;
+    }
 
-    // The background will reply, but we also expect a STATE_UPDATED message
-    // which will trigger re-render.
+    // The background binds the window and replies; reload bounded metadata/pages for the new session.
+    await refreshCurrentSession({ sessionId: newSessionId });
 }
 
 async function onRenameSession() {
@@ -279,16 +436,20 @@ async function onRenameSession() {
     const newName = prompt("Enter new session name:", currentSession.name);
     if (newName && newName.trim() !== "" && newName !== currentSession.name) {
         try {
-            const response = await chrome.runtime.sendMessage({
+            const trimmed = newName.trim();
+            // `name` follows the pinned Wave 3 contract; `newName` keeps compatibility with the legacy handler.
+            const response = await sendSidebarMessage({
                 type: "RENAME_SESSION",
                 sessionId: currentSession.sessionId,
-                newName: newName.trim()
+                name: trimmed,
+                newName: trimmed
             });
-            if (response.error) {
+            if (response?.error) {
                 alert("Failed to rename session: " + response.error);
                 return;
             }
-            // The state update message from background will refresh the UI, but we also need to refresh the list of sessions
+            // Optimistically reflect the name if the repository delta has not arrived yet; the delta reconciles it.
+            syncCurrentSessionMeta({ ...currentSession, name: trimmed });
             await loadSessionsList();
         } catch (err) {
             console.error("Failed to rename session", err);
@@ -314,15 +475,16 @@ async function onCreateEmptySession() {
     const request = { type: 'CREATE_EMPTY_SESSION', windowId: currentWindowId, sourceSessionId: currentSession.sessionId };
     newSessionBtn.disabled = true;
     try {
+        let created = null;
         for (;;) {
-            const result = await chrome.runtime.sendMessage(request);
-            if (result?.success) break;
+            const result = await sendSidebarMessage(request);
+            if (result?.success) { created = result; break; }
             if (!result?.confirmationRequired) throw new Error(result?.error || 'No response from InfiniTabs');
             if (!await confirmNewSession(result.confirmationRequired.length)) return;
             request.confirmedTabIds = result.confirmationRequired;
         }
         await loadSessionsList();
-        await refreshCurrentSession();
+        await refreshCurrentSession({ sessionId: created?.sessionId ?? null });
     } catch (error) {
         console.error('Failed to create empty session', error);
         alert(`Could not create an empty session: ${error.message}`);
@@ -335,15 +497,12 @@ async function onCreateEmptySession() {
 async function onUnmountOthers() {
     if (!currentSession) return;
 
-    // For MVP: Unmount all except the one that is currently "active" in the UI sense?
-    // Or the one that is lastActiveLogicalTabId?
-    // Let's keep the `lastActiveLogicalTabId`.
-
-    const keepId = currentSession.lastActiveLogicalTabId;
+    // Keep the active logical tab (bridge meta lastActiveLogicalId / view activeLogicalId).
+    const keepId = view?.getActiveLogicalId() ?? view?.getMeta()?.lastActiveLogicalId ?? null;
     const toKeep = keepId ? [keepId] : [];
 
     if (confirm("Close all live tabs except the active one? logical tabs (bookmarks) will remain.")) {
-        await chrome.runtime.sendMessage({
+        await sendSidebarMessage({
             type: "UNMOUNT_ALL_EXCEPT",
             windowId: currentWindowId,
             logicalIdsToKeep: toKeep
@@ -351,18 +510,17 @@ async function onUnmountOthers() {
             console.error("Failed to unmount all logical tabs except active one", err);
         });
     }
-
-
 }
 
 async function loadPastWorkspaces() {
-    const response = await chrome.runtime.sendMessage({
+    const response = await sendSidebarMessage({
         type: "GET_WORKSPACE_HISTORY"
     }).catch((err) => {
         console.error("Failed to get workspace history", err);
+        return null;
     });
-    const history = response.history || [];
-    const favorites = response.favorites || [];
+    const history = response?.history || [];
+    const favorites = response?.favorites || [];
 
     pastWorkspacesSelector.innerHTML = '<option value="" disabled selected>Select a workspace...</option>';
 
@@ -403,7 +561,7 @@ async function onReloadWorkspace() {
     const isFav = val.startsWith('fav_');
     const id = val.replace(/^(fav_|past_)/, '');
 
-    await chrome.runtime.sendMessage({
+    await sendSidebarMessage({
         type: "RESTORE_WORKSPACE",
         snapshotId: id,
         source: isFav ? 'favorite' : 'history'
@@ -416,7 +574,7 @@ async function onReloadWorkspace() {
 async function onFavoriteWorkspace() {
     const name = prompt("Enter a name for this workspace favorite:");
     if (name) {
-        await chrome.runtime.sendMessage({
+        await sendSidebarMessage({
             type: "SAVE_FAVORITE_WORKSPACE",
             name: name
         }).catch((err) => {
@@ -428,12 +586,13 @@ async function onFavoriteWorkspace() {
 }
 
 async function checkCrashStatus() {
-    const response = await chrome.runtime.sendMessage({
+    const response = await sendSidebarMessage({
         type: "CHECK_CRASH_STATUS"
     }).catch((err) => {
         console.error("Failed to check crash status", err);
+        return null;
     });
-    if (response.crashed && response.lastWorkspace) {
+    if (response?.crashed && response?.lastWorkspace) {
         crashRecoveryContainer.style.display = 'block';
         crashRecoveryContainer.dataset.workspace = JSON.stringify(response.lastWorkspace);
 
@@ -447,7 +606,7 @@ async function onCrashRestore() {
     const wsJson = crashRecoveryContainer.dataset.workspace;
     if (wsJson) {
         const ws = JSON.parse(wsJson);
-        await chrome.runtime.sendMessage({
+        await sendSidebarMessage({
             type: "RESTORE_WORKSPACE",
             snapshot: ws
         }).catch((err) => {
@@ -469,79 +628,80 @@ function onCrashDismiss() {
     // Not strictly required by spec.
 }
 
-// Helper for deep comparison simplified for our session objects
-function haveTabsChanged(s1, s2) {
-    if (!s1 || !s2) return true;
-    if (s1.sessionId !== s2.sessionId) return true;
-    if (s1.lastActiveLogicalTabId !== s2.lastActiveLogicalTabId) return true;
-
-    if (s1.logicalTabs.length !== s2.logicalTabs.length) return true;
-
-    // Check tabs
-    for (let i = 0; i < s1.logicalTabs.length; i++) {
-        const t1 = s1.logicalTabs[i];
-        const t2 = s2.logicalTabs[i];
-        if (t1.logicalId !== t2.logicalId) return true;
-        if (t1.title !== t2.title) return true;
-        if (t1.url !== t2.url) return true;
-        if (t1.liveTabIds.length !== t2.liveTabIds.length) return true;
-        if (t1.groupId !== t2.groupId) return true;
-    }
-
-    // Check groups
-    const g1Keys = Object.keys(s1.groups);
-    const g2Keys = Object.keys(s2.groups);
-    if (g1Keys.length !== g2Keys.length) return true;
-
-    for (const k of g1Keys) {
-        const g1 = s1.groups[k];
-        const g2 = s2.groups[k];
-        if (!g2) return true;
-        if (g1.title !== g2.title) return true;
-    }
-
-    return false;
-}
-
 function onMessage(message, sender, sendResponse) {
-    if (message.type === 'MRU_UPDATED') {
+    if (message?.type === 'MRU_UPDATED') {
         if (mruAvailable) syncMruFilter().then(() => { if (recentActive) recentView?.refresh(); });
         return;
     }
-    if (message.type === "STATE_UPDATED") {
-        if (message.windowId === currentWindowId) {
-            const newSession = message.session;
-
-            // Check if update is necessary
-            if (!haveTabsChanged(currentSession, newSession)) {
-                currentSession = newSession; // Update reference but don't render
-                return;
+    if (message?.type === 'LOGICAL_NODES_CHANGED') {
+        if (!view) return;
+        if (message.windowId !== undefined && message.windowId !== null
+            && currentWindowId !== null && String(message.windowId) !== String(currentWindowId)) return;
+        const summary = view.applyDelta(message);
+        if (!summary.handled) return;
+        if (message.sessionMeta) syncCurrentSessionMeta(view.getMeta());
+        if (summary.activeChanged && summary.activeLogicalId) {
+            if (ignoreNextAutoScroll) {
+                ignoreNextAutoScroll = false;
+            } else {
+                void revealLogicalIdRow(summary.activeLogicalId, { contextRows: 2, block: 'start', expandCollapsed: false });
             }
-
-            currentSession = newSession;
-
-            // Update selector if needed (e.g. if name changed or just bound)
-            if (sessionSelector.value !== currentSession.sessionId) {
-                // It might be a new session not in our list yet?
-                // Let's reload list just in case, but lazily? 
-                // Check if option exists
-                const opt = sessionSelector.querySelector(`option[value="${currentSession.sessionId}"]`);
-                if (opt) {
-                    sessionSelector.value = currentSession.sessionId;
-                } else {
-                    // Reload list to find it
-                    loadSessionsList().then(() => {
-                        sessionSelector.value = currentSession.sessionId;
-                    });
+        }
+        // Passive search refresh follows repository updates without stealing scroll position.
+        if (searchInput.value) {
+            performSearch({ navigate: false });
+            resetServerSearchNavigation();
+        }
+        return;
+    }
+    if (message?.type === 'SESSION_META') {
+        if (!view) return;
+        if (message.windowId !== undefined && message.windowId !== null
+            && currentWindowId !== null && String(message.windowId) !== String(currentWindowId)) return;
+        if (message.sessionId && message.sessionId !== view.getSessionId()) {
+            // This push may be a stale notification for an older session; reload the window-bound metadata
+            // without pinning the possibly stale sessionId, so a valid newer view is never cleared by mistake.
+            void refreshCurrentSession();
+            return;
+        }
+        if (message.sessionMeta) {
+            view.applyDelta({
+                type: 'LOGICAL_NODES_CHANGED',
+                windowId: currentWindowId,
+                sessionId: view.getSessionId(),
+                upserts: [],
+                moved: [],
+                deleted: [],
+                liveChanges: [],
+                activeLogicalId: message.sessionMeta.lastActiveLogicalId ?? null,
+                sessionMeta: {
+                    name: message.sessionMeta.name,
+                    lastActiveLogicalId: message.sessionMeta.lastActiveLogicalId ?? null,
+                    logicalTabCount: message.sessionMeta.logicalTabCount,
+                    ...(Number.isSafeInteger(message.sessionMeta.rootItemCount) ? { rootItemCount: message.sessionMeta.rootItemCount } : {})
                 }
-            }
-            renderSession(currentSession);
-            // Background updates refresh highlights only; restarting search navigation here can scroll away from a fully visible selected tab.
+            });
+            syncCurrentSessionMeta(view.getMeta());
+        } else if (message.sessionMeta === null) {
+            // Explicit unbound notification clears the sidebar instead of retaining the previous session's rows.
+            view.clearSession();
+            currentSession = null;
+            sessionSelector.value = '';
             if (searchInput.value) performSearch({ navigate: false });
         }
-    } else if (message.type === "HISTORY_UPDATED") {
-        loadPastWorkspaces();
+        return;
     }
+    if (message?.type === 'SESSIONS_LIST_CHANGED') {
+        if (Array.isArray(message.sessions)) renderSessionsList(normalizeSessionSummaries(message.sessions));
+        else void loadSessionsList();
+        return;
+    }
+    if (message?.type === 'HISTORY_UPDATED') {
+        loadPastWorkspaces();
+        return;
+    }
+    // Legacy full-session push messages are intentionally ignored: logical rows are maintained incrementally from
+    // LOGICAL_NODES_CHANGED deltas and bounded container pages even when an older worker broadcasts them.
 }
 
 // --- Search Logic ---
@@ -579,6 +739,20 @@ function clearSearch() {
     input.focus();
 }
 
+// Virtual rows are recycled while scrolling, so search matches keep logical IDs (and positions) instead of
+// long-lived DOM element references; elements are resolved from the currently rendered rows at navigation time.
+let activeSearchMatchLogicalId = null;
+
+function resolveSearchMatchElement(match) {
+    if (!match) return null;
+    if (match.logicalId && typeof tabsContainer.querySelector === 'function') {
+        const escaped = String(match.logicalId).replace(/["\\]/g, '\\$&');
+        const found = tabsContainer.querySelector(`.tab-item[data-id="${escaped}"]`);
+        if (found) return found;
+    }
+    return match.element ?? null;
+}
+
 function performSearch({ navigate = true } = {}) {
     const query = searchInput.value;
 
@@ -587,6 +761,7 @@ function performSearch({ navigate = true } = {}) {
 
     currentMatches = [];
     currentMatchIndex = -1;
+    activeSearchMatchLogicalId = null;
 
     const tabItems = tabsContainer.querySelectorAll('.tab-item');
     tabItems.forEach(el => {
@@ -598,7 +773,7 @@ function performSearch({ navigate = true } = {}) {
     const terms = parseSearchQuery(query);
     if (terms.length === 0) return;
 
-    tabItems.forEach(el => {
+    tabItems.forEach((el, index) => {
         const title = el.querySelector('.tab-title').textContent.toLowerCase();
         const url = el.title.toLowerCase(); // Render sets title attribute to URL
 
@@ -623,7 +798,11 @@ function performSearch({ navigate = true } = {}) {
 
         if (matches) {
             el.classList.add('search-match');
-            currentMatches.push(el);
+            const logicalId = el.dataset?.id ?? null;
+            const match = { logicalId, index };
+            // Only test doubles without a logical id need an element fallback; real virtual rows resolve by id.
+            if (!logicalId) match.element = el;
+            currentMatches.push(match);
         }
     });
 
@@ -637,9 +816,11 @@ function navigateSearch(direction) {
     if (recentActive) return recentView?.advanceSelection(direction);
     if (currentMatches.length === 0) return;
 
-    // Clear active style on current
+    // Clear active style on current (resolve the currently rendered element; the row may have been recycled)
     if (currentMatchIndex !== -1 && currentMatches[currentMatchIndex]) {
-        currentMatches[currentMatchIndex].classList.remove('active-match');
+        const previous = currentMatches[currentMatchIndex];
+        resolveSearchMatchElement(previous)?.classList.remove('active-match');
+        if (previous.logicalId && activeSearchMatchLogicalId === previous.logicalId) activeSearchMatchLogicalId = null;
     }
 
     currentMatchIndex += direction;
@@ -648,29 +829,43 @@ function navigateSearch(direction) {
     if (currentMatchIndex >= currentMatches.length) currentMatchIndex = 0;
     if (currentMatchIndex < 0) currentMatchIndex = currentMatches.length - 1;
 
-    const activeEl = currentMatches[currentMatchIndex];
+    const activeMatch = currentMatches[currentMatchIndex];
+    activeSearchMatchLogicalId = activeMatch.logicalId ?? null;
+    const activeEl = resolveSearchMatchElement(activeMatch);
+    if (!activeEl) {
+        // The matching row is outside the rendered virtual slice: reveal it via a bounded anchor page.
+        if (activeSearchMatchLogicalId && typeof requestSearchMatchReveal === 'function') {
+            requestSearchMatchReveal(activeSearchMatchLogicalId);
+        }
+        return;
+    }
     activeEl.classList.add('active-match');
     scrollElementIntoViewWithContext(activeEl);  // prefer this over: `activeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });`
 }
 
 function scrollToActiveTab() {
-    const activeEl = tabsContainer.querySelector('.tab-item.active-live');
-    if (activeEl) {
-        scrollElementIntoViewWithContext(activeEl, { contextRows: 0, block: 'center' });
-    } else if (currentSession?.lastActiveLogicalTabId) {
-        // Active tab might be in a collapsed group - find and expand it
-        const activeTab = currentSession.logicalTabs.find(
-            t => t.logicalId === currentSession.lastActiveLogicalTabId
-        );
-        if (activeTab?.groupId && collapsedGroups.has(activeTab.groupId)) {
-            collapsedGroups.delete(activeTab.groupId);
-            renderSession(currentSession);
-            // Scroll after re-render
-            requestAnimationFrame(() => {
-                const el = tabsContainer.querySelector('.tab-item.active-live');
-                if (el) scrollElementIntoViewWithContext(el, { contextRows: 0, block: 'center' });
-            });
-        }
+    const activeId = view?.getActiveLogicalId() ?? view?.getMeta()?.lastActiveLogicalId ?? null;
+    if (!activeId) return;
+    void revealLogicalIdRow(activeId, { contextRows: 0, block: 'center', expandCollapsed: true });
+}
+
+/** Reveals a search match whose logical row was outside the rendered virtual slice (bounded anchor page). */
+async function requestSearchMatchReveal(logicalId) {
+    if (!view || !logicalId) return;
+    await revealLogicalIdRow(logicalId, { contextRows: 2, block: 'start', expandCollapsed: true });
+    const element = view.getRowElement(logicalId);
+    if (element) {
+        element.classList.add('active-match');
+        scrollElementIntoViewWithContext(element);
+    }
+}
+
+/** Clears local visible-row search highlight before server-backed result navigation owns the active marker. */
+function clearLocalSearchMatchHighlight() {
+    activeSearchMatchLogicalId = null;
+    currentMatchIndex = -1;
+    for (const element of tabsContainer.querySelectorAll?.('.tab-item.active-match') ?? []) {
+        element.classList.remove('active-match');
     }
 }
 
@@ -692,8 +887,8 @@ function onShowLiveOnlyToggle() {
         showLiveOnlyBtn.classList.remove('active');
     }
 
-    if (currentSession) {
-        renderSession(currentSession);
+    if (view) {
+        view.setLiveOnly(showLiveOnly);
 
         // After either toggle direction, the visible tab set changes and the active live
         // tab can drift out of view. Reuse the existing locator behavior so users keep
@@ -710,7 +905,7 @@ async function syncMruFilter() {
         if (context.liveOnly !== showLiveOnly) {
             showLiveOnly = context.liveOnly;
             showLiveOnlyBtn.classList.toggle('active', showLiveOnly);
-            if (currentSession) renderSession(currentSession);
+            if (view) view.setLiveOnly(showLiveOnly);
         }
     } catch (error) { console.warn('MRU filter unavailable:', error.message); }
 }
@@ -739,7 +934,7 @@ async function toggleRecentView() {
 
 function onAddNewTab(event) {
     if (!currentSession) return;
-    chrome.runtime.sendMessage({
+    sendSidebarMessage({
         type: "ADD_NEW_TAB",
         windowId: currentWindowId,
         ctrlKey: event.ctrlKey
@@ -748,123 +943,298 @@ function onAddNewTab(event) {
     });
 }
 
-// --- Rendering ---
+// --- Search bridge to the paged background search ---
 
-function renderSession(session) {
-    if (!session.logicalTabs || session.logicalTabs.length === 0) {
-        tabsContainer.innerHTML = '<div style="padding:10px; color:#888;">Empty Session</div>';
-        return;
-    }
-
-    // Determine if we need to scroll
-    let shouldScroll = false;
-
-    if (ignoreNextAutoScroll) {
-        // Suppress autoscroll for user-initiated move
-        ignoreNextAutoScroll = false;
-        // Update lastScrolledActiveId so subsequent updates don't trigger scroll
-        lastScrolledActiveId = session.lastActiveLogicalTabId;
-    } else if (session.lastActiveLogicalTabId !== lastScrolledActiveId) {
-        shouldScroll = true;
-        lastScrolledActiveId = session.lastActiveLogicalTabId;
-    }
-
-    const itemsToRender = [];
-    const groupColors = {};
-
-    // If filtering by live tabs, pre-calculate which groups contain at least one live tab
-    const liveGroupIds = new Set();
-    if (showLiveOnly) {
-        session.logicalTabs.forEach(tab => {
-            if (tab.liveTabIds && tab.liveTabIds.length > 0 && tab.groupId) {
-                liveGroupIds.add(tab.groupId);
-            }
-        });
-    }
-
-    Object.values(session.groups).forEach(group => {
-        // If showing only live tabs, skip groups that have no live tabs
-        if (showLiveOnly && !liveGroupIds.has(group.groupId)) {
-            return;
-        }
-
-        const { name, color } = parseGroupTitle(group.title);
-        itemsToRender.push({
-            type: 'group',
-            id: group.groupId,
-            data: group,
-            index: group.indexInSession,
-            color: color,
-            displayName: name
-        });
-        groupColors[group.groupId] = color;
-    });
-
-    session.logicalTabs.forEach(tab => {
-        // If showing only live tabs, skip non-live tabs
-        if (showLiveOnly && (!tab.liveTabIds || tab.liveTabIds.length === 0)) {
-            return;
-        }
-
-        // Skip rendering if group is collapsed
-        if (tab.groupId && collapsedGroups.has(tab.groupId)) {
-            return;
-        }
-
-        itemsToRender.push({
-            type: 'tab',
-            id: tab.logicalId,
-            data: tab,
-            index: tab.indexInSession,
-            groupColor: tab.groupId ? (groupColors[tab.groupId] || 'grey') : null
-        });
-    });
-
-    itemsToRender.sort((a, b) => a.index - b.index);
-
-    // Diff and patch DOM
-    const currentChildren = Array.from(tabsContainer.children);
-
-    // Remove excess children
-    while (currentChildren.length > itemsToRender.length) {
-        tabsContainer.removeChild(tabsContainer.lastChild);
-        currentChildren.pop();
-    }
-
-    itemsToRender.forEach((item, i) => {
-        let el = currentChildren[i];
-
-        // Check if element exists and matches type/ID
-        if (el && el.dataset.id === item.id && el.dataset.type === item.type) {
-            // Update existing
-            if (item.type === 'group') {
-                updateGroupElement(el, item.data, item.displayName, item.color);
-            } else {
-                updateTabElement(el, item.data, session, shouldScroll, item.groupColor);
-            }
-        } else {
-            // Create new
-            let newEl;
-            if (item.type === 'group') {
-                newEl = createGroupElement(item.data, item.displayName, item.color);
-            } else {
-                newEl = createTabElement(item.data, session, shouldScroll, item.groupColor);
-            }
-
-            if (el) {
-                tabsContainer.replaceChild(newEl, el);
-                currentChildren[i] = newEl; // Update reference if needed
-            } else {
-                tabsContainer.appendChild(newEl);
-            }
-        }
-    });
+function onSearchInputChanged() {
+    performSearch();
+    syncMainSearchToView();
 }
 
-function createGroupElement(group, displayName, color) {
+function syncMainSearchToView() {
+    if (recentActive || !view) return;
+    const query = searchInput.value;
+    if (!query.trim()) {
+        serverMatches = [];
+        serverMatchIndex = -1;
+        lastServerSearchQuery = '';
+        lastServerSearchToken = null;
+    }
+    view.setSearch(query);
+}
+
+function resetServerSearchNavigation() {
+    serverMatchIndex = -1;
+}
+
+function onServerSearchUpdated(payload = null) {
+    if (!view) return;
+    serverMatches = view.getSearchResults();
+    const query = view.getSearchQuery();
+    const token = payload && payload.token !== undefined ? payload.token : null;
+    if (query !== lastServerSearchQuery || (token !== null && token !== lastServerSearchToken)) {
+        // A token change is a same-query rerun (e.g. Live Only toggle); reset navigation like a new query.
+        lastServerSearchQuery = query;
+        lastServerSearchToken = token;
+        serverMatchIndex = -1;
+    }
+}
+
+async function navigateSearchWithView(direction) {
+    if (recentActive) {
+        recentView?.advanceSelection(direction);
+        return;
+    }
+    if (view?.isSearchActive() && serverMatches.length > 0) {
+        const oldLength = serverMatches.length;
+        if (direction > 0 && serverMatchIndex >= serverMatches.length - 1) {
+            // Request one bounded continuation page when the visible result page is exhausted.
+            const loadedMore = await view.loadMoreSearchResults().catch(() => null);
+            serverMatches = view.getSearchResults();
+            serverMatchIndex = loadedMore && serverMatches.length > oldLength ? oldLength : 0;
+        } else {
+            serverMatchIndex += direction;
+            if (serverMatchIndex >= serverMatches.length) serverMatchIndex = 0;
+            if (serverMatchIndex < 0) serverMatchIndex = serverMatches.length - 1;
+        }
+        const match = serverMatches[serverMatchIndex];
+        if (match?.logicalId) {
+            clearLocalSearchMatchHighlight();
+            view.setSearchActiveLogicalId(match.logicalId);
+            await revealLogicalIdRow(match.logicalId, { contextRows: 2, block: 'start', expandCollapsed: true });
+            return;
+        }
+    }
+    navigateSearch(direction);
+}
+
+async function revealLogicalIdRow(logicalId, { contextRows = 2, block = 'start', expandCollapsed = false } = {}) {
+    if (!view || !logicalId) return false;
+    if (!expandCollapsed && view.isLogicalIdCollapsed?.(logicalId)) return false;
+    if (expandCollapsed) expandCollapsedAncestors(logicalId);
+    if (!view.isLogicalIdLoaded(logicalId)) {
+        await view.revealLogicalId(logicalId, { expandGroups: expandCollapsed });
+    }
+    let rendered = view.getRenderedRows().some(row => row.logicalId === logicalId);
+    if (!rendered) {
+        if (!view.revealLoadedLogicalId(logicalId)) return false;
+        await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+    const el = view.getRowElement(logicalId);
+    if (!el || !el.isConnected) return false;
+    scrollElementIntoViewWithContext(el, { contextRows, block });
+    return true;
+}
+
+function expandCollapsedAncestors(logicalId) {
+    if (!view) return;
+    const rootContainerId = view.getRootContainerId?.();
+    let node = view.getLoadedNode?.(logicalId);
+    let guard = 0;
+    while (node && guard < 32) {
+        guard += 1;
+        const containerId = node.containerId;
+        if (!containerId || containerId === rootContainerId) break;
+        if (view.isGroupCollapsed?.(containerId)) {
+            view.setGroupCollapsed(containerId, false);
+            collapsedGroups.delete(containerId);
+        }
+        node = view.getLoadedNode?.(containerId);
+    }
+}
+
+// --- Rendering ---
+
+/**
+ * DOM adapter for SidebarSessionView. It keeps one bounded virtual window element whose rows are
+ * reconciled by logicalId identity, so view-model insert/move/delete/patch calls touch only the
+ * affected row elements while scrolling repositions the same small set of DOM nodes.
+ */
+class VirtualTabsRenderer {
+    constructor({ document, viewport, spacer, windowEl, emptyEl, chrome }) {
+        Object.assign(this, { document, viewport, spacer, windowEl, emptyEl, chrome });
+        this.rows = new Map();
+        this.view = null;
+        this.lastSnapshot = null;
+    }
+
+    getViewport() {
+        return {
+            scrollTop: Math.max(0, Number(this.viewport?.scrollTop) || 0),
+            height: Math.max(0, Number(this.viewport?.clientHeight) || 0)
+        };
+    }
+
+    setScrollTop(value) {
+        this.viewport.scrollTop = Math.max(0, Number(value) || 0);
+    }
+
+    getRenderedRowCount() { return this.rows.size; }
+
+    getElement(logicalId) { return this.rows.get(logicalId)?.element ?? null; }
+
+    setWindowMetrics({ totalHeight, windowTop }) {
+        if (this.spacer) this.spacer.style.height = `${Math.max(0, Number(totalHeight) || 0)}px`;
+        if (this.windowEl) this.windowEl.style.transform = `translateY(${Math.max(0, Number(windowTop) || 0)}px)`;
+    }
+
+    renderWindow(snapshot) {
+        this.lastSnapshot = snapshot;
+        this.setWindowMetrics({ totalHeight: snapshot.totalHeight, windowTop: snapshot.windowTop });
+        if (this.emptyEl) {
+            if (snapshot.emptyMessage) {
+                this.emptyEl.textContent = snapshot.emptyMessage;
+                this.emptyEl.hidden = false;
+            } else {
+                this.emptyEl.hidden = true;
+                this.emptyEl.textContent = '';
+            }
+        }
+        const desiredRows = Array.isArray(snapshot.rows) ? snapshot.rows : [];
+        const desiredIds = new Set(desiredRows.map(row => row.logicalId));
+        for (const id of [...this.rows.keys()]) {
+            if (!desiredIds.has(id)) this.detachRow(id);
+        }
+        // Walk backwards so each new/updated row is inserted before the already-positioned following row.
+        let nextElement = null;
+        for (let index = desiredRows.length - 1; index >= 0; index -= 1) {
+            const descriptor = desiredRows[index];
+            let entry = this.rows.get(descriptor.logicalId);
+            if (!entry || entry.kind !== descriptor.kind) {
+                if (entry) this.detachRow(descriptor.logicalId);
+                entry = this.createRow(descriptor);
+                this.rows.set(descriptor.logicalId, entry);
+            }
+            this.updateRow(entry, descriptor);
+            const element = entry.element;
+            if (nextElement ? element.nextElementSibling !== nextElement : (element.parentNode !== this.windowEl || element.nextElementSibling !== null)) {
+                this.windowEl.insertBefore(element, nextElement);
+            }
+            nextElement = element;
+        }
+        if (this.viewport) {
+            this.viewport.dataset.renderedRows = String(this.rows.size);
+            this.viewport.dataset.totalRows = String(this.lastSnapshot?.totalRows ?? '');
+        }
+    }
+
+    createRow(descriptor) {
+        const logicalId = descriptor.logicalId;
+        if (descriptor.kind === 'group') {
+            const element = createGroupElement(descriptor);
+            return { element, kind: 'group', tabRow: null, lastDescriptor: null };
+        }
+        const row = new TabRow({
+            document: this.document,
+            chrome: this.chrome,
+            onActivate: event => handleTabClick(event, logicalId),
+            onUnmount: () => {
+                // Skip tabs that have left this session; the background also resolves the current logical ID before acting.
+                const node = view?.getLoadedNode?.(logicalId);
+                if (node?.liveTabIds?.length) {
+                    return sendSidebarMessage({ type: 'UNMOUNT_LOGICAL_TAB', windowId: currentWindowId, logicalId });
+                }
+            },
+            onDelete: () => sendSidebarMessage({ type: 'DELETE_LOGICAL_TAB', windowId: currentWindowId, logicalId })
+        });
+        const element = row.element;
+        element.dataset.id = logicalId;
+        element.dataset.type = 'tab';
+        element.draggable = true;
+        setupDragHandlers(element);
+        return { element, kind: 'tab', tabRow: row, lastDescriptor: null };
+    }
+
+    updateRow(entry, descriptor) {
+        const element = entry.element;
+        if (descriptor.kind === 'tab') {
+            entry.tabRow.update(descriptor.node, {
+                current: descriptor.active,
+                selected: descriptor.selected,
+                groupColor: descriptor.groupColor,
+                indented: descriptor.indented,
+                displayMode: tabDisplay.mode
+            });
+            element.dataset.id = descriptor.logicalId;
+            element.dataset.type = 'tab';
+        } else {
+            updateGroupElement(element, descriptor.node, descriptor.displayName, descriptor.groupColor, descriptor.collapsed);
+            element.dataset.id = descriptor.logicalId;
+            element.dataset.type = 'group';
+        }
+        // Existing query highlight semantics remain a visible-row overlay driven by the user's query.
+        const localQuery = searchInput?.value ?? '';
+        const localMatch = Boolean(localQuery) && nodeMatchesSearchQuery(descriptor.node, localQuery);
+        const searchMatch = Boolean(descriptor.searchMatch) || localMatch;
+        const activeMatch = Boolean(descriptor.searchActiveMatch)
+            || (Boolean(activeSearchMatchLogicalId) && descriptor.logicalId === activeSearchMatchLogicalId);
+        const wasActiveMatch = Boolean(entry.lastActiveMatch);
+        element.classList.toggle('search-match', searchMatch);
+        if (activeMatch) element.classList.add('active-match');
+        else if (wasActiveMatch) element.classList.remove('active-match');
+        element.classList.toggle('keyboard-cursor', Boolean(descriptor.keyboardCursor));
+        entry.lastActiveMatch = activeMatch;
+        entry.lastDescriptor = descriptor;
+    }
+
+    patchRow(descriptor) {
+        const entry = this.rows.get(descriptor.logicalId);
+        if (!entry) return;
+        this.updateRow(entry, descriptor);
+    }
+
+    insertRow(descriptor, beforeLogicalId, meta = {}) {
+        if (!this.rows.has(descriptor.logicalId)) {
+            this.rows.set(descriptor.logicalId, this.createRow(descriptor));
+        }
+        const entry = this.rows.get(descriptor.logicalId);
+        this.updateRow(entry, descriptor);
+        const beforeElement = beforeLogicalId ? this.rows.get(beforeLogicalId)?.element ?? null : null;
+        this.windowEl.insertBefore(entry.element, beforeElement);
+        if (meta.totalHeight !== undefined) this.setWindowMetrics({ totalHeight: meta.totalHeight, windowTop: this.currentWindowTop() });
+    }
+
+    moveRow(logicalId, beforeLogicalId) {
+        const entry = this.rows.get(logicalId);
+        if (!entry) return;
+        const beforeElement = beforeLogicalId ? this.rows.get(beforeLogicalId)?.element ?? null : null;
+        if (entry.element.parentNode !== this.windowEl || entry.element.nextElementSibling !== beforeElement) {
+            this.windowEl.insertBefore(entry.element, beforeElement);
+        }
+    }
+
+    removeRow(logicalId, meta = {}) {
+        this.detachRow(logicalId);
+        if (meta.totalHeight !== undefined) this.setWindowMetrics({ totalHeight: meta.totalHeight, windowTop: this.currentWindowTop() });
+    }
+
+    detachRow(logicalId) {
+        const entry = this.rows.get(logicalId);
+        if (!entry) return;
+        entry.element.remove();
+        this.rows.delete(logicalId);
+    }
+
+    currentWindowTop() {
+        const transform = this.windowEl?.style?.transform ?? '';
+        const match = /translateY\(([-\d.]+)px\)/.exec(transform);
+        return match ? Math.max(0, Number(match[1]) || 0) : 0;
+    }
+}
+
+function nodeMatchesSearchQuery(node, query) {
+    if (!node) return false;
+    const terms = parseSearchQuery(query);
+    if (terms.length === 0) return false;
+    const title = String(node.kind === 'group' ? (node.name ?? '') : (node.title ?? '')).toLowerCase();
+    const url = String(node.url ?? '').toLowerCase();
+    return terms.some(({ term }) => title.includes(term) || url.includes(term));
+}
+
+function createGroupElement(descriptor) {
+    const group = descriptor.node;
     const el = document.createElement('div');
     el.className = 'group-header';
-    el.dataset.id = group.groupId;
+    el.dataset.id = group.logicalId;
     el.dataset.type = 'group';
     el.draggable = true;
     setupDragHandlers(el);
@@ -875,15 +1245,11 @@ function createGroupElement(group, displayName, color) {
     toggle.textContent = '▼';
     toggle.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (collapsedGroups.has(group.groupId)) {
-            collapsedGroups.delete(group.groupId);
-            el.classList.remove('collapsed');
-        } else {
-            collapsedGroups.add(group.groupId);
-            el.classList.add('collapsed');
-        }
-        // Re-render to show/hide tabs
-        if (currentSession) renderSession(currentSession);
+        const nextCollapsed = !(view?.isGroupCollapsed?.(group.logicalId) ?? collapsedGroups.has(group.logicalId));
+        if (nextCollapsed) collapsedGroups.add(group.logicalId);
+        else collapsedGroups.delete(group.logicalId);
+        if (view) view.setGroupCollapsed(group.logicalId, nextCollapsed);
+        else if (el.classList) el.classList.toggle('collapsed', nextCollapsed);
     });
     el.appendChild(toggle);
 
@@ -901,7 +1267,7 @@ function createGroupElement(group, displayName, color) {
             confirmAndSendDeleteGroup(
                 "DELETE_MOUNTED_TABS_IN_GROUP",
                 currentWindowId,
-                group.groupId,
+                group.logicalId,
                 "Are you sure you want to delete all visible (mounted) tabs in this group?",
                 "Failed to delete mounted tabs in group"
             );
@@ -909,7 +1275,7 @@ function createGroupElement(group, displayName, color) {
             confirmAndSendDeleteGroup(
                 "DELETE_LOGICAL_GROUP",
                 currentWindowId,
-                group.groupId,
+                group.logicalId,
                 "Are you sure you want to delete this group? This will delete all tabs inside it.",
                 "Failed to delete group"
             );
@@ -917,7 +1283,7 @@ function createGroupElement(group, displayName, color) {
     });
     el.appendChild(deleteBtn);
 
-    updateGroupElement(el, group, displayName, color);
+    updateGroupElement(el, group, descriptor.displayName, descriptor.groupColor, descriptor.collapsed);
     return el;
 }
 
@@ -935,7 +1301,7 @@ function createGroupElement(group, displayName, color) {
 async function confirmAndSendDeleteGroup(messageType, windowId, groupId, confirmText, errorLabel) {
     if (confirm(confirmText)) {
         try {
-            await chrome.runtime.sendMessage({
+            await sendSidebarMessage({
                 type: messageType,
                 windowId,
                 groupId
@@ -947,15 +1313,16 @@ async function confirmAndSendDeleteGroup(messageType, windowId, groupId, confirm
     }
 }
 
-function updateGroupElement(el, group, displayName, color) {
-    const titleSpan = el.querySelector('.group-title-text');
-    if (titleSpan.textContent !== displayName) {
+function updateGroupElement(el, group, displayName, color, collapsed = undefined) {
+    if (!el) return;
+    const titleSpan = el.querySelector?.('.group-title-text');
+    if (titleSpan && titleSpan.textContent !== displayName) {
         titleSpan.textContent = displayName;
     }
 
     // Refresh the delete button tooltip based on the current Live Only mode,
     // since it may have been toggled after the group element was first created.
-    const deleteBtn = el.querySelector('.group-delete-btn');
+    const deleteBtn = el.querySelector?.('.group-delete-btn');
     if (deleteBtn) {
         deleteBtn.title = showLiveOnly ? 'Delete mounted tabs in logical group' : 'Delete logical group and all tabs within';
     }
@@ -963,44 +1330,14 @@ function updateGroupElement(el, group, displayName, color) {
     // Update color styles
     // Remove old color classes
     el.className = el.className.split(' ').filter(c => !c.startsWith('group-bg-')).join(' ');
-    el.classList.add(`group-bg-${color}`);
+    el.classList.add(`group-bg-${color || 'grey'}`);
 
+    const isCollapsed = collapsed ?? view?.isGroupCollapsed?.(group.logicalId) ?? collapsedGroups.has(group.logicalId);
     // Update collapsed state
-    if (collapsedGroups.has(group.groupId)) {
+    if (isCollapsed) {
         if (!el.classList.contains('collapsed')) el.classList.add('collapsed');
     } else {
         if (el.classList.contains('collapsed')) el.classList.remove('collapsed');
-    }
-}
-
-function createTabElement(tab, session, shouldScroll, groupColor) {
-    const row = new TabRow({ document, chrome,
-        onActivate: event => handleTabClick(event, tab.logicalId),
-        onUnmount: () => {
-            // Skip tabs that have left this session; the background also resolves the current logical ID before acting.
-            if (currentSession?.logicalTabs.some(current => current.logicalId === tab.logicalId && current.liveTabIds.length)) {
-                return chrome.runtime.sendMessage({ type: 'UNMOUNT_LOGICAL_TAB', windowId: currentWindowId, logicalId: tab.logicalId });
-            }
-        },
-        onDelete: () => chrome.runtime.sendMessage({ type: 'DELETE_LOGICAL_TAB', windowId: currentWindowId, logicalId: tab.logicalId })
-    });
-    const el = row.element;
-    el.dataset.id = tab.logicalId;
-    el.dataset.type = 'tab';
-    el.draggable = true;
-    setupDragHandlers(el);
-
-    updateTabElement(el, tab, session, shouldScroll, groupColor);
-    return el;
-}
-
-function updateTabElement(el, tab, session, shouldScroll, groupColor) {
-    const isActive = session.lastActiveLogicalTabId === tab.logicalId;
-    el.tabRow.update(tab, { current: isActive, selected: selectedLogicalIds.has(tab.logicalId), groupColor, indented: Boolean(tab.groupId), displayMode: tabDisplay.mode });
-
-    // Scroll
-    if (isActive && shouldScroll) {
-        scrollElementIntoViewWithContext(el);
     }
 }
 
@@ -1059,7 +1396,7 @@ function handleTabClick(e, logicalId) {
         }
     } else if (e.shiftKey && lastSelectedLogicalId) {
         // Range selection
-        // Find range in current rendering order
+        // Find range in current rendered order (bounded visible+overscan rows; never a full-session array).
         const allItems = Array.from(tabsContainer.querySelectorAll('.tab-item'));
         const ids = allItems.map(el => el.dataset.id);
 
@@ -1070,15 +1407,8 @@ function handleTabClick(e, logicalId) {
             const start = Math.min(idx1, idx2);
             const end = Math.max(idx1, idx2);
 
-            // If ctrl not held, clear previous unless we want additive range?
-            // Standard is Shift+Click extends selection.
-            // But usually Shift+Click clears others outside range if Ctrl not held.
-            // Let's implement standard explorer behavior:
-            // Click = Select one.
-            // Ctrl+Click = Toggle one.
-            // Shift+Click = Select range from anchor (lastSelected) to current.
-
-            selectedLogicalIds.clear(); // Standard behavior
+            // Shift+Click extends selection from anchor (lastSelected) to current.
+            selectedLogicalIds.clear();
 
             for (let i = start; i <= end; i++) {
                 selectedLogicalIds.add(ids[i]);
@@ -1092,7 +1422,7 @@ function handleTabClick(e, logicalId) {
         selectedLogicalIds.add(logicalId);
         lastSelectedLogicalId = logicalId;
 
-        chrome.runtime.sendMessage({
+        sendSidebarMessage({
             type: "FOCUS_OR_MOUNT_TAB",
             windowId: currentWindowId,
             logicalId: logicalId
@@ -1101,8 +1431,8 @@ function handleTabClick(e, logicalId) {
         });
     }
 
-    // Refresh UI selection state
-    if (currentSession) renderSession(currentSession);
+    // Refresh UI selection state without rebuilding the virtual list.
+    view?.setSelectedLogicalIds?.(selectedLogicalIds);
 }
 
 function setupDragHandlers(el) {
@@ -1125,7 +1455,7 @@ function onDragStart(e) {
         selectedLogicalIds.clear();
         selectedLogicalIds.add(id);
         lastSelectedLogicalId = id;
-        if (currentSession) renderSession(currentSession);
+        view?.setSelectedLogicalIds?.(selectedLogicalIds);
     }
 
     draggedLogicalIds = Array.from(selectedLogicalIds);
@@ -1205,12 +1535,40 @@ function onDrop(e) {
     // Suppress next auto-scroll since this is a user action
     ignoreNextAutoScroll = true;
 
-    chrome.runtime.sendMessage({
+    // Derive the logical target container/group and semantic anchor from the loaded row metadata.
+    const targetNode = view?.getLoadedNode?.(targetId) ?? null;
+    const rootContainerId = view?.getRootContainerId?.() ?? currentSession?.sessionId ?? null;
+    const targetIsGroup = target?.dataset?.type === 'group' || targetNode?.kind === 'group';
+    const relation = position === 'before' || position === 'after' ? position : null;
+    let targetContainerId;
+    let anchorLogicalId;
+    let groupId = null;
+    if (targetIsGroup && position === 'inside') {
+        targetContainerId = targetId;
+        anchorLogicalId = null;
+        groupId = targetId;
+    } else {
+        targetContainerId = targetNode?.containerId ?? rootContainerId ?? targetId;
+        anchorLogicalId = targetId;
+        if (targetContainerId && targetContainerId !== rootContainerId) {
+            const parentNode = view?.getLoadedNode?.(targetContainerId) ?? null;
+            if (parentNode?.kind === 'group') groupId = targetContainerId;
+            else if (targetIsGroup && targetContainerId === targetId) groupId = targetId;
+        } else if (targetIsGroup && targetContainerId === targetId) {
+            groupId = targetId;
+        }
+    }
+
+    sendSidebarMessage({
         type: "MOVE_LOGICAL_TABS",
         windowId: currentWindowId,
-        logicalIds: draggedLogicalIds,
+        logicalIds: draggedLogicalIds.slice(),
         targetLogicalId: targetId,
-        position: position
+        position: position,
+        targetContainerId: targetContainerId,
+        anchorLogicalId: anchorLogicalId,
+        relation: relation,
+        groupId: groupId
     }).catch((err) => {
         console.error("Failed to move logical tab", err);
         alert("Failed to move logical tab. Please try again.");

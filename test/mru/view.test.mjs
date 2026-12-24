@@ -15,13 +15,13 @@ test('popup dismissal handoff is scoped to activation and leaves sidebar request
     assert.equal(activation.dismissSwitcher, undefined, 'do not mutate caller-owned request/context');
 });
 
-function fixture(currentBookmarkId = null) {
+function fixture(currentLogicalId = null) {
     assert.equal(typeof MruController, 'function', 'shared MRU controller must be implemented');
     const requests = [];
     const rows = ['a', 'b', 'c'].map(key => ({ key: `tab:${key}`, title: key }));
     const client = { request: async message => {
         requests.push(message);
-        if (message.type === 'MRU_QUERY') return { items: rows, total: rows.length, context: { sourceWindowId: 1, sourceSessionId: 's', liveOnly: false, currentBookmarkId } };
+        if (message.type === 'MRU_QUERY') return { items: rows, total: rows.length, context: { sourceWindowId: 1, sourceSessionId: 's', liveOnly: false, currentLogicalId } };
         return { success: true };
     } };
     const controller = new MruController({ client, context: { sourceWindowId: 1, sourceSessionId: 's' }, onChange: () => {} });
@@ -35,7 +35,7 @@ test('row mutations preserve query/cursor, refresh their snapshot, and never act
     await controller.search('fixture');
     controller.selectedKey = 'tab:b';
     await controller.mutate('MRU_UNMOUNT', 'tab:a');
-    assert.deepEqual(requests.at(-2), { sourceWindowId: 1, sourceSessionId: 's', liveOnly: false, currentBookmarkId: null, type: 'MRU_UNMOUNT', key: 'tab:a' });
+    assert.deepEqual(requests.at(-2), { sourceWindowId: 1, sourceSessionId: 's', liveOnly: false, currentLogicalId: null, type: 'MRU_UNMOUNT', key: 'tab:a' });
     assert.equal(requests.at(-1).type, 'MRU_QUERY');
     assert.equal(requests.at(-1).query, 'fixture');
     assert.equal(controller.selectedKey, 'tab:b');
@@ -129,7 +129,7 @@ test('a current-tab change resets the cursor but ordinary refresh keeps its iden
     await controller.keyDown('End');
     assert.equal(controller.selectedKey, 'tab:c');
     rows.splice(0, rows.length, ...['b', 'a', 'c'].map(key => ({ key: `tab:${key}` })));
-    client.request = async () => ({ items: rows, total: rows.length, context: { sourceWindowId: 1, currentBookmarkId: 'b' } });
+    client.request = async () => ({ items: rows, total: rows.length, context: { sourceWindowId: 1, currentLogicalId: 'b' } });
     await controller.refresh();
     assert.equal(controller.currentKey, 'tab:b');
     assert.equal(controller.selectedKey, 'tab:a');
@@ -150,7 +150,7 @@ test('only-current and filtered-current results keep navigable keyboard defaults
 test('returning Home from older pages selects the first row rather than skipping current', async () => {
     const { controller, client, rows } = fixture('a');
     controller.pageSize = 2;
-    client.request = async message => ({ items: rows.slice(message.offset, message.offset + message.limit), total: rows.length, context: { currentBookmarkId: 'a' } });
+    client.request = async message => ({ items: rows.slice(message.offset, message.offset + message.limit), total: rows.length, context: { currentLogicalId: 'a' } });
     await controller.refresh();
     await controller.keyDown('End');
     assert.equal(controller.offset, 2);
@@ -162,14 +162,14 @@ test('returning Home from older pages selects the first row rather than skipping
 test('current change on an older page returns to page one without stale page-selection effects', async () => {
     const client = new DelayedMruClient(5);
     const request = client.request.bind(client);
-    let currentBookmarkId = '0';
-    client.request = async message => ({ ...await request(message), context: { currentBookmarkId } });
-    const controller = new MruController({ client, context: { currentBookmarkId: '0' } });
+    let currentLogicalId = '0';
+    client.request = async message => ({ ...await request(message), context: { currentLogicalId } });
+    const controller = new MruController({ client, context: { currentLogicalId: '0' } });
     controller.pageSize = 2;
     await controller.page(2);
     client.delay = true;
     const page = controller.page(4, true);
-    currentBookmarkId = '1';
+    currentLogicalId = '1';
     client.pending[0].resolve();
     // Wait for the refresh continuation to request the new first page, without timing sleeps.
     for (let i = 0; i < 8 && client.pending.length < 2; i++) await Promise.resolve();
@@ -187,9 +187,9 @@ for (const key of ['Home', 'ArrowUp']) {
     test(`current change during pending ${key} cannot override the reset cursor on page one`, async () => {
         const client = new DelayedMruClient(6);
         const request = client.request.bind(client);
-        let currentBookmarkId = '0';
-        client.request = async message => ({ ...await request(message), context: { currentBookmarkId } });
-        const controller = new MruController({ client, context: { currentBookmarkId: '0' } });
+        let currentLogicalId = '0';
+        client.request = async message => ({ ...await request(message), context: { currentLogicalId } });
+        const controller = new MruController({ client, context: { currentLogicalId: '0' } });
         controller.pageSize = 3;
         await controller.page(3);
         assert.equal(controller.selectedKey, 'tab:3');
@@ -197,7 +197,7 @@ for (const key of ['Home', 'ArrowUp']) {
         client.delay = true;
         const navigation = controller.keyDown(key);
         assert.equal(client.pending[0].message.offset, 0);
-        currentBookmarkId = '1';
+        currentLogicalId = '1';
         client.pending[0].resolve();
         await navigation;
         assert.equal(controller.currentKey, 'tab:1');

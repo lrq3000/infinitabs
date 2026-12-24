@@ -14,6 +14,12 @@
       --options-border: #ddd;
       --options-saved: green;
       --options-focus: #1769aa;
+      --options-notice-bg: #fff8e1;
+      --options-notice-border: #f0c36d;
+      --options-error-bg: #fdecea;
+      --options-error-border: #d93025;
+      --options-error-text: #8a1c13;
+      --options-panel-bg: #f7f7f7;
     }
 
     :root.dark-mode {
@@ -24,6 +30,12 @@
       --options-border: #3e3e42;
       --options-saved: #73c991;
       --options-focus: #60a5fa;
+      --options-notice-bg: #3a3320;
+      --options-notice-border: #8a6d2f;
+      --options-error-bg: #3d2321;
+      --options-error-border: #b3261e;
+      --options-error-text: #f6b8b2;
+      --options-panel-bg: #262626;
     }
 
     body {
@@ -67,6 +79,26 @@
     #hotkeys-settings button { cursor: pointer; font: inherit; padding: 5px 8px; }
     #hotkeys-settings button[data-recording] { outline: 2px solid var(--options-focus); }
     #hotkeys-status { font-size: 13px; min-height: 1.4em; }
+    .hidden { display: none !important; }
+    .shadow-panel { background: var(--options-panel-bg); border: 1px solid var(--options-border); border-radius: 6px; padding: 12px; margin-top: 10px; }
+    .shadow-notice { background: var(--options-notice-bg); border: 1px solid var(--options-notice-border); border-radius: 4px; padding: 8px 10px; font-size: 13px; margin-top: 8px; }
+    .shadow-error { background: var(--options-error-bg); border: 1px solid var(--options-error-border); color: var(--options-error-text); border-radius: 4px; padding: 8px 10px; font-size: 13px; margin-top: 8px; }
+    .shadow-status-grid { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 13px; margin-top: 10px; }
+    .shadow-status-grid dt { color: var(--options-muted); }
+    .shadow-status-grid dd { margin: 0; }
+    .shadow-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
+    .shadow-buttons button, .shadow-inline-button { cursor: pointer; font: inherit; padding: 5px 10px; border: 1px solid var(--options-border); border-radius: 4px; background: var(--options-bg); color: var(--options-text); }
+    .shadow-buttons button:disabled, .shadow-inline-button:disabled { cursor: not-allowed; opacity: 0.55; }
+    .shadow-inline-button.danger { color: var(--options-error-text); border-color: var(--options-error-border); }
+    .shadow-policy-list { margin: 8px 0 0 0; padding-left: 20px; font-size: 13px; }
+    .shadow-policy-list li { margin-bottom: 4px; }
+    .shadow-source-row, .shadow-conflict-row { border: 1px solid var(--options-border); border-radius: 4px; padding: 10px; margin-top: 8px; background: var(--options-bg); font-size: 13px; }
+    .shadow-conflict-details { margin: 6px 0; font-size: 12px; color: var(--options-muted); white-space: pre-wrap; word-break: break-word; }
+    .shadow-conflict-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center; }
+    .shadow-badge { display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--options-focus); color: #fff; font-size: 12px; text-align: center; margin-left: 4px; }
+    .shadow-confirm-box { border: 1px dashed var(--options-error-border); border-radius: 4px; padding: 8px; margin-top: 8px; font-size: 13px; }
+    .shadow-confirm-box label { display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; }
+    .shadow-inline-input { width: 70px; }
   </style>
 </head>
 
@@ -162,6 +194,87 @@
     <p id="mru-recovery-status" role="status" style="font-size: 12px;"></p>
     <p style="font-size: 12px;">MRU follows the sidebar’s Live Only toggle. Configure the switcher and Previous tab shortcuts at chrome://extensions/shortcuts. Private-window MRU is not supported in this release.</p>
   </div>
+
+  <section class="option-group" id="bookmark-shadow-section" aria-labelledby="bookmark-shadow-heading">
+    <h2 id="bookmark-shadow-heading" style="font-size: 16px;">Smart Bookmark Shadow</h2>
+    <p class="help-text">IndexedDB is the authoritative store. While Smart Bookmark Shadow is enabled, sessions are mirrored to bookmark folders using coalesced exports; bookmark snapshots can lag behind IndexedDB until the next export.</p>
+    <label>
+      <input type="checkbox" id="bookmarkShadowEnabled" checked>
+      Smart Bookmark Shadow (mirror sessions to bookmarks)
+    </label>
+    <p id="bookmark-shadow-disabled-notice" class="shadow-notice hidden" role="status">Smart Bookmark Shadow is disabled. IndexedDB remains authoritative, and bookmarks are a stale snapshot until you re-enable it; external bookmark edits are not imported. Outbox changes continue to be coalesced locally while disabled and are exported when you re-enable Smart Bookmark Shadow.</p>
+    <div class="shadow-panel">
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <label>
+          Quiet delay (minutes):
+          <input type="number" id="bookmark-shadow-quiet-delay-minutes" class="shadow-inline-input" min="0.25" max="60" step="0.25" value="2">
+        </label>
+        <label>
+          Max delay (minutes):
+          <input type="number" id="bookmark-shadow-max-delay-minutes" class="shadow-inline-input" min="0.25" step="0.25" value="10">
+        </label>
+        <div class="help-text">Quiet delay accepts 0.25–60 minutes (default 2) and must not exceed max delay. Max delay defaults to 10 minutes and is clamped to at least the quiet delay (finite number only). Changes apply on change or blur.</div>
+      </div>
+      <div style="margin-top: 12px;">
+        <strong style="font-size: 13px;">External bookmark policies (read-only current defaults)</strong>
+        <ul class="shadow-policy-list" id="bookmark-shadow-policies">
+          <li>External content imports: unmounted tabs only (<code>externalContentImport: 'unmounted-only'</code>) — edits to open tabs become conflicts instead of navigating live tabs.</li>
+          <li>External order imports: nonconflicting only (<code>externalOrderImport: 'nonconflicting'</code>) — bookmark reorders import only when no local reorder is pending.</li>
+          <li>External deletions: confirm (<code>externalDeletePolicy: 'confirm'</code>) — removing a bookmark keeps logical tabs and creates a conflict for explicit resolution.</li>
+          <li>Live bookmark changes: never auto-navigate (<code>externalLiveChangePolicy: 'never-auto-navigate'</code>) — external bookmark edits never rewrite open tabs automatically.</li>
+          <li>Manual bookmarks in managed folders: included (<code>importManualBookmarksInManagedFolders: true</code>) — manual bookmarks added inside managed session/group folders import as new logical tabs.</li>
+        </ul>
+      </div>
+      <dl class="shadow-status-grid" id="bookmark-shadow-status">
+        <dt>Enabled state</dt><dd id="bookmark-shadow-status-enabled" role="status">Enabled — bookmark shadow active</dd>
+        <dt>Pending outbox changes</dt><dd id="bookmark-shadow-pending-outbox">0</dd>
+        <dt>Pending inbox changes</dt><dd id="bookmark-shadow-pending-inbox">0</dd>
+        <dt>Unresolved conflicts</dt><dd id="bookmark-shadow-unresolved-conflicts">0</dd>
+        <dt>Missing folders</dt><dd id="bookmark-shadow-missing-folders">0</dd>
+        <dt>Last successful export</dt><dd id="bookmark-shadow-last-export">Never</dd>
+        <dt>Last error</dt><dd id="bookmark-shadow-last-error">None</dd>
+      </dl>
+      <div id="bookmark-shadow-last-error-box" class="shadow-error hidden" role="alert"></div>
+      <div id="bookmark-shadow-action-error" class="shadow-error hidden" role="alert"></div>
+      <div id="bookmark-shadow-action-notice" class="shadow-notice hidden" role="status"></div>
+      <div class="shadow-buttons">
+        <button type="button" id="bookmark-shadow-refresh">Refresh status</button>
+        <button type="button" id="bookmark-shadow-sync-now">Sync bookmarks now</button>
+        <button type="button" id="bookmark-shadow-restore-open">Restore from bookmarks…</button>
+        <button type="button" id="bookmark-shadow-resolve-conflicts">Resolve bookmark conflicts…<span class="shadow-badge hidden" id="bookmark-shadow-conflict-badge">0</span></button>
+      </div>
+      <div class="help-text" id="bookmark-shadow-sync-help">Sync bookmarks now writes pending IndexedDB changes to bookmarks. When shadow is disabled this button is unavailable because exports run only after re-enabling.</div>
+    </div>
+
+    <div id="bookmark-shadow-restore-panel" class="shadow-panel hidden" aria-labelledby="bookmark-shadow-restore-heading">
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+        <strong id="bookmark-shadow-restore-heading" style="font-size: 14px;">Restore from bookmarks</strong>
+        <button type="button" class="shadow-inline-button" id="bookmark-shadow-restore-close">Close</button>
+      </div>
+      <p class="shadow-notice">Warning: restoring replaces or overwrites local logical state from the bookmark snapshot. IndexedDB changes made since the last successful bookmark export may be lost unless you back them up first, and shadow freshness is bounded by the last export time.</p>
+      <div id="bookmark-shadow-restore-sources" aria-live="polite"></div>
+      <div id="bookmark-shadow-restore-confirmation" class="shadow-confirm-box hidden">
+        <div id="bookmark-shadow-restore-confirm-text"></div>
+        <label>
+          <input type="checkbox" id="bookmark-shadow-restore-confirm-checkbox">
+          I understand this restore overwrites local IndexedDB state from the bookmark snapshot.
+        </label>
+        <div class="shadow-buttons">
+          <button type="button" class="shadow-inline-button danger" id="bookmark-shadow-restore-confirm-button" disabled>Confirm restore</button>
+          <button type="button" class="shadow-inline-button" id="bookmark-shadow-restore-confirm-cancel">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="bookmark-shadow-conflicts-panel" class="shadow-panel hidden" aria-labelledby="bookmark-shadow-conflicts-heading">
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+        <strong id="bookmark-shadow-conflicts-heading" style="font-size: 14px;">Resolve bookmark conflicts</strong>
+        <button type="button" class="shadow-inline-button" id="bookmark-shadow-conflicts-close">Close</button>
+      </div>
+      <p class="help-text" id="bookmark-shadow-conflicts-summary">Pending conflicts require explicit resolution; nothing is deleted or overwritten automatically.</p>
+      <div id="bookmark-shadow-conflicts-list" aria-live="polite"></div>
+    </div>
+  </section>
 
   <script type="module" src="options.js"></script>
 </body>

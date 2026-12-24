@@ -5,31 +5,42 @@ export class MruService {
         this.recencyStore = recencyStore;
         this.recoveryStore = recoveryStore;
         this.catalog = new Map();
-        this.lastViewedBookmarkId = null;
+        this.lastViewedLogicalId = null;
     }
 
     setCatalog(tabs) {
-        this.catalog = new Map(tabs.map(tab => [tab.bookmarkId, {
+        // Group nodes are structural containers, never switchable tabs; filter defensively even though the adapter already excludes them.
+        this.catalog = new Map(tabs.filter(tab => tab && tab.logicalId && tab.kind !== 'group').map(tab => [tab.logicalId, {
             ...tab, searchTitle: MruSearch.normalize(tab.title), searchUrl: MruSearch.normalize(tab.url)
         }]));
     }
 
-    async observeView({ bookmarkId, isFocused, isIncognito = false }) {
-        if (!isFocused || isIncognito || !this.catalog.has(bookmarkId) || this.lastViewedBookmarkId === bookmarkId) return;
-        await this.recencyStore.touch(bookmarkId);
-        this.lastViewedBookmarkId = bookmarkId;
+    upsertCatalogTab(tab) {
+        if (!tab || !tab.logicalId || tab.kind === 'group') return;
+        this.catalog.set(tab.logicalId, {
+            ...tab, searchTitle: MruSearch.normalize(tab.title), searchUrl: MruSearch.normalize(tab.url)
+        });
     }
 
-    matchCandidate(item, { sourceSessionId, liveOnly, allSessions, excludeBookmarkId, terms }) {
-        if (item.private || (!allSessions && item.sessionId !== sourceSessionId) || (!item.deleted && item.bookmarkId === excludeBookmarkId) || (liveOnly && !item.liveTabIds?.length)) return null;
+    async observeView({ logicalId, isFocused, isIncognito = false }) {
+        if (!isFocused || isIncognito || !this.catalog.has(logicalId) || this.lastViewedLogicalId === logicalId) return;
+        await this.recencyStore.touch(logicalId);
+        this.lastViewedLogicalId = logicalId;
+    }
+
+    matchCandidate(item, { sourceSessionId, liveOnly, allSessions, excludeLogicalId, terms }) {
+        if (item.private || (!allSessions && item.sessionId !== sourceSessionId) || (!item.deleted && item.logicalId === excludeLogicalId) || (liveOnly && !item.liveTabIds?.length)) return null;
         return MruSearch.match(terms, item);
     }
 
-    async query({ sourceSessionId, liveOnly = false, allSessions = false, query = '', currentBookmarkId, excludeBookmarkId, offset = 0, limit = 50 } = {}) {
+    async query({ sourceSessionId, liveOnly = false, allSessions = false, query = '', currentLogicalId = null, currentBookmarkId = null, excludeLogicalId = null, excludeBookmarkId = null, offset = 0, limit = 50 } = {}) {
+        // Accept legacy bookmark-named context fields for one release at the service boundary only; every internal lookup uses logicalId.
+        const currentId = currentLogicalId ?? currentBookmarkId ?? null;
+        const excludeId = excludeLogicalId ?? excludeBookmarkId ?? null;
         await this.recencyStore.ready();
         const visits = this.recencyStore.entries().map(visit => {
-            const tab = this.catalog.get(visit.bookmarkId);
-            return tab ? { ...tab, ...visit, key: `tab:${tab.bookmarkId}`, deleted: false } : null;
+            const tab = this.catalog.get(visit.logicalId);
+            return tab ? { ...tab, ...visit, key: `tab:${tab.logicalId}`, deleted: false } : null;
         }).filter(Boolean);
         const deleted = liveOnly ? [] : (await this.recoveryStore.list()).map(record => ({
             ...record, key: `deleted:${record.recoveryId}`, sessionId: record.sourceSessionId, liveTabIds: [], deleted: true
@@ -38,15 +49,15 @@ export class MruService {
         // The surviving list is already MRU ordered; only the independently bounded recovery list needs sorting. Merge in linear time, keeping surviving tabs first on equal timestamps.
         const buckets = Array.from({ length: 7 }, () => []);
         const terms = MruSearch.prepare(query);
-        const filters = { sourceSessionId, liveOnly, allSessions, excludeBookmarkId, terms };
-        const candidate = this.catalog.get(currentBookmarkId);
+        const filters = { sourceSessionId, liveOnly, allSessions, excludeLogicalId: excludeId, terms };
+        const candidate = this.catalog.get(currentId);
         // Showing an active source tab does not manufacture a visit, even if the worker has not recorded its activation yet.
-        let current = candidate ? { ...candidate, key: `tab:${candidate.bookmarkId}`, deleted: false } : null;
+        let current = candidate ? { ...candidate, key: `tab:${candidate.logicalId}`, deleted: false } : null;
         let i = 0, j = 0;
         while (i < visits.length || j < deleted.length) {
             const item = i < visits.length && (j >= deleted.length || visits[i].lastViewedAt >= deleted[j].lastViewedAt) ? visits[i++] : deleted[j++];
             // Retain any existing visit metadata, but never emit current twice or let relevance place it below an older match.
-            if (!item.deleted && item.bookmarkId === currentBookmarkId) { current = item; continue; }
+            if (!item.deleted && item.logicalId === currentId) { current = item; continue; }
             const tier = this.matchCandidate(item, filters);
             if (tier !== null) buckets[tier].push(item);
         }

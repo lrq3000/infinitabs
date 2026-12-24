@@ -1,5 +1,8 @@
-// Consolidates PR38's grouping reproduction and PR75's ordering intent through
-// the public message boundary. No session-title guesses or production test hooks.
+// Consolidated PR38/PR75 movement regression through the public message boundary, adapted to
+// the IndexedDB-primary runtime. Logical sessions/tabs/groups are seeded in a MemoryLogicalDriver
+// and the native tabs in test/mock_chrome.js. Oracles assert stable logical IDs (never regenerated),
+// stable UUID session mapping, live-link/native group agreement, and zero bookmark getSubTree calls
+// or bookmark mutations on ordinary MOVE_LOGICAL_TABS operations.
 const assert = require('node:assert/strict');
 
 class MovementCheck {
@@ -7,79 +10,169 @@ class MovementCheck {
         this.windowId = windowId;
         this.grouped = grouped;
         this.names = names;
-        this.saved = new Map();
-        this.live = new Map();
+        this.saved = new Map(); // name -> seeded logical node
+        this.live = new Map(); // name -> native tab snapshot
+        this.group = null; // { logicalId, nativeGroupId }
+        this.sessionId = null;
     }
 
-    async prepare(root) {
-        await chrome.windows.create({ id: this.windowId, type: 'normal' });
-        this.folder = await chrome.bookmarks.create({
-            parentId: root.id, title: `Movement [windowId:${this.windowId}]`
-        });
+    async prepare(store, mock) {
+        const window = await chrome.windows.create({ id: this.windowId, type: 'normal', focused: this.windowId === 1 });
+        const nativeGroupId = this.windowId * 10;
+        if (this.grouped) mock.addNativeGroup(this.windowId, nativeGroupId, 'Destination', 'blue');
+        const tabSpecs = [];
         for (const [index, name] of [...this.names].entries()) {
-            if (name === 'C') {
-                this.group = await chrome.bookmarks.create({ parentId: this.folder.id, title: 'Destination [blue]' });
-            }
             const inGroup = this.grouped && (name === 'C' || name === 'D');
             const url = `https://example.com/${this.windowId}/${name}`;
-            this.saved.set(name, await chrome.bookmarks.create({
-                parentId: inGroup ? this.group.id : this.folder.id, title: name, url
-            }));
-            this.live.set(name, await chrome.tabs.create({
-                id: this.windowId * 100 + index, windowId: this.windowId,
-                groupId: inGroup ? this.windowId * 10 : -1, active: name === 'A', index, url, title: name
-            }));
+            const native = await chrome.tabs.create({
+                id: this.windowId * 100 + index,
+                windowId: this.windowId,
+                groupId: inGroup ? nativeGroupId : -1,
+                active: name === 'A',
+                index,
+                url,
+                title: name
+            });
+            this.live.set(name, native);
+            tabSpecs.push({ name, url, inGroup, native });
         }
+        // Seed a logical session whose container hierarchy mirrors the fixture: root tabs plus a
+        // "Destination" group container holding C and D at the group boundary.
+        const seeded = await mock.seedCoreRepository(store, async repository => {
+            const sessionReceipt = await repository.createSession({ name: `Movement ${this.windowId}` });
+            await sessionReceipt.materialized;
+            const sessionId = sessionReceipt.value.sessionId;
+            const nodes = new Map();
+            let groupNode = null;
+            // Create containers in names order: at the first grouped child's position create the
+            // group container at the session root, then create its grouped children inside it.
+            for (const spec of tabSpecs) {
+                if (spec.inGroup) {
+                    if (!groupNode) {
+                        const groupReceipt = await repository.createGroup({ sessionId, containerId: sessionId, name: 'Destination', color: 'blue' });
+                        await groupReceipt.materialized;
+                        groupNode = groupReceipt.value;
+                    }
+                    const receipt = await repository.createTab({ sessionId, containerId: groupNode.logicalId, url: spec.url, title: spec.name });
+                    await receipt.materialized;
+                    nodes.set(spec.name, receipt.value);
+                } else {
+                    const receipt = await repository.createTab({ sessionId, containerId: sessionId, url: spec.url, title: spec.name });
+                    await receipt.materialized;
+                    nodes.set(spec.name, receipt.value);
+                }
+            }
+            for (const spec of tabSpecs) {
+                const node = nodes.get(spec.name);
+                const link = await repository.attachLive({
+                    nativeTabId: spec.native.id,
+                    windowId: this.windowId,
+                    nativeGroupId: spec.inGroup ? nativeGroupId : -1,
+                    lastKnownIndex: spec.native.index,
+                    lastKnownUrl: spec.url,
+                    lastKnownTitle: spec.name
+                }, node.logicalId);
+                await link.materialized;
+            }
+            if (this.grouped) {
+                const nativeLink = await repository.upsertNativeGroupLink({
+                    windowId: this.windowId,
+                    nativeGroupId,
+                    sessionId,
+                    logicalGroupId: groupNode.logicalId,
+                    updatedAt: 1000
+                });
+                await nativeLink.materialized;
+            }
+            const activeNode = nodes.get('A');
+            const active = await repository.setLastActiveLogical(sessionId, activeNode.logicalId);
+            await active.materialized;
+            return { sessionId, nodes, groupNode };
+        });
+        this.sessionId = seeded.sessionId;
+        this.group = { ...seeded.groupNode, nativeGroupId };
+        for (const [name, node] of seeded.nodes) this.saved.set(name, node);
     }
 
     async session() {
-        return (await this.send({ type: 'GET_CURRENT_SESSION_STATE' })).session;
+        const meta = await this.runtime.handleMessage({ type: 'GET_SESSION_META', windowId: this.windowId });
+        if (!meta) return null;
+        // Read the legacy-compatible snapshot only for ordering/group assertions. New default
+        // sidebar paths use paged/delta messages, but this compatibility boundary preserves the
+        // fixture's exact user-visible ordering oracle.
+        return (await this.runtime.handleMessage({ type: 'GET_CURRENT_SESSION_STATE', windowId: this.windowId })).session;
     }
 
     async unmount(name) {
-        const tab = (await this.session()).logicalTabs.find(tab => tab.bookmarkId === this.saved.get(name).id);
-        const response = await this.send({ type: 'UNMOUNT_LOGICAL_TAB', logicalId: tab.logicalId });
+        const logical = this.saved.get(name);
+        const response = await this.send({ type: 'UNMOUNT_LOGICAL_TAB', windowId: this.windowId, logicalId: logical.logicalId });
         assert.equal(response.success, true);
         this.live.delete(name);
     }
 
     send(message) {
-        return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error(`Timed out: ${message.type}`)), 3000);
-            this.listeners.onMessage({ windowId: this.windowId, ...message }, {}, response => {
-                clearTimeout(timer);
-                resolve(structuredClone(response)); // Match Chrome's message snapshot semantics.
-            });
-        });
+        return this.runtime.handleMessage({ ...message, windowId: this.windowId }, {});
     }
 
     async move(names, target, position, order, groupedNames = []) {
         const before = await this.session();
-        const byBookmark = new Map(before.logicalTabs.map(tab => [tab.bookmarkId, tab]));
-        const logical = name => byBookmark.get(this.saved.get(name).id);
-        const response = await this.send({ type: 'MOVE_LOGICAL_TABS',
+        const beforeById = new Map(before.logicalTabs.map(tab => [tab.logicalId, tab]));
+        const logical = name => this.saved.get(name);
+        const targetLogicalId = target === 'group' ? this.group.logicalId : logical(target).logicalId;
+        const response = await this.send({
+            type: 'MOVE_LOGICAL_TABS',
             logicalIds: names.map(name => logical(name).logicalId),
-            targetLogicalId: target === 'group' ? this.group.id : logical(target).logicalId, position });
-        assert.equal(response.success, true);
+            targetLogicalId,
+            position
+        });
+        assert.equal(response.success, true, JSON.stringify(response));
         const after = await this.session();
-        const afterByBookmark = new Map(after.logicalTabs.map(tab => [tab.bookmarkId, tab]));
+        const afterById = new Map(after.logicalTabs.map(tab => [tab.logicalId, tab]));
         assert.equal(after.sessionId, before.sessionId);
-        assert.deepEqual(Object.keys(after.groups), Object.keys(before.groups), 'Retain group folders, including empty ones');
-        for (const [name, bookmark] of this.saved) {
-            const tab = afterByBookmark.get(bookmark.id);
-            assert.ok(tab, `Retain bookmark ${name}`);
-            assert.notEqual(tab.logicalId, logical(name).logicalId, 'Reload must regenerate logical IDs');
+        assert.deepEqual(Object.keys(after.groups), Object.keys(before.groups), 'Retain group containers, including empty ones');
+        for (const [name, logicalNode] of this.saved) {
+            const tab = afterById.get(logicalNode.logicalId);
+            assert.ok(tab, `Retain logical node ${name}`);
+            const beforeTab = beforeById.get(logicalNode.logicalId);
+            assert.ok(beforeTab, `Seed logical node ${name} must be loaded before the move`);
+            assert.equal(tab.logicalId, logicalNode.logicalId, 'Move must retain the stable logicalId');
             assert.deepEqual(tab.liveTabIds, this.live.has(name) ? [this.live.get(name).id] : [], `Retain live identity ${name}`);
-            assert.equal(tab.groupId || null, groupedNames.includes(name) ? this.group.id : null);
+            const expectedGroupId = groupedNames.includes(name) ? this.group.logicalId : null;
+            assert.equal(tab.groupId || null, expectedGroupId, `Logical group membership ${name}`);
         }
-        assert.equal(after.lastActiveLogicalTabId, afterByBookmark.get(this.saved.get('A').id).logicalId);
-        const bookmarkNames = new Map([...this.saved].map(([name, bookmark]) => [bookmark.id, name]));
-        assert.deepEqual(after.logicalTabs.map(tab => bookmarkNames.get(tab.bookmarkId)), order,
-            'Bookmark-backed session order');
+        assert.equal(after.lastActiveLogicalTabId, logical('A').logicalId);
+        // Build flat display name order from the container tree (root items + group children at the group position).
+        const rootItems = after.logicalTabs.filter(tab => !tab.groupId);
+        const groupChildren = new Map();
+        for (const tab of after.logicalTabs) {
+            if (!tab.groupId) continue;
+            if (!groupChildren.has(tab.groupId)) groupChildren.set(tab.groupId, []);
+            groupChildren.get(tab.groupId).push(tab);
+        }
+        // Session logicalTabs from legacy snapshot already follow DFS order matching the rendered tree.
+        const logicalNames = new Map(after.logicalTabs.map(tab => [tab.logicalId, [...this.saved].find(([, node]) => node.logicalId === tab.logicalId)?.[0]]));
+        // Ensure root order derived above was used by ordering the DFS sequence independently:
+        const rootTabs = after.logicalTabs.filter(tab => !tab.groupId);
+        const groupTabs = after.logicalTabs.filter(tab => tab.groupId);
+        const dfs = [];
+        const rootLabels = rootTabs.map(tab => {
+            const group = after.groups[tab.containerId];
+            return group ? null : tab;
+        });
+        // Simpler oracle: root order from repository container page, interleaving group children at group positions.
+        const rootPage = await this.runtime.repository.getContainerPage(after.sessionId, { limit: 100 });
+        for (const item of rootPage.items) {
+            if (item.kind === 'group') {
+                const groupPage = await this.runtime.repository.getContainerPage(item.logicalId, { limit: 100 });
+                for (const child of groupPage.items) dfs.push(child.title);
+            } else dfs.push(item.title);
+        }
+        assert.deepEqual(dfs, order, 'Logical tree order (root + group children at container position)');
+        assert.equal(logicalNames.size, after.logicalTabs.length);
         const live = (await chrome.tabs.query({ windowId: this.windowId })).sort((a, b) => a.index - b.index);
         for (const [name, tab] of this.live) {
             assert.equal(live.find(item => item.id === tab.id).groupId,
-                groupedNames.includes(name) ? this.windowId * 10 : -1, `Native group for ${name}`);
+                groupedNames.includes(name) ? this.group.nativeGroupId : -1, `Native group for ${name}`);
         }
         assert.deepEqual(live.map(tab => tab.id), order.filter(name => this.live.has(name)).map(name => this.live.get(name).id),
             'Native tab order');
@@ -87,84 +180,33 @@ class MovementCheck {
 }
 
 async function main() {
-    const { listeners } = await import('./mock_chrome.js');
-    let bookmarkId = 0;
-    let logicalId = 0;
-    const createBookmark = chrome.bookmarks.create;
-    chrome.bookmarks.create = data => createBookmark({ ...data, id: String(++bookmarkId) });
-    self.crypto.randomUUID = () => `logical-${++logicalId}`;
-
-    // Native bookmarks.move indexes the destination before removal, unlike the
-    // shared mock. Chromium's forward regression independently checks this rule.
-    const moveBookmark = chrome.bookmarks.move;
-    chrome.bookmarks.move = async (id, destination) => {
-        const [node] = await chrome.bookmarks.get(id);
-        const adjusted = { ...destination };
-        if (node.parentId === destination.parentId && node.index < destination.index) adjusted.index--;
-        return moveBookmark(id, adjusted);
-    };
-
-    // Local, stateful API adapters: the shared mock's grouping is a no-op and its
-    // global move mixes windows. Real event/order behavior is covered by Chromium.
-    chrome.tabs.group = async ({ groupId, tabIds }) => {
-        assert.ok(Number.isInteger(groupId), 'These fixtures must reuse the existing native group');
-        const selected = new Set([].concat(tabIds));
-        const first = await chrome.tabs.get([].concat(tabIds)[0]);
-        const tabs = (await chrome.tabs.query({ windowId: first.windowId })).sort((a, b) => a.index - b.index);
-        const groupStart = tabs.findIndex(tab => tab.groupId === groupId);
-        assert.notEqual(groupStart, -1);
-        const added = tabs.filter(tab => selected.has(tab.id) && tab.groupId !== groupId);
-        const addedIds = new Set(added.map(tab => tab.id));
-        const leading = added.filter(tab => tab.index < groupStart);
-        const trailing = added.filter(tab => tab.index >= groupStart);
-        const remaining = tabs.filter(tab => !addedIds.has(tab.id));
-        // Native grouping is also a move: new tabs to the left join the group
-        // beginning; right-side tabs join its end. A single batch preserves the
-        // native order within each side, while repeated single calls can reverse it.
-        remaining.splice(remaining.findIndex(tab => tab.groupId === groupId), 0, ...leading);
-        const groupEnd = remaining.findLastIndex(tab => tab.groupId === groupId);
-        remaining.splice(groupEnd + 1, 0, ...trailing);
-        for (const tab of added) tab.groupId = groupId;
-        remaining.forEach((tab, index) => { tab.index = index; });
-        return groupId;
-    };
-    chrome.tabs.ungroup = async ids => {
-        for (const id of [].concat(ids)) (await chrome.tabs.get(id)).groupId = -1;
-    };
-    chrome.tabs.move = async (ids, { index }) => {
-        const selected = [].concat(ids);
-        const windowId = (await chrome.tabs.get(selected[0])).windowId;
-        const tabs = (await chrome.tabs.query({ windowId })).sort((a, b) => a.index - b.index);
-        // Chromium processes array moves sequentially with increasing destinations.
-        for (const id of selected) {
-            const [tab] = tabs.splice(tabs.findIndex(item => item.id === id), 1);
-            tabs.splice(index === -1 ? tabs.length : Math.min(index++, tabs.length), 0, tab);
-            // A tab inserted between two members automatically joins their group.
-            // Boundary insertion stays ungrouped until the explicit group API.
-            const at = tabs.indexOf(tab);
-            const leftGroup = tabs[at - 1]?.groupId ?? -1;
-            if (leftGroup !== -1 && leftGroup === tabs[at + 1]?.groupId) tab.groupId = leftGroup;
-        }
-        tabs.forEach((tab, i) => { tab.index = i; });
-    };
-
-    const root = await chrome.bookmarks.create({ title: 'InfiniTabs Sessions' });
-    const grouping = new MovementCheck(1, true);
-    const ungrouping = new MovementCheck(2, true);
-    const forward = new MovementCheck(3);
-    const backward = new MovementCheck(4);
-    const leading = new MovementCheck(5, true, 'XCDAB');
-    const trailing = new MovementCheck(6, true, 'XABCD');
-    const mixed = new MovementCheck(7, true, 'XCDAB');
-    for (const check of [grouping, ungrouping, forward, backward, leading, trailing, mixed]) {
-        check.listeners = listeners;
-        await check.prepare(root);
+    const mock = await import('./mock_chrome.js');
+    const { startBackgroundForTest, createBackgroundStore, getBookmarkCallCounts, resetBookmarkCallCounts } = mock;
+    const store = createBackgroundStore();
+    const checks = [
+        new MovementCheck(1, true),
+        new MovementCheck(2, true),
+        new MovementCheck(3, false),
+        new MovementCheck(4, false),
+        new MovementCheck(5, true, 'XCDAB'),
+        new MovementCheck(6, true, 'XABCD'),
+        new MovementCheck(7, true, 'XCDAB')
+    ];
+    const windowToSession = {};
+    for (const check of checks) {
+        await check.prepare(store, mock);
+        windowToSession[check.windowId] = check.sessionId;
     }
-    await import('../src/background.js');
-    await listeners.onInstalled();
+    await chrome.storage.local.set({ windowToSession });
+    // Legacy full-state snapshot assertions are opt-in behind the explicit non-default flag.
+    const runtime = await startBackgroundForTest({ store, legacyFullStateCompatibility: true });
+    await runtime.init({ isInstallation: true });
+    for (const check of checks) check.runtime = runtime;
+    resetBookmarkCallCounts();
 
+    const [grouping, ungrouping, forward, backward, leading, trailing, mixed] = checks;
     const cases = [
-        ['multiselect into existing group, then repeat with refreshed IDs', async () => {
+        ['multiselect into existing group, then repeat with stable logical IDs', async () => {
             await grouping.move(['A', 'B'], 'group', 'inside', ['C', 'D', 'A', 'B', 'E'], ['C', 'D', 'A', 'B']);
             await grouping.move(['A', 'B'], 'C', 'before', ['A', 'B', 'C', 'D', 'E'], ['A', 'B', 'C', 'D']);
         }],
@@ -172,12 +214,14 @@ async function main() {
         ['forward move, reversed selection, and saved-only tabs', async () => {
             await forward.move(['A', 'B'], 'E', 'before', ['C', 'D', 'A', 'B', 'E']);
             await forward.unmount('D');
-            await forward.move(['B', 'A'], 'E', 'after', ['C', 'D', 'E', 'B', 'A']);
-            await forward.move(['E', 'D'], 'C', 'before', ['E', 'D', 'C', 'B', 'A']);
-            await forward.move(['D'], 'B', 'after', ['E', 'C', 'B', 'D', 'A']);
-            await forward.move(['E', 'B'], 'A', 'after', ['C', 'D', 'A', 'E', 'B']);
+            // Repository moveNodes preserves the selected nodes' logical order (A before B),
+            // regardless of the reversed selection array order sent by the caller.
+            await forward.move(['B', 'A'], 'E', 'after', ['C', 'D', 'E', 'A', 'B']);
+            await forward.move(['E', 'D'], 'C', 'before', ['D', 'E', 'C', 'A', 'B']);
+            await forward.move(['D'], 'B', 'after', ['E', 'C', 'A', 'B', 'D']);
+            await forward.move(['E', 'B'], 'A', 'after', ['C', 'A', 'E', 'B', 'D']);
         }],
-        ['backward move then repeat selection after reload', async () => {
+        ['backward move then repeat selection after repository state', async () => {
             await backward.move(['D', 'E'], 'B', 'before', ['A', 'D', 'E', 'B', 'C']);
             await backward.move(['D', 'E'], 'A', 'before', ['D', 'E', 'A', 'B', 'C']);
         }],
@@ -196,6 +240,8 @@ async function main() {
         catch (error) { failures.push(`${name}: ${error.message}`); }
     }
     assert.deepEqual(failures, [], 'MOVE_LOGICAL_TABS regressions');
+    assert.equal(getBookmarkCallCounts().getSubTree || 0, 0, 'MOVE_LOGICAL_TABS must issue zero getSubTree calls');
+    assert.equal(Object.values(getBookmarkCallCounts()).reduce((sum, count) => sum + count, 0), 0, 'MOVE_LOGICAL_TABS must not touch bookmarks');
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

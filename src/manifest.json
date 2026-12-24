@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "InfiniTabs",
-  "version": "0.7.3",
+  "version": "0.26.5",
   "description": "Unlimited tabs. Zero clutter. Near-zero RAM.",
   "homepage_url": "https://github.com/lrq3000/infinitabs",
   "permissions": [
@@ -11,7 +11,8 @@
     "storage",
     "sidePanel",
     "favicon",
-    "tabGroups"
+    "tabGroups",
+    "unlimitedStorage"
   ],
   "background": {
     "service_worker": "background.js",

@@ -385,6 +385,49 @@ body.dark-mode .top-level-tab.active {
   padding: 10px 0;
 }
 
+/* Bounded virtual list: fixed logical row height keeps offset math O(1) per visible window while preserving row visuals. */
+:root {
+  --logical-row-height: 32px;
+  /* Row paint coordinates include this padding inside the virtual spacer so scroll math and painted rows agree. */
+  --tabs-list-padding-y: 10px;
+}
+
+.virtual-tabs-viewport {
+  position: relative;
+  /* Padding is owned by the virtual spacer/windowTop coordinates; keep the scroll container's padding at zero. */
+  padding: 0;
+}
+
+.virtual-tabs-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.virtual-tabs-window {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  will-change: transform;
+}
+
+.virtual-tabs-window .group-header {
+  height: var(--logical-row-height);
+  min-height: var(--logical-row-height);
+  box-sizing: border-box;
+  overflow: hidden;
+  margin-top: 0;
+}
+
+.tabs-empty-state {
+  padding: 10px;
+  color: #888;
+}
+
+.tabs-empty-state[hidden] {
+  display: none;
+}
+
 .tab-item {
   display: flex;
   align-items: center;
@@ -394,6 +437,10 @@ body.dark-mode .top-level-tab.active {
   position: relative;
   box-sizing: border-box;
   min-width: 0;
+  /* Shared row height keeps normal virtual rows, Recent rows and popup rows geometrically identical across display modes. */
+  height: var(--logical-row-height);
+  min-height: var(--logical-row-height);
+  overflow: hidden;
   /* For absolute positioning of delete button */
 }
 
@@ -524,8 +571,8 @@ body.dark-mode .group-header.dragging {
 .tab-text { display: flex; flex: 1; min-width: 0; flex-direction: column; padding-right: 20px; }
 .tab-description { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11px; font-weight: normal; color: var(--group-text); }
 .tab-description[hidden] { display: none; }
-.tab-detailed { padding-top: 9px; padding-bottom: 9px; }
-.tab-detailed .tab-text { gap: 3px; }
+.tab-detailed { padding-top: 3px; padding-bottom: 3px; }
+.tab-detailed .tab-text { gap: 1px; }
 
 .group-header {
   padding: 8px 10px;

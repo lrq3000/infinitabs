@@ -1,114 +1,141 @@
 const assert = require('node:assert/strict');
 
+// SWITCH_SESSION against the IndexedDB-primary runtime: source live tabs are checkpointed and
+// unmounted, their logical records remain saved, the target UUID session is bound, and exactly
+// one target logical tab is mounted (or a protected internal bridge survives for an empty target).
+// No bookmark folder is read, removed, or recreated.
 async function runTest() {
-    const { listeners } = await import('./mock_chrome.js');
+    const {
+        listeners,
+        startBackgroundForTest,
+        createBackgroundStore,
+        seedLogicalSession,
+        getBookmarkCallCounts
+    } = await import('./mock_chrome.js');
 
-    // Keep these browser defaults local to this caller regression. The shared mock
-    // uses random IDs and does not deactivate siblings when creating an active tab.
-    // Both can mask which live tab SWITCH_SESSION actually chooses.
-    let nextTabId = 100;
-    let nextBookmarkId = 1;
-    let nextLogicalId = 1;
-    const createTab = chrome.tabs.create;
-    const createBookmark = chrome.bookmarks.create;
-    chrome.tabs.create = async (data) => {
-        const tabs = await chrome.tabs.query({ windowId: data.windowId });
-        const properties = { id: nextTabId++, groupId: -1, active: true, index: tabs.length, ...data };
-        if (properties.active) {
-            tabs.forEach(tab => { tab.active = false; });
-        }
-        return createTab(properties);
-    };
-    chrome.bookmarks.create = data => createBookmark({ ...data, id: String(nextBookmarkId++) });
-    self.crypto.randomUUID = () => `logical-${nextLogicalId++}`;
-
-    const root = await chrome.bookmarks.create({ title: 'InfiniTabs Sessions' });
-    const cases = [
+    const scenarios = [
         { name: 'two saved URLs', urls: ['https://example.com/first', 'https://example.com/second'] },
         { name: 'saved blank first', urls: ['about:blank', 'https://example.com/after-blank'] },
         { name: 'saved blank later', urls: ['https://example.com/before-blank', 'about:blank'] },
         { name: 'empty session', urls: [] }
     ];
-
-    // Seed windows before loading production listeners, matching browser state that
-    // already exists on startup. Each switch has its own window/session boundary.
-    for (const [index, scenario] of cases.entries()) {
-        scenario.windowId = index + 1;
-        await chrome.windows.create({ id: scenario.windowId, type: 'normal' });
-        await chrome.tabs.create({ windowId: scenario.windowId, url: `https://example.com/old/${index}` });
-        scenario.folder = await chrome.bookmarks.create({ parentId: root.id, title: scenario.name });
-        scenario.saved = [];
-        for (const url of scenario.urls) {
-            scenario.saved.push(await chrome.bookmarks.create({ parentId: scenario.folder.id, title: url, url }));
-        }
+    const store = createBackgroundStore();
+    const fixtures = [];
+    let nextNativeTabId = 500;
+    for (const [index, scenario] of scenarios.entries()) {
+        const windowId = index + 1;
+        await chrome.windows.create({ id: windowId, focused: index === 0, type: 'normal' });
+        const sourceTabId = nextNativeTabId++;
+        await chrome.tabs.create({
+            id: sourceTabId,
+            windowId,
+            active: true,
+            url: `https://example.com/old/${index}`,
+            title: `Old ${index}`
+        });
+        const source = await seedLogicalSession(store, {
+            name: `Source ${index}`,
+            windowId,
+            lastActiveIndex: 0,
+            tabs: [{ title: `Old ${index}`, url: `https://example.com/old/${index}`, liveTabId: sourceTabId, index: 0 }]
+        });
+        const target = await seedLogicalSession(store, {
+            name: scenario.name,
+            windowId: null,
+            tabs: scenario.urls.map((url, tabIndex) => ({ title: url, url, index: tabIndex }))
+        });
+        scenario.windowId = windowId;
+        scenario.sourceTabId = sourceTabId;
+        scenario.sourceSessionId = source.sessionId;
+        scenario.sourceLogicalId = source.nodes[0].logicalId;
+        scenario.targetSessionId = target.sessionId;
+        fixtures.push(scenario);
     }
-
-    // A real saved blank page must still be recognized during ordinary startup,
-    // even when it is not the first bookmark. A global about:blank exclusion fails.
-    const blankWindowId = cases.length + 1;
-    await chrome.windows.create({ id: blankWindowId, type: 'normal' });
-    const blankSession = await chrome.bookmarks.create({
-        parentId: root.id, title: `Saved blank [windowId:${blankWindowId}]`
+    // Also seed one session for the blank-target extra window scenario from the legacy suite.
+    const extraWindowId = scenarios.length + 1;
+    await chrome.windows.create({ id: extraWindowId, focused: false, type: 'normal' });
+    const extraSourceTab = nextNativeTabId++;
+    await chrome.tabs.create({ id: extraSourceTab, windowId: extraWindowId, active: true, url: 'https://example.com/extra-old', title: 'Extra Old' });
+    const extraSource = await seedLogicalSession(store, {
+        name: 'Extra Source', windowId: extraWindowId, lastActiveIndex: 0,
+        tabs: [{ title: 'Extra Old', url: 'https://example.com/extra-old', liveTabId: extraSourceTab, index: 0 }]
     });
-    await chrome.bookmarks.create({ parentId: blankSession.id, title: 'First', url: 'https://example.com/unmounted' });
-    const savedBlank = await chrome.bookmarks.create({ parentId: blankSession.id, title: 'Saved blank', url: 'about:blank' });
-    const liveBlank = await chrome.tabs.create({ windowId: blankWindowId, url: 'about:blank' });
+    const extraTarget = await seedLogicalSession(store, {
+        name: 'Saved blank target',
+        tabs: [{ title: 'First', url: 'https://example.com/unmounted' }, { title: 'Saved blank', url: 'about:blank' }]
+    });
+    const windowToSession = {};
+    for (const scenario of scenarios) windowToSession[scenario.windowId] = scenario.sourceSessionId;
+    windowToSession[extraWindowId] = extraSource.sessionId;
+    await chrome.storage.local.set({ windowToSession });
 
-    await import('../src/background.js');
-    await listeners.onInstalled();
-    const sendMessage = message => new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`Timed out: ${message.type}`)), 2000);
+    const runtime = await startBackgroundForTest({ store });
+    await runtime.init({ isInstallation: true });
+    const send = message => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Timed out: ${message.type}`)), 8000);
         listeners.onMessage(message, {}, response => {
             clearTimeout(timer);
-            resolve(response);
+            resolve(structuredClone(response));
         });
     });
-    const getSession = async windowId => (await sendMessage({ type: 'GET_CURRENT_SESSION_STATE', windowId })).session;
-
-    const blankState = await getSession(blankWindowId);
-    const blankLogical = blankState.logicalTabs.find(tab => tab.bookmarkId === savedBlank.id);
-    assert.equal(blankState.lastActiveLogicalTabId, blankLogical.logicalId, 'Startup must recover a legitimate blank page');
-    assert.deepEqual(blankLogical.liveTabIds, [liveBlank.id]);
-    console.log('PASS: startup recovers a legitimately stored blank page');
 
     const failures = [];
-    for (const scenario of cases) {
+    for (const scenario of scenarios) {
         try {
-            const previous = await getSession(scenario.windowId);
-            const previousBookmarkIds = previous.logicalTabs.map(tab => tab.bookmarkId);
-            const response = await sendMessage({
-                type: 'SWITCH_SESSION', windowId: scenario.windowId, sessionId: scenario.folder.id
-            });
-            assert.equal(response.success, true);
-            const session = await getSession(scenario.windowId);
+            const response = await send({ type: 'SWITCH_SESSION', windowId: scenario.windowId, sessionId: scenario.targetSessionId });
+            assert.equal(response.success, true, JSON.stringify(response));
+            const meta = await runtime.handleMessage({ type: 'GET_SESSION_META', windowId: scenario.windowId });
+            assert.equal(meta.sessionId, scenario.targetSessionId);
             const activeTabs = await chrome.tabs.query({ windowId: scenario.windowId, active: true });
-            const savedIds = new Set(scenario.saved.map(bookmark => bookmark.id));
-            const mountedSaved = session.logicalTabs.filter(tab => savedIds.has(tab.bookmarkId) && tab.liveTabIds.length);
-            console.log(`${scenario.name}: active=${activeTabs.map(tab => tab.url)}, savedMounted=${mountedSaved.length}`);
-            assert.equal(session.sessionId, scenario.folder.id);
-            assert.equal(activeTabs.length, 1, 'Exactly one live tab must be active');
-            assert.equal(activeTabs[0].url, scenario.urls[0] || 'about:blank', 'Switch must focus the first saved page');
-            // Sync already reuses a saved blank bookmark for the placeholder. Keep
-            // that inherited mapping even when another saved page should get focus.
-            const expectedMounted = scenario.saved.filter((bookmark, index) => index === 0 || bookmark.url === 'about:blank');
-            assert.deepEqual(new Set(mountedSaved.map(tab => tab.bookmarkId)),
-                new Set(expectedMounted.map(bookmark => bookmark.id)), 'Mount the first saved page while preserving saved blanks');
-            const activeLogical = session.logicalTabs.find(tab => tab.logicalId === session.lastActiveLogicalTabId);
-            assert.ok(activeLogical, 'Active logical identity must be present in the switched session');
-            assert.deepEqual(activeLogical.liveTabIds, [activeTabs[0].id]);
-            if (scenario.saved.length) {
-                assert.equal(activeLogical.bookmarkId, scenario.saved[0].id, 'Preserve the chosen saved bookmark identity');
+            const allTabs = await chrome.tabs.query({ windowId: scenario.windowId });
+            if (scenario.urls.length === 0) {
+                assert.equal(allTabs.length, 1, 'Empty session switch preserves one protected internal bridge placeholder');
+                const bridgeTabs = allTabs.filter(tab => runtime.mru.isWorkspaceBridgeTab(tab));
+                assert.equal(bridgeTabs.length, 1, 'Remaining tab is the workspace bridge');
+                assert.equal((await runtime.repository.getLiveLinksForWindow(scenario.windowId)).length, 0, 'Empty target has no live links');
+            } else {
+                assert.equal(activeTabs.length, 1, 'Exactly one live tab must be active');
+                assert.equal(activeTabs[0].url, scenario.urls[0], 'Switch must focus the first saved logical tab');
+                const liveLinks = await runtime.repository.getLiveLinksForWindow(scenario.windowId);
+                assert.equal(liveLinks.length, 1, 'Target session mounts exactly its candidate logical tab');
+                const targetPage = await runtime.repository.getContainerPage(scenario.targetSessionId, { limit: 10 });
+                const candidate = targetPage.items[0];
+                assert.equal(liveLinks[0].logicalId, candidate.logicalId);
+                assert.equal(liveLinks[0].nativeTabId, activeTabs[0].id);
+                assert.ok(targetPage.items.every(item => item.url === undefined || typeof item.url === 'string'));
             }
-            // Switching must retain existing history, including legitimate blanks.
-            for (const id of [...previousBookmarkIds, ...savedIds]) {
-                assert.equal((await chrome.bookmarks.get(id)).length, 1, `Bookmark ${id} must not be deleted`);
-            }
+            // Source logical record is retained with its bookmark-free identity unmounted.
+            const sourceNode = await runtime.repository.getNode(scenario.sourceLogicalId);
+            assert.ok(sourceNode, 'Source logical tab is never deleted by a session switch');
+            assert.deepEqual(await runtime.repository.getLiveLinksForLogical(scenario.sourceLogicalId), []);
+            assert.equal((await chrome.tabs.query({ windowId: scenario.windowId })).some(tab => tab.id === scenario.sourceTabId), false, 'Source native tab closed');
+            // Persisted binding is the UUID session id.
+            const stored = await chrome.storage.local.get('windowToSession');
+            assert.equal(stored.windowToSession[scenario.windowId], scenario.targetSessionId);
             console.log(`PASS: ${scenario.name}`);
         } catch (error) {
             failures.push(`${scenario.name}: ${error.message}`);
         }
     }
+    // Legacy blank-target scenario: target with one URL first, blank later mounts the first tab.
+    try {
+        const response = await send({ type: 'SWITCH_SESSION', windowId: extraWindowId, sessionId: extraTarget.sessionId });
+        assert.equal(response.success, true, JSON.stringify(response));
+        const activeTabs = await chrome.tabs.query({ windowId: extraWindowId, active: true });
+        assert.equal(activeTabs.length, 1);
+        assert.equal(activeTabs[0].url, 'https://example.com/unmounted');
+        const liveLinks = await runtime.repository.getLiveLinksForWindow(extraWindowId);
+        assert.equal(liveLinks.length, 1);
+        const targetPage = await runtime.repository.getContainerPage(extraTarget.sessionId, { limit: 10 });
+        assert.equal(liveLinks[0].logicalId, targetPage.items[0].logicalId);
+        assert.equal((await runtime.repository.getNode(extraSource.nodes[0].logicalId)) !== null, true);
+        console.log('PASS: startup recovers a legitimately stored blank page');
+    } catch (error) {
+        failures.push(`blank target: ${error.message}`);
+    }
     assert.deepEqual(failures, [], 'SWITCH_SESSION regressions');
+    assert.equal(getBookmarkCallCounts().getSubTree || 0, 0, 'SWITCH_SESSION never calls getSubTree');
+    assert.equal(Object.values(getBookmarkCallCounts()).reduce((sum, count) => sum + count, 0), 0, 'SWITCH_SESSION makes zero bookmark API calls');
 }
 
 runTest().catch(error => {

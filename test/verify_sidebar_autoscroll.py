@@ -32,6 +32,82 @@ class ScrollFixtureHandler(BaseHTTPRequestHandler):
 
 
 class SidebarScrollCheck(ActiveTabReloadCheck):
+    # Rebuild the legacy-shaped snapshot used by polling helpers from the merged background's bounded
+    # protocol queries (GET_SESSION_META + paged GET_CONTAINER_PAGE), never from a full-session query.
+    SESSION_SNAPSHOT_SCRIPT = """async ({ windowId }) => {
+        const call = message => new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`${message.type} timed out`)), 15000);
+            chrome.runtime.sendMessage(message).then(response => {
+                clearTimeout(timer);
+                resolve(response);
+            }, error => {
+                clearTimeout(timer);
+                reject(error);
+            });
+        });
+        const meta = await call({ type: 'GET_SESSION_META', windowId });
+        if (!meta || !meta.sessionId) return null;
+        const sessionId = meta.sessionId;
+        const logicalTabs = [];
+        const groups = {};
+        const walkContainer = async containerId => {
+            let afterLabel = null;
+            for (;;) {
+                const request = { type: 'GET_CONTAINER_PAGE', sessionId, containerId, direction: 'next', limit: 200 };
+                if (afterLabel !== null) request.afterLabel = afterLabel;
+                const page = await call(request) || {};
+                const items = Array.isArray(page.items) ? page.items : [];
+                for (const item of items) {
+                    if (!item) continue;
+                    if (item.kind === 'group') {
+                        groups[item.logicalId] = {
+                            groupId: item.logicalId,
+                            logicalId: item.logicalId,
+                            sessionId,
+                            title: `${item.name || 'Group'} [${item.color || 'grey'}]`,
+                            name: item.name || 'Group',
+                            color: item.color || 'grey',
+                            bookmarkId: null,
+                            indexInSession: logicalTabs.length
+                        };
+                        await walkContainer(item.logicalId);
+                    } else {
+                        logicalTabs.push({
+                            ...item,
+                            sessionId,
+                            groupId: item.containerId && item.containerId !== sessionId ? item.containerId : null,
+                            indexInSession: logicalTabs.length,
+                            liveTabIds: Array.isArray(item.liveTabIds) ? [...item.liveTabIds] : [],
+                            bookmarkId: null,
+                            lastSavedUrl: item.url ?? null,
+                            lastSavedTitle: item.title ?? ''
+                        });
+                    }
+                }
+                const last = items[items.length - 1];
+                if (page.hasMoreAfter !== true || !last || !Number.isFinite(last.label) || last.label === afterLabel) break;
+                afterLabel = last.label;
+            }
+        };
+        await walkContainer(sessionId);
+        return {
+            sessionId,
+            name: meta.name ?? '',
+            windowId,
+            rootFolderId: null,
+            lastActiveLogicalTabId: meta.lastActiveLogicalId ?? null,
+            lastActiveLogicalId: meta.lastActiveLogicalId ?? null,
+            logicalTabs,
+            groups
+        };
+    }"""
+
+    def session(self):
+        snapshot = self.sidebar.evaluate(self.SESSION_SNAPSHOT_SCRIPT, {"windowId": self.window_id})
+        assert snapshot, "Missing session snapshot from bounded protocol queries"
+        self.evidence["last_session_response"] = {"session": snapshot}
+        return snapshot
+
     def url(self, index):
         return f"{self.base_url}?row={index}"
 
@@ -119,18 +195,67 @@ class SidebarScrollCheck(ActiveTabReloadCheck):
         self.evidence["page_console"] = []
         self.sidebar.on("console", lambda message: self.evidence["page_console"].append({"type": message.type, "text": message.text}))
         session = self.session()
-        self.sidebar.evaluate("""async ({sessionId, baseUrl}) => {
-            await chrome.storage.local.set({confirmDeleteLogicalTab: false});
-            for (let index = 0; index < 54; index++) {
-                if (index === 50) globalThis.fixtureGroup = await chrome.bookmarks.create({parentId: sessionId, title: 'Scroll fixture group [blue]'});
-                await chrome.bookmarks.create({parentId: index >= 50 ? fixtureGroup.id : sessionId,
-                    title: `Scroll fixture ${index}`, url: `${baseUrl}?row=${index}`});
+        # Seed the fixture through the real Smart Bookmark Shadow import path: flush once to create the
+        # session shadow folder, create 54 ordinary bookmarks under it, then let flush reconcile the
+        # bookmark inbox into logical rows. This uses the shipped import path rather than poking storage.
+        root_folder_id = self.sidebar.evaluate("""async sessionId => {
+            const call = message => new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error(`${message.type} timed out`)), 15000);
+                chrome.runtime.sendMessage(message).then(response => { clearTimeout(timer); resolve(response); },
+                    error => { clearTimeout(timer); reject(error); });
+            });
+            const flush = await call({ type: 'FLUSH_BOOKMARK_SHADOW' });
+            if (!flush || !flush.ok) throw new Error('Initial shadow flush failed: ' + JSON.stringify(flush));
+            const db = await new Promise((resolve, reject) => {
+                const request = indexedDB.open('infinitabs-core');
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+            try {
+                const rows = await new Promise((resolve, reject) => {
+                    const transaction = db.transaction('shadowContainers', 'readonly');
+                    const request = transaction.objectStore('shadowContainers').getAll();
+                    request.onsuccess = () => resolve(request.result || []);
+                    request.onerror = () => reject(request.error);
+                });
+                const record = rows.find(row => row.containerId === sessionId);
+                return record?.bookmarkContainerId ?? null;
+            } finally {
+                db.close();
             }
-        }""", {"sessionId": session["sessionId"], "baseUrl": base_url})
-        # A normal native-tab creation uses the existing canonical bookmark reload, without calling background internals or fabricating STATE_UPDATED messages.
-        self.sidebar.evaluate("windowId => chrome.tabs.create({windowId, url: 'about:blank', active: false})", self.window_id)
-        self.wait_until(lambda: any(tab["url"] == self.url(53) for tab in self.session()["logicalTabs"]), "generated saved rows loaded")
-        expect(self.row(53)).to_be_attached()
+        }""", session["sessionId"])
+        assert root_folder_id, "Session shadow folder was not created"
+        self.sidebar.evaluate("""async ({ rootFolderId, baseUrl }) => {
+            await chrome.storage.local.set({ confirmDeleteLogicalTab: false });
+            for (let index = 0; index < 54; index += 1) {
+                await chrome.bookmarks.create({ parentId: rootFolderId, title: `Scroll fixture ${index}`, url: `${baseUrl}?row=${index}` });
+            }
+        }""", {"rootFolderId": root_folder_id, "baseUrl": base_url})
+        # Let bookmark onCreated handlers persist inbox rows, then reconcile them into logical nodes.
+        self.sidebar.wait_for_timeout(500)
+        import_rows = []
+        for _ in range(10):
+            flush = self.send_message({"type": "FLUSH_BOOKMARK_SHADOW"})
+            assert flush and flush.get("ok"), flush
+            imported = [tab for tab in self.session()["logicalTabs"] if (tab.get("url") or "").startswith(base_url + "?row=")]
+            if len(imported) >= 54:
+                import_rows = imported
+                break
+            self.sidebar.wait_for_timeout(150)
+        assert len(import_rows) >= 54, f"Expected 54 imported fixture rows, got {len(import_rows)}"
+        by_url = {tab["url"]: tab for tab in import_rows}
+        group_children = [by_url[self.url(index)]["logicalId"] for index in range(50, 54)]
+        created_group = self.send_message({"type": "CREATE_LOGICAL_GROUP", "windowId": self.window_id, "name": "Scroll fixture group", "color": "blue"})
+        assert created_group and created_group.get("success"), created_group
+        group_id = created_group["groupId"]
+        moved = self.send_message({"type": "MOVE_LOGICAL_TABS", "windowId": self.window_id, "logicalIds": group_children, "targetLogicalId": group_id, "position": "inside"})
+        assert moved and moved.get("success"), moved
+        self.wait_until(lambda: all(any(tab["url"] == self.url(index) and tab.get("groupId") == group_id
+                                        for tab in self.session()["logicalTabs"]) for index in range(50, 54)),
+                        "fixture group placement")
+        self.wait_until(lambda: int(self.sidebar.locator("#tabs-container").get_attribute("data-total-rows") or 0) >= 54,
+                        "bounded virtual rows know the session size")
+        expect(self.row(0)).to_be_attached()
         self.sidebar.evaluate("""() => {
             globalThis.treeScrollCalls = [];
             const original = Element.prototype.scrollIntoView;
@@ -258,7 +383,7 @@ class SidebarScrollCheck(ActiveTabReloadCheck):
         with self.context.expect_page() as opened:
             self.send_message({"type": "MRU_OPEN", "sourceWindowId": self.window_id})
         popup = opened.value
-        popup.on("pageerror", lambda error: self.evidence["page_errors"].append(str(error)))
+        popup.on("pageerror", lambda error: self.evidence["page_errors"].append(str(error) + " | " + str(getattr(error, "stack", ""))))
         popup.on("console", lambda message: self.evidence["page_console"].append({"type": message.type, "text": message.text}))
         expect(popup.locator(".mru-result").first).to_be_visible()
         popup.set_viewport_size({"width": 420, "height": 700})

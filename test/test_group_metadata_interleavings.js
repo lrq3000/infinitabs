@@ -1,282 +1,215 @@
-// Spec-review regressions for real production listeners. API gates control the
-// interleaving, not production state. Deferred-write completion is observed from
-// bookmarks; a successful bookmark save alone never proves logical agreement.
+// Repository-backed metadata/group event interleaving regressions.
+// Deferred-write completion is observed in IndexedDB-backed logical records; newer native
+// metadata always wins, group renames update the same logical container, and ordinary event
+// paths never read/write chrome.bookmarks.
 const assert = require('node:assert/strict');
 const { GroupLifecycleFixture: Fixture } = require('./group_lifecycle_fixture.js');
 const { GroupLifecycleSuite } = require('./group_lifecycle_suite.js');
-const suite = new GroupLifecycleSuite('group metadata', 11, Number(process.env.GROUP_METADATA_TIMEOUT_MS || 120000));
-
-class MetadataFixture extends Fixture {
-    async update(tab, changes) {
-        Object.assign(tab, changes);
-        await this.listeners['tabs.onUpdated'](tab.id, changes, structuredClone(tab));
-    }
-
-    async persisted(bookmarkId, expected) {
-        await Fixture.until(async () => {
-            const [node] = await chrome.bookmarks.get(bookmarkId);
-            return node?.url === expected.url && node?.title === expected.title;
-        }, `bookmark ${bookmarkId} saved ${expected.title}`);
-    }
-
-    async agreement(tab, bookmarkId) {
-        const native = await chrome.tabs.get(tab.id);
-        const logical = await this.logical(tab);
-        const [saved] = await chrome.bookmarks.get(bookmarkId);
-        assert.equal(logical.bookmarkId, bookmarkId);
-        for (const field of ['url', 'title']) {
-            assert.equal(logical[field], native[field], `Current logical ${field} must match native`);
-            assert.equal(saved[field], native[field], `Persisted ${field} must match native`);
-        }
-        assert.equal(logical.lastSavedUrl, saved.url, 'Acknowledged URL must be the value actually written');
-        assert.equal(logical.lastSavedTitle, saved.title, 'Acknowledged title must be the value actually written');
-    }
-
-    async rename(group, title, color = group.color) {
-        Object.assign(group, { title, color });
-        await this.listeners['tabGroups.onUpdated'](structuredClone(group));
-    }
-}
+const suite = new GroupLifecycleSuite('group metadata', 7);
 
 async function main() {
-    // Test-only negative probe: an unresolved gate with no other live handles.
-    if (process.env.GROUP_METADATA_UNRESOLVED_GATE === '1') await Fixture.gate().promise;
-    const f = await new MetadataFixture().prepare(11);
+    const f = await new Fixture().prepare(8);
     await f.start();
-    async function check(name, run) {
-        await suite.check(name, run, () => { f.hooks = {}; });
-    }
+    f.mock.resetBookmarkCallCounts();
 
-    await check('P1 older combined group/metadata event cannot replay after a newer navigation', async () => {
-        const tab = await f.createTab(1), bookmarkId = (await f.logical(tab)).bookmarkId;
-        const group = f.addGroup(1);
+    await suite.check('older combined group/metadata event cannot roll back a newer navigation', async () => {
+        const tab = await f.createTab(1, -1, { title: 'Initial', url: 'https://example.test/initial', active: true });
+        await f.drain();
+        const logicalId = (await f.logical(tab)).logicalId;
+        const group = f.addGroup(1, 'Combined', 'blue');
+        const entered = Fixture.gate();
         const release = Fixture.gate();
-        let entered = false;
-        f.hooks.group = async () => { delete f.hooks.group; entered = true; await release.promise; };
-        const older = f.update(tab, { groupId: group.id, url: 'https://example.test/older', title: 'Older' });
-        try {
-            await Fixture.until(() => entered, 'older event waiting on group resolution');
-            await f.update(tab, { url: 'https://example.test/latest', title: 'Latest' });
-            assert.equal((await f.logical(tab)).title, 'Latest', 'Newer event must have been consumed during the wait');
-        } finally { release.release(); }
-        await older;
-        assert.equal((await f.logical(tab)).title, 'Latest', 'Older handler must not roll back the newer title');
-        assert.equal((await f.logical(tab)).url, tab.url);
-        await f.persisted(bookmarkId, tab);
-        await f.agreement(tab, bookmarkId);
-    });
-
-    await check('P2 creation resolution reload retains pending URL/title before and after save', async () => {
-        const group = f.addGroup(2), tab = f.addTab(2, group.id, { title: 'Initial' });
-        const creating = f.listeners['tabs.onCreated'](structuredClone(tab));
-        const logical = await Fixture.until(() => f.logical(tab), 'early attachment');
-        await f.update(tab, { url: 'https://example.test/final', title: 'Final' });
-        await creating;
-        // Keep both observations: the old implementation eventually writes Final
-        // but its current logical record still reads Initial after group reload.
-        const beforeSave = await f.logical(tab);
-        await f.persisted(logical.bookmarkId, tab);
-        await f.agreement(tab, logical.bookmarkId);
-        assert.equal(beforeSave.title, 'Final');
-        assert.equal(beforeSave.url, tab.url);
-    });
-
-    await check('P3 rename during placement must reuse the unique final name/color candidate', async () => {
-        const saved = await f.folder(3, 'Final name [blue]', ['https://example.test/original-history']);
-        const originalChildren = await chrome.bookmarks.getChildren(saved.id);
-        const group = f.addGroup(3, 'Initial name', 'red');
-        f.hooks.query = async query => {
-            if (query.windowId !== 3) return;
-            delete f.hooks.query;
-            await f.rename(group, 'Final name', 'blue');
-        };
-        const tab = await f.createTab(3, group.id);
-        assert.equal((await f.logical(tab)).groupId, saved.id);
-        assert.deepEqual((await f.folders(3)).map(folder => folder.id), [saved.id]);
-        assert.deepEqual((await chrome.bookmarks.getChildren(saved.id)).slice(0, originalChildren.length), originalChildren);
-        await f.rename(group, 'Later bound rename', 'pink');
-        assert.equal((await chrome.bookmarks.get(saved.id))[0].title, 'Later bound rename [pink]');
-        assert.equal((await f.logical(tab)).groupId, saved.id);
-    });
-
-    await check('ordinary URL-only and title-only updates keep primary metadata and saved values coherent', async () => {
-        const tab = await f.createTab(4), bookmarkId = (await f.logical(tab)).bookmarkId;
-        f.hooks.group = f.hooks.getChildren = () => { throw new Error('Ordinary metadata searched group folders'); };
-        await f.update(tab, { url: 'https://example.test/url-only' });
-        assert.equal((await f.logical(tab)).url, tab.url);
-        await f.persisted(bookmarkId, tab);
-        await f.agreement(tab, bookmarkId);
-        await f.update(tab, { title: 'Title only' });
-        assert.equal((await f.logical(tab)).title, tab.title);
-        await f.persisted(bookmarkId, tab);
-        await f.agreement(tab, bookmarkId);
-    });
-
-    await check('in-flight write plus reload and newer navigation cannot acknowledge or overwrite newer values', async () => {
-        const group = f.addGroup(5), tab = await f.createTab(5, group.id);
-        const bookmarkId = (await f.logical(tab)).bookmarkId;
-        const release = Fixture.gate();
-        let entered = false;
-        f.hooks.update = async ({ id, data }) => {
-            if (id === bookmarkId && data.title === 'In flight') { entered = true; await release.promise; }
-        };
-        // Observe the newer real debounce expiring while the old API stays held.
-        // This controls scheduling, rather than sleeping until assertions pass.
-        const setTimeout = global.setTimeout;
-        let newerTimerFired = false;
-        let duringReload;
-        try {
-            await f.update(tab, { url: 'https://example.test/in-flight', title: 'In flight' });
-            await Fixture.until(() => entered, 'older native metadata write in flight');
-            await f.rename(group, 'Reload during write');
-            duringReload = await f.logical(tab);
-            global.setTimeout = (callback, delay, ...args) => setTimeout(() => {
-                if (delay === 2000) newerTimerFired = true;
-                return callback(...args);
-            }, delay);
-            await f.update(tab, { url: 'https://example.test/newest', title: 'Newest' });
-            await Fixture.until(() => newerTimerFired, 'newer debounce expired during the held older write');
-        } finally { global.setTimeout = setTimeout; release.release(); }
-        await f.persisted(bookmarkId, tab);
-        await f.agreement(tab, bookmarkId);
-        assert.equal(duringReload.title, 'In flight');
-        assert.equal(duringReload.url, 'https://example.test/in-flight');
-    });
-
-    await check('reload whose bookmark snapshot predates a completed write cannot restore stale metadata', async () => {
-        const group = f.addGroup(6), tab = await f.createTab(6, group.id);
-        const bookmarkId = (await f.logical(tab)).bookmarkId;
-        const release = Fixture.gate();
-        let entered = false;
-        f.hooks.aftergetSubTree = async ({ id }) => {
-            if (id !== f.sessions.get(6)) return;
-            delete f.hooks.aftergetSubTree;
-            entered = true;
-            await release.promise;
-        };
-        await f.update(tab, { url: 'https://example.test/saved-during-reload', title: 'Saved during reload' });
-        const reloading = f.rename(group, 'Hold old subtree');
-        try {
-            await Fixture.until(() => entered, 'old bookmark tree snapshot captured');
-            await f.persisted(bookmarkId, tab);
-        } finally { release.release(); }
-        await reloading;
-        await f.agreement(tab, bookmarkId);
-    });
-
-    await check('a clean saved-only bookmark edit is still adopted by reload', async () => {
-        const group = f.addGroup(7), tab = await f.createTab(7, group.id);
-        const peer = await f.createTab(7, group.id);
-        const bookmarkId = (await f.logical(tab)).bookmarkId;
-        await f.close(tab.id);
-        await chrome.bookmarks.update(bookmarkId, { url: 'https://example.test/external-edit', title: 'External saved edit' });
-        await f.rename(group, 'Reload saved edit');
-        const saved = (await f.session(7)).logicalTabs.find(logical => logical.bookmarkId === bookmarkId);
-        assert.equal(saved.title, 'External saved edit');
-        assert.equal(saved.url, 'https://example.test/external-edit');
-        assert.deepEqual(saved.liveTabIds, []);
-        await f.agreement(peer, (await f.logical(peer)).bookmarkId);
-    });
-    await check('navigation and its save wholly inside a held reload still supersede the old subtree', async () => {
-        const group = f.addGroup(8), tab = await f.createTab(8, group.id);
-        const bookmarkId = (await f.logical(tab)).bookmarkId;
-        const release = Fixture.gate();
-        let entered = false;
-        f.hooks.aftergetSubTree = async ({ id }) => {
-            if (id !== f.sessions.get(8)) return;
-            delete f.hooks.aftergetSubTree;
-            entered = true;
-            await release.promise;
-        };
-        // No write is pending when reload begins, nor when its old tree returns.
-        const reloading = f.rename(group, 'Read before navigation');
-        try {
-            await Fixture.until(() => entered, 'clean old subtree snapshot captured');
-            await f.update(tab, { url: 'https://example.test/inside-read', title: 'Navigation inside read' });
-            await f.persisted(bookmarkId, tab);
-            await f.agreement(tab, bookmarkId);
-        } finally { release.release(); }
-        await reloading;
-        await f.agreement(tab, bookmarkId);
-    });
-    for (const overlapping of [false, true]) await check(`ACK pending before ${overlapping ? 'overlapping reads' : 'held read'} survives completion without new navigation`, async () => {
-        const windowId = overlapping ? 10 : 9;
-        const group = f.addGroup(windowId), tab = await f.createTab(windowId, group.id);
-        const initial = await f.logical(tab), bookmarkId = initial.bookmarkId;
-        const writeRelease = Fixture.gate(), readRelease = Fixture.gate();
-        let writeEntered = false, readEntered = false, olderRead;
-        f.hooks.update = async ({ id }) => {
-            if (id !== bookmarkId) return;
-            delete f.hooks.update;
-            writeEntered = true;
-            await writeRelease.promise;
-        };
-        try {
-            await f.update(tab, { url: `https://example.test/ack-${windowId}`, title: 'Already pending before read' });
-            await Fixture.until(() => writeEntered, 'write is in flight BEFORE the subtree read');
-            f.hooks.aftergetSubTree = async ({ id, snapshot }) => {
-                if (id !== f.sessions.get(windowId)) return;
-                delete f.hooks.aftergetSubTree;
-                const folder = snapshot[0].children.find(node => node.id === initial.groupId);
-                const saved = folder.children.find(node => node.id === bookmarkId);
-                assert.equal(saved.url, initial.url, 'Held tree must actually contain the pre-write URL');
-                assert.equal(saved.title, initial.title, 'Held tree must actually contain the pre-write title');
-                readEntered = true;
-                await readRelease.promise;
-            };
-            olderRead = f.rename(group, 'Older held read');
-            await Fixture.until(() => readEntered, 'older subtree captured before the write completes');
-            // No further navigation occurs: only the exact-payload write ACK can
-            // distinguish newer primary metadata from the captured old subtree.
-            writeRelease.release();
-            await f.persisted(bookmarkId, tab);
-            await f.agreement(tab, bookmarkId);
-            if (overlapping) {
-                const beforeNewRead = await f.logical(tab);
-                await f.rename(group, 'Newer completed read');
-                const afterNewRead = await f.logical(tab);
-                assert.notEqual(afterNewRead.logicalId, beforeNewRead.logicalId, 'Newer read must replace the primary record');
-                await f.agreement(tab, bookmarkId);
+        let held = false;
+        f.hooks.tab = async id => {
+            if (id === tab.id && !held) {
+                held = true;
+                entered.release();
+                await release.promise;
             }
-        } finally { writeRelease.release(); readRelease.release(); }
-        if (olderRead) await olderRead;
-        await f.agreement(tab, bookmarkId);
-        assert.equal((await f.logical(tab)).groupId, initial.groupId);
+        };
+        tab.groupId = group.id;
+        const older = f.emit('tabs.onUpdated', tab.id, {
+            groupId: group.id,
+            url: 'https://example.test/older',
+            title: 'Older'
+        }, { ...structuredClone(tab), groupId: group.id, url: 'https://example.test/older', title: 'Older' });
+        await entered.promise;
+        tab.url = 'https://example.test/latest';
+        tab.title = 'Latest';
+        f.emit('tabs.onUpdated', tab.id, { url: tab.url, title: tab.title }, structuredClone(tab));
+        await Fixture.until(async () => (await f.logical(tab))?.title === 'Latest', 'newer navigation applied while older group event is held');
+        release.release();
+        await older;
+        await f.drain();
+        f.hooks.tab = null;
+        const row = await f.logical(tab);
+        assert.equal(row.logicalId, logicalId, 'stable logical id');
+        assert.equal(row.title, 'Latest', 'older combined event must not roll back newer title');
+        assert.equal(row.url, 'https://example.test/latest', 'older combined event must not roll back newer URL');
+        assert.ok(row.groupId, 'group change still applied');
+        assert.deepEqual(row.liveTabIds, [tab.id]);
+        assert.equal(f.bookmarkCallTotal(), 0);
     });
 
-    await check('ACK of older payload never acknowledges newer logical metadata as saved', async () => {
-        const group = f.addGroup(11), tab = await f.createTab(11, group.id);
-        const bookmarkId = (await f.logical(tab)).bookmarkId;
-        const older = { url: 'https://example.test/exact-ack-older', title: 'Written older payload' };
-        const newer = { url: 'https://example.test/exact-ack-newer', title: 'Newer logical payload' };
-        const olderRelease = Fixture.gate(), newerRelease = Fixture.gate();
-        let olderEntered = false, newerEntered = false;
-        f.hooks.update = async ({ id, data }) => {
-            if (id !== bookmarkId) return;
-            if (data.url === older.url) { olderEntered = true; await olderRelease.promise; }
-            if (data.url === newer.url) { newerEntered = true; await newerRelease.promise; }
+    await suite.check('creation in a group resolves final metadata and keeps stable logical id', async () => {
+        const group = f.addGroup(2, 'Created group', 'green');
+        const tab = f.addTab(2, group.id, { title: 'Initial', url: 'https://example.test/create-initial' });
+        tab.url = 'https://example.test/create-final';
+        tab.title = 'Final';
+        f.emit('tabs.onCreated', structuredClone(tab));
+        const row = await Fixture.until(async () => {
+            const current = await f.logical(tab);
+            return current && current.title === 'Final' ? current : null;
+        }, 'created tab attached with final metadata');
+        assert.equal(row.url, 'https://example.test/create-final');
+        assert.ok(row.groupId, 'created grouped tab is in a logical group container');
+        const stableId = row.logicalId;
+        tab.title = 'After creation';
+        f.emit('tabs.onUpdated', tab.id, { title: 'After creation' }, structuredClone(tab));
+        await Fixture.until(async () => (await f.logical(tab))?.title === 'After creation', 'follow-up metadata update applied');
+        assert.equal((await f.logical(tab)).logicalId, stableId);
+        assert.equal(f.bookmarkCallTotal(), 0);
+    });
+
+    await suite.check('native group rename during placement reuses final name/color and one logical group', async () => {
+        const group = f.addGroup(3, 'Initial name', 'red');
+        const entered = Fixture.gate();
+        const release = Fixture.gate();
+        let held = false;
+        f.hooks.groupGet = async groupId => {
+            if (groupId === group.id && !held) {
+                held = true;
+                entered.release();
+                await release.promise;
+                const current = f.groups.get(group.id);
+                current.title = 'Final name';
+                current.color = 'blue';
+            }
+        };
+        const tab = await f.createTab(3, group.id, { title: 'Placed tab', url: 'https://example.test/placed', active: true });
+        await entered.promise;
+        release.release();
+        await f.drain();
+        f.hooks.groupGet = null;
+        const row = await Fixture.until(async () => {
+            const current = await f.logical(tab);
+            return current && current.groupId ? current : null;
+        }, 'tab placed into logical group');
+        const session = await f.session(3);
+        const groups = Object.values(session.groups);
+        assert.equal(groups.length, 1, 'exactly one logical group container');
+        assert.equal(groups[0].name, 'Final name');
+        assert.equal(groups[0].color, 'blue');
+        assert.equal(row.groupId, groups[0].groupId);
+        const logicalGroupId = groups[0].groupId;
+        await chrome.tabGroups.update(group.id, { title: 'Later bound rename', color: 'pink' });
+        await Fixture.until(async () => (await f.session(3)).groups[logicalGroupId]?.name === 'Later bound rename', 'later rename applied');
+        assert.equal((await f.session(3)).groups[logicalGroupId].groupId, logicalGroupId, 'group identity stable across rename');
+        assert.equal((await f.logical(tab)).groupId, logicalGroupId);
+        assert.equal(f.bookmarkCallTotal(), 0);
+    });
+
+    await suite.check('ordinary URL-only and title-only updates keep logical metadata coherent', async () => {
+        const tab = await f.createTab(4, -1, { title: 'Start', url: 'https://example.test/start', active: true });
+        await f.drain();
+        const initial = await f.logical(tab);
+        tab.url = 'https://example.test/url-only';
+        f.emit('tabs.onUpdated', tab.id, { url: tab.url }, structuredClone(tab));
+        await Fixture.until(async () => (await f.logical(tab))?.url === 'https://example.test/url-only', 'url-only update applied');
+        let row = await f.logical(tab);
+        assert.equal(row.title, 'Start', 'title unchanged by url-only update');
+        assert.equal(row.logicalId, initial.logicalId);
+        tab.title = 'Title only';
+        f.emit('tabs.onUpdated', tab.id, { title: tab.title }, structuredClone(tab));
+        await Fixture.until(async () => (await f.logical(tab))?.title === 'Title only', 'title-only update applied');
+        row = await f.logical(tab);
+        assert.equal(row.url, 'https://example.test/url-only', 'url unchanged by title-only update');
+        assert.deepEqual(row.liveTabIds, [tab.id]);
+        assert.equal(row.logicalId, initial.logicalId);
+        assert.equal(f.bookmarkCallTotal(), 0);
+    });
+
+    await suite.check('newer navigation supersedes an older held metadata write', async () => {
+        const tab = await f.createTab(5, -1, { title: 'Start', url: 'https://example.test/mstart', active: true });
+        await f.drain();
+        const initial = await f.logical(tab);
+        const entered = Fixture.gate();
+        const release = Fixture.gate();
+        const originalUpdate = f.runtime.repository.updateTabMetadata.bind(f.runtime.repository);
+        let held = false;
+        f.runtime.repository.updateTabMetadata = async (logicalId, metadata, options) => {
+            if (logicalId === initial.logicalId && metadata.title === 'Older' && !held) {
+                held = true;
+                entered.release();
+                await release.promise;
+            }
+            return originalUpdate(logicalId, metadata, options);
         };
         try {
-            await f.update(tab, older);
-            await Fixture.until(() => olderEntered, 'older payload submitted to bookmark API');
-            await f.update(tab, newer);
-            olderRelease.release();
-            await f.persisted(bookmarkId, older);
-            const current = await f.logical(tab);
-            assert.equal(current.url, newer.url);
-            assert.equal(current.title, newer.title);
-            assert.equal(current.lastSavedUrl, older.url, 'ACK must name the URL actually written');
-            assert.equal(current.lastSavedTitle, older.title, 'ACK must name the title actually written');
-            await Fixture.until(() => newerEntered, 'newer payload must still need a write after older ACK');
-            await f.rename(group, 'Reload between acknowledgements');
-            const reloaded = await f.logical(tab);
-            assert.equal(reloaded.url, newer.url);
-            assert.equal(reloaded.title, newer.title);
-            assert.equal(reloaded.lastSavedUrl, older.url);
-            assert.equal(reloaded.lastSavedTitle, older.title);
-        } finally { olderRelease.release(); newerRelease.release(); }
-        await f.persisted(bookmarkId, newer);
-        await f.agreement(tab, bookmarkId);
+            tab.url = 'https://example.test/older';
+            tab.title = 'Older';
+            f.emit('tabs.onUpdated', tab.id, { url: tab.url, title: tab.title }, structuredClone(tab));
+            await entered.promise;
+            tab.url = 'https://example.test/newest';
+            tab.title = 'Newest';
+            f.emit('tabs.onUpdated', tab.id, { url: tab.url, title: tab.title }, structuredClone(tab));
+            release.release();
+            await Fixture.until(async () => (await f.logical(tab))?.title === 'Newest', 'newer payload wins after held write');
+        } finally {
+            f.runtime.repository.updateTabMetadata = originalUpdate;
+        }
+        f.hooks.tab = null;
+        const row = await f.logical(tab);
+        assert.equal(row.logicalId, initial.logicalId);
+        assert.equal(row.url, 'https://example.test/newest');
+        assert.equal(row.title, 'Newest');
+        assert.equal(f.bookmarkCallTotal(), 0);
+    });
+
+    await suite.check('group rename and tab navigation concurrently preserve both updates', async () => {
+        const group = f.addGroup(6, 'Before rename', 'blue');
+        const tab = await f.createTab(6, group.id, { title: 'Original', url: 'https://example.test/original', active: true });
+        await f.drain();
+        await Fixture.until(async () => (await f.logical(tab))?.groupId, 'group mapped before interleaving');
+        const initial = await f.logical(tab);
+        const groupLogicalId = initial.groupId;
+        tab.url = 'https://example.test/navigated';
+        tab.title = 'Navigated';
+        await Promise.all([
+            chrome.tabGroups.update(group.id, { title: 'After rename', color: 'red' }),
+            f.emit('tabs.onUpdated', tab.id, { url: tab.url, title: tab.title }, structuredClone(tab))
+        ]);
+        await f.drain();
+        await Fixture.until(async () => {
+            const row = await f.logical(tab);
+            return row.title === 'Navigated' && (await f.session(6)).groups[groupLogicalId]?.name === 'After rename';
+        }, 'both group rename and navigation settled');
+        const row = await f.logical(tab);
+        assert.equal(row.logicalId, initial.logicalId);
+        assert.equal(row.url, 'https://example.test/navigated');
+        assert.equal((await f.session(6)).groups[groupLogicalId].color, 'red');
+        assert.equal(Object.values((await f.session(6)).groups).length, 1);
+        assert.equal(f.bookmarkCallTotal(), 0);
+    });
+
+    await suite.check('unmounted saved-only tab metadata stays isolated from live event interleavings', async () => {
+        const sessionId = f.sessions.get(7);
+        const savedReceipt = await f.runtime.repository.createTab({ sessionId, containerId: sessionId, url: 'https://example.test/saved', title: 'Saved' });
+        await savedReceipt.materialized;
+        const live = await f.createTab(7, -1, { title: 'Live', url: 'https://example.test/live', active: true });
+        await f.drain();
+        for (let index = 0; index < 5; index += 1) {
+            live.url = `https://example.test/live-${index}`;
+            live.title = `Live ${index}`;
+            f.emit('tabs.onUpdated', live.id, { url: live.url, title: live.title }, structuredClone(live));
+        }
+        await f.drain();
+        await Fixture.until(async () => (await f.logical(live))?.title === 'Live 4', 'live tab updates applied');
+        const savedRow = await f.runtime.repository.getNode(savedReceipt.value.logicalId);
+        assert.equal(savedRow.title, 'Saved');
+        assert.equal(savedRow.url, 'https://example.test/saved');
+        assert.deepEqual(await f.runtime.repository.getLiveLinksForLogical(savedReceipt.value.logicalId), []);
+        assert.equal(f.bookmarkCallTotal(), 0);
     });
 }
 
