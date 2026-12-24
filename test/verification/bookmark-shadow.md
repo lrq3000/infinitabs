@@ -1,14 +1,14 @@
 # Smart Bookmark Shadow Verification
 
-Candidate commit tested: `c913285c9806a5bcd3279f2b6c575025e0c30ba9` (2026-12-24). This verification document is a docs-only follow-up commit on `feat/indexeddb-core-integration`; the tested production, test, CI and README tree is exactly that commit.
+Verified runtime candidate commit: `c913285c9806a5bcd3279f2b6c575025e0c30ba9` (2026-12-24). Release bookkeeping commit `15db9f5ef8fcba366bdc6cce47f377f08b79c225` updates the version to `0.26.5` and makes version checks compare package and runtime manifest metadata without changing shadow behavior; the affected checks were re-verified on that commit.
 
 ## Environment
 
 - OS: Microsoft Windows 11 Professionnel, version 10.0.22631, build 22631 (x64).
 - Runtime: Node.js `v24.22.2`; Python `3.13.12`; Playwright `1.59.0`.
-- Browser: Chromium `153.0.8010.12` from the installed Playwright `chromium-1243` layout, headless mode (all Chromium commands below were run headlessly; the explicit local executable was `C:\Users\33632\AppData\Local\ms-playwright\chromium-1243\chrome-win64\chrome.exe`).
-- Extension version: `0.7.3`, unchanged in `package.json` and `src/manifest.json`.
-- Evidence root: `C:\Users\33632\AppData\Local\Temp\opencode\final-sweep-c913285` (logs and `artifacts\` retained for inspection; manually removable). `verify_live_tab_sync.py` evidence is at `C:\Users\33632\AppData\Local\Temp\opencode\live-tab-sync-verify-1798131180-107152-n8a9qs55\artifacts\evidence.json`.
+- Browser: Chromium `153.0.8010.12` from the installed Playwright `chromium-1243` layout, headless mode (all Chromium commands below were run headlessly; the local executable path pattern was `%LOCALAPPDATA%\ms-playwright\chromium-1243\chrome-win64\chrome.exe`).
+- Extension version: runtime candidate `c913285` declared `0.7.3`; release bookkeeping commit `15db9f5` sets `0.26.5` consistently in `package.json`, both `package-lock.json` root entries and `src/manifest.json`.
+- Evidence root: `%TEMP%\opencode\final-sweep-c913285` (logs and `artifacts\` retained for inspection; manually removable). `verify_live_tab_sync.py` evidence is at `%TEMP%\opencode\live-tab-sync-verify-1798131180-107152-n8a9qs55\artifacts\evidence.json`.
 
 ## Verified behavior
 
@@ -29,7 +29,7 @@ Candidate commit tested: `c913285c9806a5bcd3279f2b6c575025e0c30ba9` (2026-12-24)
 | `verify_bookmark_shadow_settings.py` | PASS **174/174 checks + manifest 11/11** | 12 scenarios: stub Options UI controls/defaults, enable toggle/nonblocking notice, delay clamping/minute conversion, sync-now/status/errors, restore confirmations/errors, conflict choices/delete confirmation, refresh/error clearing; e2e real coordinator settings/status, zero-call disable toggle, real sync-now flush, restore from real bookmarks new/replace/bound, conflict choices. Manifest permissions verified including `unlimitedStorage`. | `artifacts\bookmark-shadow-options-hfv3pgw_\evidence.json` |
 | `verify_indexeddb_live_flows.py` | PASS **41/41 checks** | Real service-worker flows with Smart Bookmark Shadow enabled (positive-control bookmark activity) and disabled (zero bookmark API calls for all methods in `BOOKMARK_CALL_METHODS`); includes create/navigation/move/group/unmount/mount, session switch/empty session, worker and extension reload, stable logical IDs. | `artifacts\indexeddb-live-flows-lhbe866z\evidence.json` |
 | `verify_session_live_integration.py` | PASS **68/68 checks** | Scenario 5 `5-bookmark-shadow-coexistence-enabled-then-disabled` (20 checks): enabled mirror updates in place; ordinary switch/unmount/mount issue zero `getSubTree`; disable/re-enable behavior with logical state preserved. | `artifacts\session-live-integration-1798131201-62980-c7su5z7c\evidence.json` |
-| `verify_live_tab_sync.py` | PASS | Bookmark spy installed `True`, writes `0`, bookmark tree unchanged across native tab/group sync flows. | `C:\Users\33632\AppData\Local\Temp\opencode\live-tab-sync-verify-1798131180-107152-n8a9qs55\artifacts\evidence.json` |
+| `verify_live_tab_sync.py` | PASS | Bookmark spy installed `True`, writes `0`, bookmark tree unchanged across native tab/group sync flows. | `%TEMP%\opencode\live-tab-sync-verify-1798131180-107152-n8a9qs55\artifacts\evidence.json` |
 | `verify_mru_switcher.py` | PASS **17 recorded flows** | MRU worker harness uses a real bookmark proxy tripwire; all three checkpoints (`initial seed`, `sidebar and popup MRU UI`, `end of full flow`) report zero bookmark calls; includes real browser-process restart retention. | `artifacts\mru-qa-ba6_ta4d\evidence.json` |
 | `verify_options_checkbox.py` | PASS **7/7 checks** | Real Options page controls/defaults/persistence, screenshot retained. | `artifacts\verify-options-checkbox-x6f5orso\evidence.json` |
 | Node core and legacy suites | PASS | `test/core/*.test.mjs` 377/377 includes bookmark coordinator/gateway/shadow/restore/repository-shadow integration and legacy migration tests; legacy Node scripts 14/14. | `core-node.log`, `legacy-node.log` |
