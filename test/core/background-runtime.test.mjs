@@ -1276,8 +1276,9 @@ test('static guard: background.js and core contain no legacy bookmark reload cal
         }
     }
     const backgroundRuntimeSource = fs.readFileSync(path.join(coreDir, 'background-runtime.js'), 'utf8');
-    assert.match(backgroundRuntimeSource, /import\('\.\.\/mru\/wiring\.js'\)\.catch\(/, 'MRU dynamic import seam must remain present');
-    assert.match(backgroundRuntimeSource, /import\('\.\/legacy-migration\.js'\)\.catch\(/, 'legacy dynamic import seam must remain present');
+    assert.match(backgroundRuntimeSource, /import \* as staticMruWiringModule from '\.\.\/mru\/wiring\.js';/, 'MRU wiring must be a static ES-module import for MV3 service workers');
+    assert.match(backgroundRuntimeSource, /import \* as staticLegacyMigrationModule from '\.\/legacy-migration\.js';/, 'legacy migration must be a static ES-module import for MV3 service workers');
+    assert.doesNotMatch(stripComments(backgroundRuntimeSource), /\bimport\s*\(/, 'MV3 service-worker runtime must not rely on dynamic import()');
 });
 
 test('windows.onRemoved calls mru.windowRemoved first, skips session cleanup for internal popups, and cleans normal/undefined/fallback windows', async () => {

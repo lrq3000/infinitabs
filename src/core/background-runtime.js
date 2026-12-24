@@ -7,13 +7,13 @@
 // this runtime's single shared init()/ready() promise before touching core services. The mutation
 // pipeline's `ready` gate and opJournal replay complete before normal operations are served.
 //
-// Dynamic seams mandated by the Wave 3 contracts:
-//   - MRU wiring: `loadMruWiringModule()` dynamically imports `../mru/wiring.js` with a null-safe
-//     fallback shim so this branch works before the MRU lane merges; after merge the real
-//     `createMruChromeAdapter` factory is constructed and its hooks are passed into LiveTabSync.
-//   - Legacy migration: `loadLegacyMigrationModule()` dynamically imports `./legacy-migration.js`
-//     with a null-safe fallback so this branch works before the Options/migration lane merges;
-//     after merge `runLegacyMigration` runs before hot-path session switches/restores.
+// Integration module seams:
+//   - MRU wiring: `loadMruWiringModule()` returns the statically imported `../mru/wiring.js` module so
+//     `createMruChromeAdapter` is constructed in the real MV3 service worker. Chrome disallows dynamic
+//     import() in ServiceWorkerGlobalScope, so the production path must not rely on it; the optional
+//     injected loader remains for failure-path tests and null-safe fallbacks.
+//   - Legacy migration: `loadLegacyMigrationModule()` returns the statically imported `./legacy-migration.js`
+//     module for the same reason; `runLegacyMigration` runs before hot-path session switches/restores.
 //
 // Bookmark hot-path invariant: ordinary tab/session/move/group operations in this module never
 // load a session from bookmark folders and never read bookmark subtrees. Explicit restore/import
@@ -29,6 +29,8 @@ import { SessionEventBridge } from './session-event-bridge.js';
 import { SessionService } from './session-service.js';
 import { LiveTabSync, defaultIsInternalTab } from './live-tab-sync.js';
 import { LogicalSearch } from './logical-search.js';
+import * as staticMruWiringModule from '../mru/wiring.js';
+import * as staticLegacyMigrationModule from './legacy-migration.js';
 import { formatGroupTitle } from '../utils.js';
 import { WORD_LIST } from '../words.js';
 
@@ -76,9 +78,9 @@ const makeCodedError = (code, message) => {
 };
 
 /**
- * Default MRU wiring loader seam (contract Section 4). The literal dynamic import stays here so
- * the lead can verify this branch works before `src/mru/wiring.js` exists and automatically
- * constructs the real `createMruChromeAdapter` after the MRU lane merges.
+ * MRU wiring loader seam (contract Section 4). Returns the statically imported production module by
+ * default because MV3 service workers cannot use dynamic import(); an optional injected importModule
+ * remains for deterministic failure-path tests.
  */
 export async function loadMruWiringModule(logger = console, importModule = null) {
     const report = error => {
@@ -89,7 +91,7 @@ export async function loadMruWiringModule(logger = console, importModule = null)
         logger?.warn?.(missing ? message : `${message}: ${error?.message ?? error}`, error);
         return null;
     };
-    // Optional importer seam keeps failure-path tests deterministic after the MRU lane merges.
+    // Optional importer seam keeps failure-path tests deterministic while production uses the static module.
     if (typeof importModule === 'function') {
         try {
             return await importModule().catch(report);
@@ -97,13 +99,12 @@ export async function loadMruWiringModule(logger = console, importModule = null)
             return report(error);
         }
     }
-    return import('../mru/wiring.js').catch(report);
+    return staticMruWiringModule;
 }
 
 /**
- * Default legacy-migration loader seam (contract Section 6). Returns a null-safe module shape so
- * fresh installs and branch-local tests proceed when the migration lane is not merged yet. Load
- * failures are logged instead of silently swallowed.
+ * Legacy-migration loader seam (contract Section 6). Returns the statically imported production module
+ * by default (dynamic import is disallowed in MV3 service workers); injected import errors log and fall back.
  */
 export async function loadLegacyMigrationModule(logger = console, importModule = null) {
     const report = error => {
@@ -114,7 +115,7 @@ export async function loadLegacyMigrationModule(logger = console, importModule =
         logger?.warn?.(missing ? message : `${message}: ${error?.message ?? error}`, error);
         return null;
     };
-    // Optional importer seam keeps failure-path tests deterministic after the migration lane merges.
+    // Optional importer seam keeps failure-path tests deterministic while production uses the static module.
     if (typeof importModule === 'function') {
         try {
             return await importModule().catch(report);
@@ -122,7 +123,7 @@ export async function loadLegacyMigrationModule(logger = console, importModule =
             return report(error);
         }
     }
-    return import('./legacy-migration.js').catch(report);
+    return staticLegacyMigrationModule;
 }
 
 /**

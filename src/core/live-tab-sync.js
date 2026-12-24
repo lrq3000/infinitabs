@@ -1186,6 +1186,10 @@ export class LiveTabSync {
                     if (this.chrome.windows && typeof this.chrome.windows.update === 'function') {
                         try { await this.chrome.windows.update(targetWindowId, { focused: true }); } catch { /* Focusing the window is best effort. */ }
                     }
+                    // tabs.onActivated can fire before the async activation handler sees a stable binding or can be
+                    // suppressed for a background window; persist the requested activation explicitly so the sidebar
+                    // highlight and MRU visit reflect focusOrMountLogicalTab deterministically.
+                    await this.#recordActiveLogical(targetWindowId, logicalId);
                     return { action: 'focused', tabId: link.nativeTabId, logicalId, windowId: targetWindowId };
                 } catch (error) {
                     // The native tab exists (tabs.get succeeded); only activation failed. Keep the live link intact and
@@ -1281,6 +1285,9 @@ export class LiveTabSync {
                     windowId: createdTab.windowId ?? windowId
                 };
             }
+            // The active:true creation event can race ahead of the live-link attachment above, causing
+            // tabs.onActivated to miss the mapping; record the mounted tab as active after the mapping exists.
+            await this.#recordActiveLogical(createdTab.windowId ?? windowId, logicalId);
             return { action: 'mounted', tabId: createdTab.id, logicalId, windowId: createdTab.windowId ?? windowId };
         } finally {
             this.#releasePendingMountToken(token);
@@ -1380,6 +1387,9 @@ export class LiveTabSync {
             await this.#cleanupCreatedLogicalTab(logicalId, tab.id);
             return null;
         }
+        // When a newly observed native tab is the active tab (initial extension startup, external creation, or a
+        // guarded import), tabs.onActivated may have arrived before this mapping existed; record it once attached.
+        if (latest.active === true) await this.#recordActiveLogical(latest.windowId ?? windowId, logicalId);
         return logicalId;
     }
 
@@ -2014,36 +2024,44 @@ export class LiveTabSync {
         return located.exists === false;
     }
 
+    /**
+     * Persists the active logical tab for a window and invokes visit hooks after the active record is updated.
+     * Shared by tabs.onActivated and explicit focus/mount paths (where the native activation event can race the
+     * live-link mapping or be skipped in an unfocused window).
+     */
+    async #recordActiveLogical(windowId, logicalId) {
+        if (typeof logicalId !== 'string' || logicalId.length === 0) return;
+        try {
+            const sessionId = await this.#getWindowSession(windowId);
+            if (!sessionId) return;
+            await this.repository.setLastActiveLogical(sessionId, logicalId);
+            // Visit tracking hooks run only after lastActiveLogical has been updated so MRU/session consumers see
+            // consistent active state. Both optional hooks are isolated so one failure cannot break the other.
+            if (this.onTabVisited) {
+                try {
+                    await this.onTabVisited(logicalId, windowId);
+                } catch (error) {
+                    console.warn('[LiveTabSync] onTabVisited callback failed', error);
+                }
+            }
+            if (this.mru) {
+                try {
+                    await this.mru.observeLogicalVisit(logicalId, windowId);
+                } catch (error) {
+                    console.warn('[LiveTabSync] mru.observeLogicalVisit failed', error);
+                }
+            }
+        } catch (error) {
+            console.warn('[LiveTabSync] failed to update last active logical tab', error);
+        }
+    }
+
     #handleTabActivated(activeInfo) {
         const { tabId, windowId } = activeInfo;
         if (tabId === undefined || tabId === null) return;
         const logicalId = this.repository.liveByNativeTabId.get(tabId);
         if (!logicalId) return;
-        void (async () => {
-            try {
-                const sessionId = await this.#getWindowSession(windowId);
-                if (!sessionId) return;
-                await this.repository.setLastActiveLogical(sessionId, logicalId);
-                // Visit tracking hooks run only after lastActiveLogical has been updated so MRU/session consumers see
-                // consistent active state. Both optional hooks are isolated so one failure cannot break the other.
-                if (this.onTabVisited) {
-                    try {
-                        await this.onTabVisited(logicalId, windowId);
-                    } catch (error) {
-                        console.warn('[LiveTabSync] onTabVisited callback failed', error);
-                    }
-                }
-                if (this.mru) {
-                    try {
-                        await this.mru.observeLogicalVisit(logicalId, windowId);
-                    } catch (error) {
-                        console.warn('[LiveTabSync] mru.observeLogicalVisit failed', error);
-                    }
-                }
-            } catch (error) {
-                console.warn('[LiveTabSync] failed to update last active logical tab', error);
-            }
-        })().catch(error => console.warn('[LiveTabSync] onActivated handler failed', error));
+        void this.#recordActiveLogical(windowId, logicalId).catch(error => console.warn('[LiveTabSync] onActivated handler failed', error));
     }
 
     /**

@@ -669,6 +669,34 @@ test('double concurrent focusOrMountLogicalTab mounts one native tab, focuses ex
     assert.equal((await repository.getNode(saved.logicalId)).url, 'https://saved.test/page');
 });
 
+test('focusOrMountLogicalTab records lastActiveLogical and visit hooks even when tabs.onActivated fires before live-link attach', async () => {
+    const visits = [];
+    const mruVisits = [];
+    let harnessRef = null;
+    const harness = await createSyncHarness({
+        onTabVisited: async (logicalId, windowId) => {
+            const session = await harnessRef.repository.getSession(harnessRef.sessionId);
+            visits.push({ logicalId, windowId, activeAtCallback: session?.lastActiveLogicalId ?? null });
+        },
+        mru: {
+            observeLogicalVisit: (logicalId, windowId) => mruVisits.push({ logicalId, windowId })
+        }
+    });
+    harnessRef = harness;
+    const { mock, liveTabSync, repository, sessionId } = harness;
+    liveTabSync.start();
+    const saved = await harness.createLogicalTab({ url: 'https://active-mount.test/page', title: 'Active mount' });
+    // MockChrome emits tabs.onActivated synchronously inside tabs.create before onCreated/attach completes,
+    // reproducing the real ordering where the activation listener cannot see a live link yet.
+    const mounted = await liveTabSync.focusOrMountLogicalTab(1, saved.logicalId);
+    assert.equal(mounted.action, 'mounted');
+    assert.equal((await repository.getSession(sessionId)).lastActiveLogicalId, saved.logicalId,
+        'mount path must persist active logical directly instead of depending on the raced activation event');
+    assert.deepEqual(visits, [{ logicalId: saved.logicalId, windowId: 1, activeAtCallback: saved.logicalId }]);
+    assert.deepEqual(mruVisits, [{ logicalId: saved.logicalId, windowId: 1 }]);
+    assert.ok(mock.tabUpdates.length === 0, 'mount does not need a second tabs.update to establish active state');
+});
+
 test('focusOrMountLogicalTab mountInWindow ignores live links in other windows, while default still focuses them across windows', async () => {
     const harness = await createSyncHarness();
     const { mock, liveTabSync, repository } = harness;
