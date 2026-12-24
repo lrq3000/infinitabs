@@ -4,9 +4,9 @@
 A radically new way to browse—built for researchers, power users, and anyone who regularly “declares tab bankruptcy.”
 
 InfiniTabs lets you open a *theoretically infinite number of tabs and tab groups* without slowing down your browser, all within a familliar interface: browse as usual, but with superpowers.
-It achieves this by cleanly separating **logical tabs** from **live tabs**, storing them as **native bookmarks**, and presenting them through a **persistent vertical sidebar tabstrip**.
+It achieves this by cleanly separating **logical tabs** from **live tabs**, storing logical sessions in **IndexedDB** (with an optional **Smart Bookmark Shadow** mirror in native bookmarks), and presenting them through a **persistent vertical sidebar tabstrip**.
 
-Active sessions manager (automatic real-time sync of tabs states) + bookmark manager and finder + vertical tabs navbar + autosuspender (into bookmarks!) = automagical infinite browsing!
+Active sessions manager (automatic real-time sync of tabs states) + bookmark manager and finder + vertical tabs navbar + autosuspender (with optional bookmark shadow!) = automagical infinite browsing!
 
 ---
 
@@ -68,22 +68,22 @@ Switch back to a previous session in **under one second**.
 
 **6. Full Crash Recovery**
 
-Because everything is a bookmark:
+Because logical sessions are persisted in IndexedDB with a write-ahead journal and optionally mirrored to native bookmarks by Smart Bookmark Shadow:
 
-* Crashes cannot destroy or lose any sessions, as they are saved way before a crash may happen
+* Crashes cannot destroy or lose committed sessions, as changes are journaled before native tabs close or workers suspend
 * Browser updates do not break the system
-* You can extract all data even from a dead Chrome installation using external tools
-* No periodic export needed, because all sessions changes are immediately synchronized on-disk
+* Smart Bookmark Shadow keeps a human-readable native bookmark copy you can inspect or extract with external tools even if Chrome cannot launch
+* No periodic manual export is needed: IndexedDB updates are materialized continuously, and shadow exports are coalesced in the background
 
 This is unmatched by any other session manager.
 
 **7. Unified Search, Archiving, and AI Tools**
 
-Since your sessions are simply bookmarks:
+Because Smart Bookmark Shadow mirrors sessions as ordinary bookmark folders (enabled by default):
 
-* External tools (past, present, future) can search, categorize, and archive them
+* External tools (past, present, future) can search, categorize, and archive the bookmark mirror
 * AI models can analyze your research corpus
-* You are not locked into any proprietary format
+* You are not locked into a proprietary format; disabling Smart Bookmark Shadow keeps IndexedDB fully functional without bookmark writes
 
 **8. Human Cognition-Friendly Model**
 
@@ -138,7 +138,7 @@ For best usage, it is recommended to keep the native tabstrip horizontal, not ve
 
 ## Key Interactions
 
-* **Create a Logical Tab** : Open a tab → It instantly appears in the sidebar and is saved as a bookmark.
+* **Create a Logical Tab** : Open a tab → It instantly appears in the sidebar and is saved to the IndexedDB logical store (and mirrored to a bookmark when Smart Bookmark Shadow is enabled).
 
 * **Mount (Restore) a Tab** : Click a sidebar item → it opens as a live tab.
 
@@ -167,7 +167,7 @@ Under **Settings → Keyboard shortcuts**, the extensible table lists each funct
 
 Recent shows the current tab first with a persistent highlight, followed by distinct previously viewed logical tabs, newest first. The separate outlined keyboard cursor initially targets the most recent older match, so Enter still switches quickly to the previous tab; moving the cursor never changes the current-tab highlight. Type part of a title or URL for fuzzy finding (the current tab is hidden too when it does not match), use arrows or Tab/Shift+Tab to select, Enter to switch and Escape to close the popup. Home/End and Page Up/Down navigate paged results. Switching tabs updates the current highlight and returns the pane to the first page. The default scope is the current session; choose **All sessions** to find previously viewed tabs elsewhere.
 
-Normal and Recent use the same tab-row widgets: click the green mounted dot to unmount a tab while keeping its bookmark, or hover a row and click **×** to delete the logical tab/bookmark and its live projections. The existing deletion-confirmation setting applies to both views. Recent omits group headers, indentation and group-color lines; normal grouping is unchanged. Row actions do not activate the clicked tab or dismiss the separate switcher, and deleting a tab in an unopened saved session does not open that session.
+Normal and Recent use the same tab-row widgets: click the green mounted dot to unmount a tab while keeping its logical tab, or hover a row and click **×** to delete the logical tab and its live projections. The existing deletion-confirmation setting applies to both views. Recent omits group headers, indentation and group-color lines; normal grouping is unchanged. Row actions do not activate the clicked tab or dismiss the separate switcher, and deleting a tab in an unopened saved session does not open that session.
 
 In **All sessions**, row/control tooltips and accessible labels identify the session, so same-title/same-URL logical tabs can be distinguished without adding another visible line.
 
@@ -175,9 +175,9 @@ Under **Settings → Appearance → Tab display**, choose **Compact** (default, 
 
 The existing **Live Only** toggle is shared by the ordinary tab tree and both Recent interfaces: on shows mounted/native tabs only, while off also includes unmounted logical tabs. Selecting a mounted tab focuses it; selecting an unmounted tab mounts only that tab in its canonical position/group. A result in an unopened saved session opens that session in another window without replacing the caller's session.
 
-Recency survives worker/browser restarts and is keyed by bookmark identity, not URL. Background-opened tabs are not considered viewed, same-URL logical tabs stay distinct, and viewing history from before this feature was installed is not reconstructed. MRU supports standard non-private browser windows, not website popup windows or Chrome's full browsing history; InfiniTabs' existing management of ordinary website-popup sessions is unchanged.
+Recency survives worker/browser restarts and is keyed by stable logical tab identity, not URL. Background-opened tabs are not considered viewed, same-URL logical tabs stay distinct, and viewing history from before this feature was installed is not reconstructed. MRU supports standard non-private browser windows, not website popup windows or Chrome's full browsing history; InfiniTabs' existing management of ordinary website-popup sessions is unchanged.
 
-**Deleted-tab recovery is off by default.** Deleted logical tabs are removed from MRU, with no deleted title/URL snapshot retained unless recovery was already enabled in Settings when deletion arrived. Opt-in retains up to 100 future deletions for 30 days in a separate recovery store, visible only when Live Only is off. Restoring creates a fresh bookmark at the current session's end; old groups/positions are deliberately not retained. Disabling recovery clears its saved recovery entries, not existing logical tabs or Chrome's own browsing history. A known partially restored bookmark is reused on retry. A durable pre-create intent marker blocks automatic retries after uncertain completion across a worker restart; inspect the session rather than create duplicates because bookmark and local-storage APIs have no shared transaction.
+**Deleted-tab recovery is off by default.** Deleted logical tabs are removed from MRU, with no deleted title/URL snapshot retained unless recovery was already enabled in Settings when deletion arrived. Opt-in retains up to 100 future deletions for 30 days in a separate recovery store, visible only when Live Only is off. Restoring creates a fresh logical tab at the current session's end; old groups/positions are deliberately not retained. Disabling recovery clears its saved recovery entries, not existing logical tabs or Chrome's own browsing history. A known partially restored logical tab is reused on retry. A durable pre-create intent marker blocks automatic retries after uncertain completion across a worker restart; inspect the session rather than create duplicates because repository and local-storage APIs have no shared transaction.
 
 The MRU implementation is isolated in `src/mru/`; shared tab rows, controls and display preferences live in `src/ui/`, with view-specific navigation and lifecycle transport supplied by each caller. Future Quick Tabs-inspired capabilities and their InfiniTabs-specific implementation ideas are listed in [`todo.md`](todo.md).
 
@@ -196,7 +196,7 @@ InfiniTabs introduces a new browsing model by reconceptualizing two different ty
 
 #### **Logical Tabs**
 
-* Persistent objects stored as bookmarks
+* Persistent records stored in IndexedDB with stable UUIDs (and optionally mirrored to bookmarks)
 * Unloaded by default → **no RAM footprint**
 * Displayed in the **InfiniTabs vertical sidebar**
 * Mount (open) instantly when you click them
@@ -213,10 +213,10 @@ NB: Of course there are circumstances where keeping more tabs loaded in RAM is p
 
 ### One Window = One Session
 
-Each browser window corresponds to **one session** which is itself composed of a set of logical tabs and a subset of live tabs, saved as one bookmark folder:
+Each browser window corresponds to **one session** which is itself composed of a set of logical tabs and a subset of live tabs, stored as one IndexedDB session record. When Smart Bookmark Shadow is enabled (default), that session is also mirrored as one bookmark folder:
 
 ```
-InfiniTabs Sessions
+InfiniTabs Sessions (Smart Bookmark Shadow mirror)
 └── Session – Window 1234
     ├── Bookmark (Logical Tab 1)
     ├── Bookmark (Logical Tab 2)
@@ -252,48 +252,19 @@ The concept of workspaces naturally lends itself to be another tool users can vo
 
 Considered alternatives were to create a pinned tab that would point to our extension's page to store a window-persistent session ID, but this would have been brittle as it can be lost because of Chrome or extensions or user error, and is a much less polyvalent concept than workspaces. Another solution would have been to ask the user if they wanted to create or assign a window to a past session after a crash, but this would induce a big cognitive load as it would require user with multiple windows to find and then choose each session-window mapping for every windows. Because of our design philosophy, we decided against these permission-based approaches, and instead solve the problem at a higher conceptual level (across sessions) using a forgiveness-based approach (ie, undo session change, undo workspace change).
 
-### Why Bookmarks as the Storage Layer?
+### Why IndexedDB with an Optional Bookmark Shadow?
 
-InfiniTabs deliberately uses **native bookmarks** as canonical storage because they are:
+InfiniTabs stores sessions, logical tabs, groups, ordering, revisions, live-tab associations, and the write-ahead operation journal in **IndexedDB** (`infinitabs-core`). Every logical tab and group has a stable UUID `logicalId` for its lifetime, and hot-path reads scale with the visible page cache and live tabs rather than the total number of logical items. The extension requests `unlimitedStorage` so IndexedDB is not constrained by the default extension-storage quota or evicted under storage pressure.
 
-#### Crash-proof
+**Smart Bookmark Shadow** is enabled by default and mirrors sessions into ordinary bookmark folders under `InfiniTabs Sessions`; it can be disabled globally in Settings. Shadow exports are coalesced, update content in place through stable bookmark IDs, and never delete and recreate whole folders. The IndexedDB store remains the operational source of truth: bookmark folders are a recoverable snapshot and interchange mirror rather than the live hot-path database. If Smart Bookmark Shadow is disabled, IndexedDB and MRU remain fully functional and the extension makes zero bookmark API calls. External bookmark edits follow configurable conservative conflict policies (for example, an external delete creates a pending conflict instead of silently deleting a logical tab), and bookmark folders can be explicitly restored into a fresh IndexedDB database.
 
-Bookmarks persist even if:
+Smart Bookmark Shadow preserves the benefits that make bookmarks valuable:
 
-* the browser crashes
-* the extension corrupts
-* Chrome updates to a new extension manifest (eg, many extension lost precious users' data when Google forcefully uninstalled MV2 extensions)
-* Chrome suddenly activates new TOS and uninstall extensions not fitting them
-* the profile fails to load
-* the extension is uninstalled
-* the browser gets corrupted and cannot be launched anymore (no way to access the extension anymore)
+* **Crash and reinstall recovery:** bookmark folders are stored by Chrome separately from extension storage, so they stay readable and recoverable even if the extension is uninstalled, corrupt, or Chrome cannot launch.
+* **Stable, portable format:** mirrored sessions are ordinary folders containing URL, title, and tree position, compatible with bookmark managers, cloud bookmark sync, archival tools, and offline extraction.
+* **Interoperability:** bookmark search, fuzzy-finding, classifier, and summarization tools can operate on the mirror, and explicit restore can rebuild IndexedDB sessions from those folders.
 
-It is a standard in all browsers that bookmarks are preserved as much as possible, whereas extensions internal storage can be freely manipulated with no particular care by the browser, with terms changing at any time.
-
-#### File-format stable and future-proof
-
-Bookmarks are simple:
-**URL + title + position in the tree**
-No hidden metadata, no proprietary formats, no database lock-in.
-
-#### Interoperable with the entire bookmarks ecosystem
-
-Because sessions = bookmark folders, you immediately gain compatibility with:
-
-* bookmark full-text search tools
-* bookmark fuzzy search engines
-* bookmark AI classifiers
-* third-party archival/summarization tools
-* cloud sync (Chrome/Google account)
-* offline extraction tools in case Chrome becomes unusable
-
-This also enable other browser's extension that work on bookmarks (such as bookmarks fuzzy search engine, full-text search engine, auto bookmarks AI grouping, etc) to instantly extend their functionality to work on live tabs and live sessions too (since they are stored as bookmarks all the time with our extension).
-
-Hence, the extension is conceived with a high modularity in mind, ala Linux, where it fits into an ecosystem where the user has the freedom to expand functionalities with third-party tools and extensions that work on bookmarks.
-
-#### Infinite scalability
-
-Chrome supports enormous bookmark trees. InfiniTabs becomes a limitless storage engine for your browsing universe, since it is not bounded by RAM anymore but only by storage space (and bookmarks have a negligible storage footprint).
+Bookmark persistence still has a browser-level cost: Chrome serializes the relevant bookmark file in the background after bookmark changes, so very frequent shadow exports over enormous bookmark collections can be noticeable. Coalescing keeps that work off hot-path latency; users with extreme bookmark counts can disable Smart Bookmark Shadow without losing IndexedDB functionality.
 
 ### Vertical Sidebar Tabstrip
 
@@ -301,7 +272,7 @@ InfiniTabs replaces the traditional horizontal tabstrip with:
 
 #### A vertical, scrollable, limitless tabstrip
 
-* Stores **logical tabs** (bookmarks)
+* Stores **logical tabs** (IndexedDB records, optionally mirrored as bookmarks)
 * Displays live tabs with a clear indicator
 * Allows thousands of items to be browsed effortlessly
 * Integrates tightly with tab groups
@@ -335,8 +306,8 @@ But these trade-offs are worth the reliability and universal visibility.
   Chrome Extensions → Find InfiniTabs → “service worker” link → Console
 * **Sidebar logs:**
   Open Side Panel → Right-click → Inspect
-* **Bookmark integrity:**
-  Check the `InfiniTabs Sessions` folder in Bookmark Manager
+* **Storage and bookmark shadow:**
+  IndexedDB (`infinitabs-core`) is the primary store. Check **Settings → Smart Bookmark Shadow** for mirror status; when Smart Bookmark Shadow is enabled, the `InfiniTabs Sessions` folder in Bookmark Manager holds the shadow copy.
 
 ---
 
@@ -356,7 +327,7 @@ Future releases will introduce:
 ## FAQ
 
 ### What is InfiniTabs, in one sentence?
-It is a live session layer for browser tabs: your tabs are continuously tracked as logical tabs (bookmarks), while only the tabs you actively use are mounted as live tabs.
+It is a live session layer for browser tabs: your tabs are continuously tracked as logical tabs in IndexedDB (optionally mirrored to bookmarks), while only the tabs you actively use are mounted as live tabs.
 
 ### Is this just another session manager or OneTab-like dumper?
 No. Snapshot tools save copies at points in time. InfiniTabs tracks sessions continuously in real time, so you resume live state instead of replacing snapshots.
@@ -380,19 +351,19 @@ Usually yes, especially with large tab sets, because logical tabs stay unloaded 
 No. Session switching is lazy: the full structure appears immediately, and content is loaded only for tabs you mount.
 
 ### How many tabs/sessions can I keep?
-Far more than traditional always-live tab workflows, because storage shifts from RAM pressure to bookmark/storage capacity.
+Far more than traditional always-live tab workflows, because storage shifts from RAM pressure to IndexedDB/disk capacity (with an optional bookmark mirror).
 
 ### What happens if Chrome crashes?
-Your session structure remains recoverable because it is persisted as bookmarks continuously, not only at periodic snapshot times.
+Your session structure remains recoverable because it is journaled in IndexedDB continuously and optionally mirrored to bookmarks, not only saved at periodic snapshot times.
 
 ### What if the extension breaks or is uninstalled?
-Your data remains in native bookmarks, so you still keep the session tree and can inspect/extract it with standard bookmark tooling.
+Your data remains in IndexedDB while the extension is installed. With Smart Bookmark Shadow enabled (default), session folders are also mirrored in native bookmarks, so you keep a readable snapshot that can be restored after reinstall or extracted with standard bookmark tooling. If Smart Bookmark Shadow was disabled, keep in mind Chrome may clear extension storage when you uninstall the extension.
 
 ### Is my data locked in a proprietary format?
-No. Sessions are bookmark folders (URL, title, tree position), which are portable and interoperable.
+No. Active storage is IndexedDB; with Smart Bookmark Shadow enabled, sessions are also ordinary bookmark folders (URL, title, tree position) that remain portable and interoperable.
 
 ### Does this work with bookmark ecosystem tools?
-Yes. Search, sync, archival, and AI bookmark tools can operate on InfiniTabs sessions because sessions are native bookmarks.
+Yes. With Smart Bookmark Shadow enabled, search, sync, archival, and AI bookmark tools can operate on the mirrored session folders; disabling shadow leaves IndexedDB working without bookmark API calls.
 
 ### Does it support multiple windows/projects?
 Yes. One window maps to one session, and workspaces can capture sets of windows for multi-project continuity.
@@ -418,10 +389,10 @@ Licensed under the MIT Public License.
 ## Suggested complementary 3rd-party extensions/tools
 
 Here is a non-exhaustive list of complementary **opensource** 3rd-party extensions or tools that work well with InfiniTabs:
-* [Bookmark Manager And Viewer](https://github.com/inbasic/bookmarks-manager): A very reactive and clear tree-like manager for bookmarks, can be used to find past bookmarks and in which past sessions they were. It is somehow extremely compatible with InfiniTabs, as it can keep focus on the same session's bookmark folder even after renaming via InfiniTabs, and changes in bookmarks content and positions are reflected instantly.
+* [Bookmark Manager And Viewer](https://github.com/inbasic/bookmarks-manager): A very reactive and clear tree-like manager for bookmarks, can be used to find past bookmarks and in which past sessions they were. With Smart Bookmark Shadow enabled, it can browse the mirrored session folders; shadow exports are coalesced, so changes may appear after the next flush.
 * [Search Bookmarks, History and Tabs](https://github.com/Fannon/search-bookmarks-history-and-tabs): Fast bookmarks fuzzy search engine
 * [Full text tabs forever (FTTF)](https://github.com/iansinnott/full-text-tabs-forever): Full-text search of historically visited pages (once you have the page title, you can find it in InfiniTabs)
-* [Floccus](https://github.com/floccusaddon/floccus): Autosync bookmarks (and hence sessions if using InfiniTabs) between browsers (also works on mobile via native Floccus app on F-Droid or [Mises](https://github.com/mises-id/mises-browser-core) or [Cromite](https://github.com/uazo/cromite/)). By using both floccus and infinitabs on desktop, and floccus on mobile, this allows to sync sessions unidirectionally (you can also do bidirectional syncing by manually saving all mobile tabs as bookmarks - but as of january 2026 this will lose mobile tabs groups due to a limitation in Android Chromium).
+* [Floccus](https://github.com/floccusaddon/floccus): Autosync bookmarks (and hence the Smart Bookmark Shadow session mirror when it is enabled) between browsers (also works on mobile via native Floccus app on F-Droid or [Mises](https://github.com/mises-id/mises-browser-core) or [Cromite](https://github.com/uazo/cromite/)). By using both floccus and infinitabs on desktop, and floccus on mobile, this allows to sync sessions unidirectionally (you can also do bidirectional syncing by manually saving all mobile tabs as bookmarks - but as of january 2026 this will lose mobile tabs groups due to a limitation in Android Chromium).
 * [TidyMark](https://github.com/PanHywel/TidyMark): Reorganize/group bookmarks (supports cloud or offline ollama).
 * [Bookmarks Summarizer](https://github.com/lrq3000/BookmarkSummarizer): Python app for full text search on content and AI-generated summaries (using cloud or offline ollama). (Untested alternatives: ArchiveBox, LinkWarden, other self-hosted bookmarks managers...).
 * [Wherewasi](https://github.com/Jay-Karia/wherewasi): Temporal and semantic tabs clustering into sessions using cloud Gemini AI.
