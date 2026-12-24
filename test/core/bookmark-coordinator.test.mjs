@@ -3600,3 +3600,21 @@ test('disabling shadow clears verified folder TTL cache so external folder delet
         await coordinator.dispose();
     }
 });
+
+test('adopts an existing legacy InfiniTabs root under Other Bookmarks without creating a duplicate root under the Bookmarks bar', async () => {
+    const harness = await createHarness();
+    const { coordinator, domain, simulator, gateway } = harness;
+    await domain.seedSession({ sessionId: 'legacy-other-root', name: 'Legacy Other Root', title: 'Legacy Other Root', revision: 1, rootItemCount: 0, logicalTabCount: 0 });
+    const legacyRoot = await simulator.create({ parentId: '2', title: 'InfiniTabs Sessions' });
+    await coordinator.init();
+    await coordinator.flushNow();
+    const barRoots = (await gateway.getChildren('1')).filter(child => child.title === 'InfiniTabs Sessions');
+    assert.equal(barRoots.length, 0, 'existing legacy root under Other Bookmarks must be adopted, never duplicated under the bar');
+    const container = (await domain.shadowContainers()).find(entry => entry.containerId === 'legacy-other-root');
+    assert.ok(container && container.status === 'ok');
+    const folder = await gateway.get(container.bookmarkContainerId);
+    assert.equal(folder.parentId, legacyRoot.id);
+    assert.ok((await gateway.getChildren(legacyRoot.id)).some(child => child.id === folder.id));
+    assert.equal((await gateway.getChildren('2')).some(child => child.id === legacyRoot.id), true);
+    await coordinator.dispose();
+});

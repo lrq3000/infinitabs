@@ -3,6 +3,7 @@
 // BookmarkShadowCoordinator composes those planners with an injected BookmarkGateway, ShadowDomainPort and shadow-table store; it never writes domain nodes/liveLinks directly.
 
 import { formatGroupTitle, parseGroupTitle } from '../utils.js';
+import { discoverBookmarkRootFolders, isTopLevelBookmarkFolderParent } from './bookmark-gateway.js';
 
 const OUTBOX_FLAG_KEYS = ['dirtyContent', 'dirtyPosition', 'dirtyGroupMeta'];
 
@@ -1510,41 +1511,48 @@ export class BookmarkShadowCoordinator {
 
     /**
      * Resolves the InfiniTabs root folder ID for this pass. Clean flushes may reuse the cross-pass TTL snapshot
-     * (shape-validated as an ok folder directly under bookmarks bar '1') so unchanged immediate flushes perform zero
-     * gateway.get calls. Dirty export/repair passes set ctx.forceVerifyRoot or pass forceVerify so the root is
-     * live-verified before mirroring/export: an externally deleted or moved root is then replaced under the bar in
-     * the same pass instead of accepting stale session-folder parent checks that would write into the dead/moved tree.
+     * (shape-validated as an ok folder directly under a top-level bookmark folder) so unchanged immediate flushes
+     * perform zero gateway.get calls. Dirty export/repair passes set ctx.forceVerifyRoot or pass forceVerify so the
+     * root is live-verified before mirroring/export: an externally deleted or moved root is then replaced under the
+     * bookmarks bar in the same pass instead of accepting stale session-folder parent checks that would write into
+     * the dead/moved tree. Existing legacy roots under Other Bookmarks (Chromium's default create parent) are adopted
+     * rather than duplicated under the bookmarks bar.
      */
     async _getRootFolder(ctx, { forceVerify = false } = {}) {
         if (ctx.rootFolderId) return ctx.rootFolderId;
         const mustVerifyLive = forceVerify || ctx.forceVerifyRoot === true;
+        const isValidRootFolder = node => Boolean(node) && node.url == null && isTopLevelBookmarkFolderParent(node.parentId);
         if (this._rootFolderId) {
             // Reuse the verified root snapshot within the TTL only for clean passes; checking url/parentId in memory
             // keeps clean immediate flushes at zero gateway.get calls while dirty passes always re-query the live root.
             const cached = this._verifiedFolderCache.get(this._rootFolderId);
             const cachedRoot = this._folderSnapshotFromCache(cached);
-            if (!mustVerifyLive && cachedRoot && cachedRoot.id === this._rootFolderId && cachedRoot.url == null
-                && cachedRoot.parentId === '1' && (this._clock() - cached.verifiedAt) < VERIFIED_FOLDER_TTL_MS) {
+            if (!mustVerifyLive && cachedRoot && cachedRoot.id === this._rootFolderId && isValidRootFolder(cachedRoot)
+                && (this._clock() - cached.verifiedAt) < VERIFIED_FOLDER_TTL_MS) {
                 ctx.rootFolderId = this._rootFolderId;
                 return ctx.rootFolderId;
             }
             try {
                 const existing = await this._gateway.get(this._rootFolderId);
-                if (existing && existing.url == null && existing.parentId === '1') {
+                if (isValidRootFolder(existing)) {
                     this._rememberVerifiedFolder(existing, ctx);
                     ctx.rootFolderId = this._rootFolderId;
                     return ctx.rootFolderId;
                 }
             } catch { /* stale cached root; rediscover below */ }
-            // Externally deleted or moved out of the bookmarks bar: invalidate every cached snapshot of the old root
+            // Externally deleted or moved outside a top-level bookmark folder: invalidate every cached snapshot of the old root
             // before discovering/creating a replacement so no lookup later in this pass can revive the stale ID.
             this._invalidateVerifiedFolder(this._rootFolderId, ctx);
             this._rootFolderId = null;
         }
-        const barChildren = await this._gateway.getChildren('1');
+        const discovered = await discoverBookmarkRootFolders(this._gateway, {
+            rootTitle: SHADOW_ROOT_TITLE,
+            oldTitle: LEGACY_SHADOW_ROOT_TITLE
+        });
         ctx.assertActive();
-        let found = barChildren.find(child => child.url == null && child.title === SHADOW_ROOT_TITLE)
-            ?? barChildren.find(child => child.url == null && child.title === LEGACY_SHADOW_ROOT_TITLE);
+        let found = discovered.rootId
+            ? discovered.candidates.find(candidate => candidate.id === discovered.rootId) ?? null
+            : null;
         if (!found) {
             found = await this._writeBookmark(ctx, 'create', { parentId: '1', title: SHADOW_ROOT_TITLE });
         }

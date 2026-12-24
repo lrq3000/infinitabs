@@ -210,3 +210,66 @@ export class BookmarkGateway {
     onImportBegan(listener) { return this.subscribe('onImportBegan', listener); }
     onImportEnded(listener) { return this.subscribe('onImportEnded', listener); }
 }
+
+/**
+ * Stable Chromium bookmark folder IDs used by desktop roots. Runtime discovery prefers the actual children of the
+ * bookmark root ('0') because some Chromium builds omit Mobile Bookmarks ('3').
+ */
+export const TOP_LEVEL_BOOKMARK_FOLDER_IDS = Object.freeze(['1', '2', '3']);
+
+/** Returns true when parentId is one of Chromium's stable top-level bookmark folders. */
+export function isTopLevelBookmarkFolderParent(parentId) {
+    return parentId !== undefined && parentId !== null && TOP_LEVEL_BOOKMARK_FOLDER_IDS.includes(String(parentId));
+}
+
+/**
+ * Lists the actual top-level bookmark folder IDs present in this profile by reading the bookmark root's children.
+ * Falls back to Bookmarks bar + Other Bookmarks IDs for minimal mocks when root discovery is unavailable.
+ */
+export async function discoverTopLevelBookmarkFolderIds(gateway) {
+    if (!gateway || typeof gateway.getChildren !== 'function') {
+        throw new TypeError('discoverTopLevelBookmarkFolderIds requires a BookmarkGateway-compatible gateway');
+    }
+    try {
+        const children = await gateway.getChildren('0');
+        const ids = (Array.isArray(children) ? children : [])
+            .filter(child => child && child.url == null && child.id !== undefined && child.id !== null)
+            .map(child => String(child.id));
+        if (ids.length > 0) return ids;
+    } catch {
+        // Minimal injected gateways may only implement fixed top-level IDs; fall back to the standard desktop folders.
+    }
+    return ['1', '2'];
+}
+
+/**
+ * Discovers existing InfiniTabs bookmark roots under the profile's top-level bookmark folders in O(root children) calls
+ * (never a whole-tree getSubTree scan). Exact current-title folders are returned before legacy LazyTabs folders; within
+ * each title the actual top-level order is preserved (Bookmarks bar, then Other Bookmarks/Mobile if present).
+ * @returns {Promise<{ rootId: string|null, candidates: Array<object> }>}
+ */
+export async function discoverBookmarkRootFolders(gateway, {
+    rootTitle = 'InfiniTabs Sessions',
+    oldTitle = 'LazyTabs Sessions',
+    topLevelFolderIds = null
+} = {}) {
+    if (!gateway || typeof gateway.getChildren !== 'function') {
+        throw new TypeError('discoverBookmarkRootFolders requires a BookmarkGateway-compatible gateway');
+    }
+    const folderIds = Array.isArray(topLevelFolderIds) && topLevelFolderIds.length > 0
+        ? topLevelFolderIds
+        : await discoverTopLevelBookmarkFolderIds(gateway);
+    const matches = [];
+    for (const parentId of folderIds) {
+        const children = await gateway.getChildren(parentId);
+        for (const child of Array.isArray(children) ? children : []) {
+            if (!child || (child.url !== undefined && child.url !== null)) continue;
+            if (child.title !== rootTitle && child.title !== oldTitle) continue;
+            matches.push({ ...child, parentId: child.parentId ?? parentId });
+        }
+    }
+    const exact = matches.filter(candidate => candidate.title === rootTitle);
+    const legacy = matches.filter(candidate => candidate.title === oldTitle);
+    const ordered = [...exact, ...legacy];
+    return { rootId: ordered[0]?.id ?? null, candidates: ordered };
+}

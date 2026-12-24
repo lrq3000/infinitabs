@@ -30,7 +30,7 @@ function normalizeCheckpoint(raw) {
         seen.add(key);
         completedLegacyFolderIds.push(key);
     }
-    return { completedLegacyFolderIds, done: source.done === true, sessionMap };
+    return { completedLegacyFolderIds, done: source.done === true, sessionMap, bookmarkRootScanDone: source.bookmarkRootScanDone === true };
 }
 
 /** Normalizes a persisted windowToSession map without reinterpreting legacy values. */
@@ -141,6 +141,12 @@ export class LegacyMigrator {
         this.containersByBookmark = new Map();
         this.containersById = new Map();
         this.rootBookmarkIdCache = undefined;
+        this.rootCandidates = [];
+        this.rootFolderIdByFolder = new Map();
+        this.bookmarkCatalogFolderIds = [];
+        this.primaryRootBookmarkId = null;
+        this.bookmarkRootsLoaded = false;
+        this.bookmarkRootScanDone = false;
         this.resolvedSessions = new Map();
         this.staleLegacyKeys = new Set();
         this.unresolvedLegacyKeys = new Set();
@@ -234,22 +240,64 @@ export class LegacyMigrator {
         const checkpoint = {
             completedLegacyFolderIds: [...this.completedLegacyFolderIds],
             done: Boolean(done),
-            sessionMap: { ...this.sessionMap }
+            sessionMap: { ...this.sessionMap },
+            bookmarkRootScanDone: Boolean(this.bookmarkRootScanDone)
         };
         await this.chrome.storage.local.set({ [CHECKPOINT_KEY]: checkpoint });
         return checkpoint;
     }
 
-    async resolveRootBookmarkId() {
-        if (this.rootBookmarkIdCache !== undefined) return this.rootBookmarkIdCache;
+    /**
+     * Discovers every matching bookmark root (including legacy Other Bookmarks roots) once and enumerates all direct
+     * session folders under them. A legacy v1 checkpoint only listed folders referenced by window/workspace storage;
+     * enumerating the bookmark roots is required to recover saved sessions that were never bound to a window.
+     * Injected test importers without listSessionFolders retain the referenced-only fallback path.
+     */
+    async discoverBookmarkRootCatalog() {
+        if (this.bookmarkRootsLoaded) return;
+        this.rootCandidates = [];
+        this.rootFolderIdByFolder = new Map();
+        this.bookmarkCatalogFolderIds = [];
+        this.primaryRootBookmarkId = null;
         if (!this.importer || typeof this.importer.discoverRoot !== 'function') {
             this.rootBookmarkIdCache = null;
-            return null;
+            this.bookmarkRootsLoaded = true;
+            return;
         }
         const discovered = await this.importer.discoverRoot({ rootTitle: this.rootFolderTitle });
-        const rootId = discovered && typeof discovered.rootId === 'string' && discovered.rootId.length > 0 ? discovered.rootId : null;
-        this.rootBookmarkIdCache = rootId;
-        return rootId;
+        const candidates = [];
+        const seen = new Set();
+        const addCandidate = candidate => {
+            if (!isPlainObject(candidate) || typeof candidate.id !== 'string' || candidate.id.length === 0 || seen.has(candidate.id)) return;
+            seen.add(candidate.id);
+            candidates.push({ id: candidate.id, title: candidate.title ?? '', parentId: candidate.parentId ?? null });
+        };
+        for (const candidate of Array.isArray(discovered?.candidates) ? discovered.candidates : []) addCandidate(candidate);
+        if (discovered?.rootId) addCandidate({ id: discovered.rootId, title: this.rootFolderTitle, parentId: null });
+        this.rootCandidates = candidates;
+        this.primaryRootBookmarkId = discovered?.rootId ?? candidates[0]?.id ?? null;
+        this.rootBookmarkIdCache = this.primaryRootBookmarkId;
+        if (typeof this.importer.listSessionFolders === 'function') {
+            const ordered = [];
+            const seenFolders = new Set();
+            for (const root of candidates) {
+                const folders = await this.importer.listSessionFolders({ rootBookmarkId: root.id });
+                for (const folder of Array.isArray(folders) ? folders : []) {
+                    if (!isPlainObject(folder) || typeof folder.id !== 'string' || folder.id.length === 0 || seenFolders.has(folder.id)) continue;
+                    seenFolders.add(folder.id);
+                    ordered.push(folder.id);
+                    this.rootFolderIdByFolder.set(folder.id, root.id);
+                }
+            }
+            this.bookmarkCatalogFolderIds = ordered;
+        }
+        this.bookmarkRootsLoaded = true;
+    }
+
+    async resolveRootBookmarkId() {
+        if (this.rootBookmarkIdCache !== undefined) return this.rootBookmarkIdCache;
+        await this.discoverBookmarkRootCatalog();
+        return this.primaryRootBookmarkId;
     }
 
     /**
@@ -343,7 +391,8 @@ export class LegacyMigrator {
             return { sessionId: null, unresolved: true };
         }
 
-        const rootBookmarkId = await this.resolveRootBookmarkId();
+        await this.discoverBookmarkRootCatalog();
+        const rootBookmarkId = this.rootFolderIdByFolder.get(legacyKey) ?? await this.resolveRootBookmarkId();
         if (!rootBookmarkId) {
             this.addWarning(`Legacy bookmark folder ${legacyKey} could not be migrated because bookmark root "${this.rootFolderTitle}" was not found; stale references were removed.`);
             return { sessionId: null, stale: true };
@@ -531,27 +580,43 @@ export class LegacyMigrator {
             legacyKeysInOrder.push(key);
         }
 
-        // Fast paths: already complete (or already-UUID/fresh storage) must return ran:false without touching chrome.bookmarks or the importer.
-        if (checkpoint.done && legacyKeysInOrder.length === 0) {
-            return { ran: false, migratedBindings: 0, migratedSessions: 0, migratedWorkspaces: 0, migratedMruVisits: 0, warnings: [] };
-        }
-        if (legacyKeysInOrder.length === 0) {
-            // Fresh install or already-UUID storage with nothing to convert. Persist completion only when a checkpoint already existed (interrupted/resumed run) or bindings existed, avoiding a needless storage write for brand-new profiles.
-            const hadMigrationState = Boolean(stored[CHECKPOINT_KEY]) || originalWindowEntries.length > 0
+        this.sessionMap = { ...checkpoint.sessionMap };
+        this.completedLegacyFolderIds = new Set(checkpoint.completedLegacyFolderIds);
+        this.bookmarkRootScanDone = checkpoint.bookmarkRootScanDone;
+        const checkpointExists = stored[CHECKPOINT_KEY] !== undefined;
+        const needsRecoveryRootScan = checkpointExists && !checkpoint.bookmarkRootScanDone;
+        const shouldRun = legacyKeysInOrder.length > 0 || needsRecoveryRootScan;
+
+        // Fast paths: fresh profiles or fully completed migrations return ran:false without touching bookmarks or the importer.
+        if (!shouldRun) {
+            if (checkpoint.done && checkpoint.bookmarkRootScanDone) {
+                return { ran: false, migratedBindings: 0, migratedSessions: 0, migratedWorkspaces: 0, migratedMruVisits: 0, warnings: [] };
+            }
+            // Fresh install or already-UUID storage with nothing to convert. Persist completion only when a checkpoint existed or session bindings existed, avoiding a needless storage write for brand-new profiles.
+            const hadMigrationState = checkpointExists || originalWindowEntries.length > 0
                 || stored.workspaceHistory !== undefined || stored.favoriteWorkspaces !== undefined || stored.lastKnownWorkspace !== undefined;
             if (hadMigrationState && !checkpoint.done) {
-                this.sessionMap = { ...checkpoint.sessionMap };
-                this.completedLegacyFolderIds = new Set(checkpoint.completedLegacyFolderIds);
+                // New-version profiles may already use UUID bindings with no legacy checkpoint; mark root scan complete without reading bookmarks because there was no legacy bookmark evidence to scan.
+                this.bookmarkRootScanDone = true;
                 await this.persistCheckpoint(true);
             }
             return { ran: false, migratedBindings: 0, migratedSessions: 0, migratedWorkspaces: 0, migratedMruVisits: 0, warnings: [] };
         }
 
-        this.sessionMap = { ...checkpoint.sessionMap };
-        this.completedLegacyFolderIds = new Set(checkpoint.completedLegacyFolderIds);
-
+        // Enumerate every saved session folder under all matching bookmark roots so folders never referenced by old
+        // window/workspace storage are imported too (legacy session lists were the root's child folders).
+        if (this.importer && typeof this.importer.discoverRoot === 'function') {
+            await this.discoverBookmarkRootCatalog();
+        }
+        const orderedFolderKeys = [];
+        const seenFolderKeys = new Set();
+        for (const key of [...legacyKeysInOrder, ...(this.bookmarkCatalogFolderIds ?? [])]) {
+            if (seenFolderKeys.has(key)) continue;
+            seenFolderKeys.add(key);
+            orderedFolderKeys.push(key);
+        }
         let migratedSessions = 0;
-        for (const legacyKey of legacyKeysInOrder) {
+        for (const legacyKey of orderedFolderKeys) {
             const resolution = await this.resolveLegacyFolder(legacyKey);
             if (resolution.sessionId) {
                 this.resolvedSessions.set(legacyKey, resolution.sessionId);
@@ -652,6 +717,10 @@ export class LegacyMigrator {
             }
         }
 
+        if (this.importer && typeof this.importer.discoverRoot === 'function' && this.unresolvedLegacyKeys.size === 0) {
+            // Root enumeration completed without unresolved folders; later boots can use the zero-bookmark fast path.
+            this.bookmarkRootScanDone = true;
+        }
         const done = this.unresolvedLegacyKeys.size === 0;
         await this.persistCheckpoint(done);
         return {
