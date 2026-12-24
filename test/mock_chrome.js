@@ -7,10 +7,14 @@
 // MemoryLogicalDriver; ordinary operations thus run against the real pipeline/repository without
 // needing a browser IndexedDB implementation.
 
+import { readFileSync } from 'node:fs';
 import { BackgroundRuntime } from '../src/core/background-runtime.js';
 import { LogicalRepository } from '../src/core/logical-repository.js';
 import { MutationPipeline } from '../src/core/mutation-pipeline.js';
 import { MemoryLogicalDriver } from './helpers/memory-logical-driver.js';
+
+// Read the authoritative package version instead of pinning a release literal in the Node Chrome mock.
+const packageVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
 const listenerRegistry = new Map();
 const sentMessages = [];
@@ -224,7 +228,7 @@ global.chrome = {
             return undefined;
         },
         getURL: path => `chrome-extension://mock-extension/${path}`,
-        getManifest: () => ({ version: '0.7.3' })
+        getManifest: () => ({ version: packageVersion })
     },
     commands: {
         getAll: async () => [],

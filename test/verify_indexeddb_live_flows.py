@@ -652,8 +652,11 @@ class LiveFlowVerification:
         }
         self.run_reload_check(reload_state)
         self.run_disabled_flows(reload_state)
+        package_metadata = json.loads((Path(__file__).resolve().parents[1] / "package.json").read_text(encoding="utf-8"))
+        expected_manifest_version = package_metadata.get("version")
         manifest_version = self.page.evaluate("() => chrome.runtime.getManifest().version")
-        self.check("manifest version remains 0.7.3", manifest_version == "0.7.3", manifest_version)
+        self.check("manifest version matches package.json", manifest_version == expected_manifest_version,
+                   {"manifest": manifest_version, "package": expected_manifest_version})
         self.evidence["createdAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         (self.artifacts / "evidence.json").write_text(json.dumps(self.evidence, indent=2), encoding="utf-8")
         print(f"Passed checks: {self.evidence['passed']}/{self.evidence['total']}", flush=True)

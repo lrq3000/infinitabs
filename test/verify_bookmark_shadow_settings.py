@@ -489,8 +489,8 @@ def verify_manifest_source(repo_root):
     package = json.loads((repo_root / "package.json").read_text(encoding="utf-8"))
     permissions = manifest.get("permissions", [])
     checks = {
-        "manifest version remains 0.7.3": manifest.get("version") == "0.7.3",
-        "package version remains 0.7.3": package.get("version") == "0.7.3",
+        "manifest version matches package version": bool(manifest.get("version")) and manifest.get("version") == package.get("version"),
+        "package version is declared": bool(package.get("version")),
         "manifest adds unlimitedStorage permission": "unlimitedStorage" in permissions,
         "manifest keeps bookmarks permission": "bookmarks" in permissions,
         "manifest keeps storage permission": "storage" in permissions,
