@@ -1,7 +1,10 @@
 # AGENTS.MD
-(last change: 2026-05-10)
+(last change: 2026-12-25)
 
 This file provides instructions for automated coding agents working in this repository.
+
+## Project metadata
+Before starting any task, read [CORE_VALUES.md](CORE_VALUES.md), [COMMON_PITFALLS.md](COMMON_PITFALLS.md), [KNOWN_ISSUES.md](KNOWN_ISSUES.md) and [PRD.md](PRD.md) in full alongside this file, and apply them during planning, implementation, review and verification. These records distinguish enduring product values, verified recurring pitfalls, open limitations and product requirements from current implementation claims. Update them when verified behavior, limitations, decisions or recurring pitfalls change, and do not present planned capabilities as implemented.
 
 ## Scope
 - These instructions are split by context.
