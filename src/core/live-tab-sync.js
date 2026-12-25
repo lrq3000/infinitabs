@@ -147,6 +147,10 @@ export class LiveTabSync {
         this.tabQueues = new Map();
         this.windowMoveQueues = new Map();
         this.metadataQueues = new Map();
+        // Metadata events (URL/title/favicon) that arrive while a new native tab is still being imported or mounted
+        // before its live link exists. Keyed by native tab id and merged in event order, then committed against the
+        // logical node immediately after attach so action-time metadata is never lost to the import transaction window.
+        this.pendingUnmappedMetadata = new Map();
 
         // Native group link runtime cache and single-flight logical group creation.
         this.loadedGroupWindows = new Set();
@@ -276,6 +280,7 @@ export class LiveTabSync {
             }
         }
         this.listeners = [];
+        this.pendingUnmappedMetadata.clear();
         this.#cancelAllTimers();
     }
 
@@ -722,6 +727,29 @@ export class LiveTabSync {
         return tracked;
     }
 
+    /** Merges unmapped metadata events in receipt order so a later title/URL update supersedes the earlier field. */
+    #bufferUnmappedMetadata(tabId, metadata) {
+        const previous = this.pendingUnmappedMetadata.get(tabId) ?? {};
+        this.pendingUnmappedMetadata.set(tabId, { ...previous, ...metadata });
+    }
+
+    /**
+     * Applies metadata buffered before the live link existed directly to the newly attached logical node. Runs after
+     * attachLive committed the link so the update matches the now-mapped owner; a failed metadata update logs and
+     * never masks the already committed tab import. Clears the buffer first so a late event uses the normal mapped path.
+     */
+    async #commitPendingUnmappedMetadata(tabId, logicalId) {
+        const metadata = this.pendingUnmappedMetadata.get(tabId);
+        if (!metadata) return;
+        this.pendingUnmappedMetadata.delete(tabId);
+        try {
+            const receipt = await this.repository.updateTabMetadata(logicalId, metadata);
+            if (receipt?.materialized) await receipt.materialized;
+        } catch (error) {
+            console.warn('[LiveTabSync] failed to apply buffered metadata for imported tab', tabId, error);
+        }
+    }
+
     /**
      * Waits until every action-time metadata write queued for a native tab has settled. Unmount/close calls this so
      * queued metadata commits finished against the node before the direct live-link detach transaction commits.
@@ -927,6 +955,9 @@ export class LiveTabSync {
         } catch (error) {
             return { ok: false, reason: 'error', nativeTabId, logicalId, error };
         }
+        // Drain metadata accepted before the live link existed through the same per-tab metadata queue as mapped
+        // events, then continue with liveness/ownership verification.
+        await this.#enqueueMetadataQueue(nativeTabId, () => this.#commitPendingUnmappedMetadata(nativeTabId, logicalId));
         // Post-write verification always confirms actual native liveness: an unmountLogicalIds call can complete
         // entirely during the attachLive await and clear its tracking sets, so isSuppressed() alone would miss the
         // completed-unmount race. On confirmed native absence remove only the link of this exact logicalId.
@@ -1304,6 +1335,14 @@ export class LiveTabSync {
             }
             return logicalId;
         }
+        // Apply any metadata events that arrived between the initial onCreated snapshot and the direct create/attach
+        // commit through the metadata queue so a later mapped event cannot be overwritten by an older buffered value,
+        // then re-check the lifecycle guard because the metadata commit is itself asynchronous.
+        await this.#enqueueMetadataQueue(tab.id, () => this.#commitPendingUnmappedMetadata(tab.id, logicalId));
+        if (guard && !guard()) {
+            await this.#cleanupCreatedLogicalTab(logicalId, tab.id);
+            return null;
+        }
         if (liveLink && latest.active === true) await this.#recordActiveLogical(latest.windowId ?? windowId, logicalId);
         return logicalId;
     }
@@ -1313,6 +1352,7 @@ export class LiveTabSync {
      * during an await. deleteNodes also removes the node's liveLinks rows and is safe for unexported nodes.
      */
     async #cleanupCreatedLogicalTab(logicalId, tabId) {
+        this.pendingUnmappedMetadata.delete(tabId);
         if (!logicalId) return;
         try {
             const deleteReceipt = await this.repository.deleteNodes([logicalId]);
@@ -1502,17 +1542,33 @@ export class LiveTabSync {
         }
 
         const logicalId = this.repository.liveByNativeTabId.get(tabId);
-        if (logicalId && !closingAtReceipt
-            && (changeInfo.url !== undefined || changeInfo.title !== undefined || changeInfo.favIconUrl !== undefined)) {
+        if (changeInfo.url !== undefined || changeInfo.title !== undefined || changeInfo.favIconUrl !== undefined) {
             const metadata = {};
             if (changeInfo.url !== undefined) metadata.url = changeInfo.url;
             if (changeInfo.title !== undefined) metadata.title = changeInfo.title;
             if (changeInfo.favIconUrl !== undefined) metadata.favIconUrl = changeInfo.favIconUrl;
-            this.#enqueueMetadataQueue(tabId, async () => {
-                // Commit against the logical identity captured at receipt so a close arriving while this queue task waits cannot drop the accepted metadata event.
-                const receipt = await this.repository.updateTabMetadata(logicalId, metadata);
-                if (receipt?.materialized) await receipt.materialized;
-            });
+            if (logicalId && !closingAtReceipt) {
+                if (this.pendingUnmappedMetadata.has(tabId)) {
+                    // The import/mount just committed but its buffered metadata drain has not started yet: fold this
+                    // newer event into the same buffer and apply it in order through the metadata queue.
+                    this.#bufferUnmappedMetadata(tabId, metadata);
+                    this.#enqueueMetadataQueue(tabId, () => this.#commitPendingUnmappedMetadata(tabId, logicalId));
+                } else {
+                    this.#enqueueMetadataQueue(tabId, async () => {
+                        // Commit against the logical identity captured at receipt so a close arriving while this queue task waits cannot drop the accepted metadata event.
+                        const receipt = await this.repository.updateTabMetadata(logicalId, metadata);
+                        if (receipt?.materialized) await receipt.materialized;
+                    });
+                }
+            } else if (!logicalId && !closingAtReceipt) {
+                // A new tab's onUpdated can arrive while its onCreated import/mount transaction is still committing and before
+                // its live link exists. Buffer accepted metadata until attach commits so the event is applied at action time.
+                const awaitingMapping = this.tabQueues.has(tabId)
+                    || this.deferredMountCandidateTabs.has(tabId)
+                    || this.ownership.has(tabId)
+                    || this.pendingMountTokens.some(token => !token.released && (token.tabId === tabId || token.createdTab?.id === tabId));
+                if (awaitingMapping) this.#bufferUnmappedMetadata(tabId, metadata);
+            }
         }
 
         if (changeInfo.groupId === undefined) return;
@@ -1877,6 +1933,7 @@ export class LiveTabSync {
     #handleTabRemoved(tabId, removeInfo) {
         if (tabId === undefined || tabId === null) return;
         this.#cancelUngroupTimer(tabId);
+        this.pendingUnmappedMetadata.delete(tabId);
         // A deferred mount candidate that disappears must drop its hard-cap timer and suppress any later import.
         this.#cancelDeferredMountCandidate(tabId);
         // A close owned by unmountLogicalIds already detached/closed through the unmount path; ignore duplicate removal feedback.

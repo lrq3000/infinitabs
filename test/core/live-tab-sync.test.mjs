@@ -1453,6 +1453,56 @@ test('unmountLogicalIds collects failures without throwing away successful unmou
     assert.equal((await mock.tabs.query({ windowId: 1 })).some(tab => tab.id === firstTab.id), true);
 });
 
+test('onUpdated metadata arriving while onCreated direct create transaction is in flight is applied after attach without loss', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository, driver } = harness;
+    liveTabSync.start();
+    const tab = mock.seedTab({ windowId: 1, url: 'https://unmapped-race-start.test/', title: 'Start' });
+    const originalCreateTab = repository.createTab.bind(repository);
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseResolve;
+    const gate = new Promise(resolve => { releaseResolve = resolve; });
+    let gated = false;
+    repository.createTab = async args => {
+        if (!gated) {
+            gated = true;
+            enteredResolve();
+            await gate;
+        }
+        return originalCreateTab(args);
+    };
+    try {
+        mock.emitCreated(tab.id);
+        await entered;
+        // While the direct create transaction is paused before commit, native metadata changes and Chrome emits onUpdated.
+        mock.setTabSilently(tab.id, { url: 'https://unmapped-race-final.test/', title: 'Final Race Title' });
+        mock.emitTabUpdated(tab.id, { url: 'https://unmapped-race-final.test/', title: 'Final Race Title' });
+        await new Promise(resolve => setTimeout(resolve, 10));
+        assert.equal(repository.liveByNativeTabId.has(tab.id), false, 'mapping must not exist before direct create commit');
+        releaseResolve();
+        await waitFor(async () => {
+            const logicalId = repository.liveByNativeTabId.get(tab.id);
+            if (!logicalId) return false;
+            const node = await repository.getNode(logicalId);
+            return node && node.url === 'https://unmapped-race-final.test/' && node.title === 'Final Race Title';
+        }, 'buffered metadata applied after direct create/attach commit');
+        await liveTabSync.flushTabMetadata(tab.id);
+        const logicalId = repository.liveByNativeTabId.get(tab.id);
+        const node = await driver.read('nodes', logicalId);
+        const link = await driver.read('liveLinks', tab.id);
+        assert.equal(node.url, 'https://unmapped-race-final.test/');
+        assert.equal(node.title, 'Final Race Title');
+        assert.equal(link.lastPersistedUrl, 'https://unmapped-race-final.test/');
+        assert.equal(link.lastPersistedTitle, 'Final Race Title');
+        assert.equal(liveTabSync.pendingUnmappedMetadata.size, 0, 'pending metadata buffer drains after attach');
+        assert.equal((await harness.readNodes()).length, 1);
+    } finally {
+        releaseResolve();
+        repository.createTab = originalCreateTab;
+    }
+});
+
 test('metadata onUpdated commits logical URL/title directly and queued writes flush before unmount detach', async () => {
     const harness = await createSyncHarness();
     const { mock, liveTabSync, repository } = harness;
