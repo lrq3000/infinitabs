@@ -2274,7 +2274,7 @@ export class LiveTabSync {
             // Phase 4: close every live source tab in one native API call; verify closure and retry individually only if the batch rejected.
             const entriesReadyForClose = entries.filter(entry => !entry.failed && !entry.skipped && entry.liveTabs.length > 0);
             const tabsToClose = [];
-            // Keep first-seen candidate ownership and close order while deduplicating native tab IDs in O(M) instead of O(M²).
+            // Keep first-seen candidate ownership and close order while deduplicating native tab IDs in O(M) instead of O(M^2).
             const seenCloseTabIds = new Set();
             const windowByTabId = new Map();
             for (const entry of entriesReadyForClose) {
