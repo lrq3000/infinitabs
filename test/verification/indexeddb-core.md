@@ -97,3 +97,47 @@ The functional commits `68706c0` and `fd4eba1` set `0.27.1` consistently in `pac
 - The manual 1,000,000-row in-memory benchmark was not rerun on 0.27.1; real Chromium 1M-node IndexedDB scale and large bookmark serialization profiling remain deferred.
 - Real copied-profile `Bookmarks`-only restore across a closed browser process is deferred; see [`bookmark-shadow.md`](bookmark-shadow.md). Same-process fresh-database restore and real Chrome bookmark import/restore paths are verified by `verify_repository_shadow_integration.py` and `verify_bookmark_shadow.py`.
 - Legacy bookmark-primary browser harnesses listed above are intentionally superseded and were not run in the final sweep.
+
+## 0.27.2 recent-tabs and MRU complexity candidate
+
+Functional candidate: `bde578956bcc82fde7c3bc0a8b9059c49f0f86d3` (`perf(mru): bound recent-tabs complexity and add regression coverage`) on branch `perf/recent-tabs-complexity`, declaring version `0.27.2` consistently in `package.json`, both `package-lock.json` root entries and `src/manifest.json`. A comment-only complexity-notation repair and this verification documentation update follow the functional candidate on the branch; the runtime and test tree remain equivalent to `bde5789`.
+
+### Scope of the 0.27.2 candidate
+
+- Deletion-recovery capture checks the captured consent receipt and epoch before hydrating recency or reading node metadata, and uses the O(1) `RecencyStore` visit lookup when recovery is permitted. Refused capture paths therefore avoid reading recency or node metadata.
+- MRU session-name resolution calls `getSession` only for distinct working-set session IDs, with `listSessions` retained as the compatibility fallback.
+- `LogicalRepository` deletion live-link cleanup uses the logical-to-native live-link map plus the plan overlay instead of scanning all live records.
+- Batched unmount close deduplication uses a `Set`, reducing the repeated linear `Array.some` candidate check to O(M) work instead of O(M^2).
+- Native move synchronization uses `linksByLogicalId` and `Set` lookups for moved-window live links and moved native IDs.
+- `MruService.query` builds current-first pages without `Array.unshift` front shifts.
+- Focused regression tests cover these complexity and behavior boundaries.
+
+### Environment and evidence for 0.27.2
+
+Windows 11 Professionnel version `10.0.22631` (x64), Node.js `v24.22.2`, Python `3.13.12`, Playwright `1.59.0` and Chromium `153.0.8010.12` from the installed Playwright `chromium-1243` layout, matching the 0.27.1 environment above. Evidence root: `%TEMP%\opencode\evidence-0272`. All browser runs used disposable profiles and extension copies only; no production extension storage was used and no build outputs were written into the repository.
+
+### Node and Python suites (0.27.2)
+
+| Command | Result | Notes |
+| --- | --- | --- |
+| `node test/run_core_tests.mjs` | **357/357 tests passed** (20 files) | Baseline 353 plus 4 new core regression tests. |
+| Complete MRU Node suite | **127/127 tests passed** (8 files) | Baseline 123 plus 4 new MRU regression tests. |
+| `python -B -m unittest discover -s test -p 'test_*.py'` | **49/49 tests passed** | Python mount/movement helper and packaging consistency tests. |
+| Legacy Node regression scripts from `.github/workflows/movement-regressions.yml` | **14/14 passed** | Per-script logs retained under `%TEMP%\opencode\evidence-0272\test_*.js.log`. |
+
+No Node or Python suite logs were retained under `%TEMP%\opencode\evidence-0272`; their totals are recorded from the candidate run. The legacy Node script logs are retained there.
+
+### Real Chromium verifiers (0.27.2)
+
+| Verifier | Result | Verified scope | Artifact |
+| --- | --- | --- | --- |
+| `verify_live_tab_sync.py --headless` | PASS | Real Chromium live-tab sync flows on the 0.27.2 candidate. | no retained artifact file under `evidence-0272` |
+| `verify_session_live_integration.py` | PASS **71/71 checks across 8 scenarios** | Session/live integration flows re-run on the 0.27.2 candidate. | `%TEMP%\opencode\evidence-0272\session-live\session-live-integration-1798212249-81364-p3s_2x7e\evidence.json` |
+| `verify_indexeddb_live_flows.py` | PASS **41/41 checks** | Real extension service worker and IndexedDB live flows on the 0.27.2 candidate. | `%TEMP%\opencode\evidence-0272\indexeddb-live\indexeddb-live-flows-zo2laq4v\evidence.json` |
+| `verify_mru_switcher.py --headless` | PASS **17 flows**, 0 worker console errors, 0 page errors, bookmark-call checkpoints empty | Real MRU sidebar/popup flows; guarded `--native-hotkeys` was not run. | `%TEMP%\opencode\evidence-0272\mru\mru-qa-gaern874\evidence.json` |
+
+### Limits and deferred follow-ups (0.27.2)
+
+- No real Chromium 1,000,000-node IndexedDB or latency-scaling benchmark was run for 0.27.2. The algorithmic reductions rest on structural unit/regression evidence plus the functional and real Chromium checks listed above, not on a new real-browser scale measurement.
+- Guarded native global shortcut input (`verify_mru_switcher.py --native-hotkeys`) remains untested.
+- Optional larger follow-ups left out of scope: batched `getNodesByIds` `readMany` transaction, per-window/per-session live-link indexes, bounded `nativeGroupLinks` index and event-driven MRU catalog invalidation.
