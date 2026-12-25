@@ -27,6 +27,8 @@ from threading import Thread
 
 from playwright.sync_api import sync_playwright
 
+from browser_finder import find_chromium_executable
+
 ROOT = Path(__file__).resolve().parents[1] / "src"
 
 # Computed properties that fully describe the field's surface. Border sides are read separately
@@ -211,6 +213,10 @@ def main() -> None:
     parser.add_argument("--executable", type=Path, help="Reuse an installed full Chromium instead of the Playwright revision")
     parser.add_argument("--artifacts-dir", type=Path, help="Keep light/dark screenshots of both states in a fresh folder here")
     args = parser.parse_args()
+    if args.executable is None:
+        discovered = find_chromium_executable()
+        if discovered:
+            args.executable = Path(discovered)
 
     artifacts = Path(tempfile.mkdtemp(prefix="search-highlight-", dir=args.artifacts_dir)) if args.artifacts_dir else None
     server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *handler_args, **handler_kwargs: QuietHandler(

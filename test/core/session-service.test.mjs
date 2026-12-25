@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { LogicalRepository } from '../../src/core/logical-repository.js';
-import { MutationPipeline } from '../../src/core/mutation-pipeline.js';
 import { MemoryLogicalDriver } from '../helpers/memory-logical-driver.js';
 import { SessionService } from '../../src/core/session-service.js';
 
@@ -379,11 +378,9 @@ const createHarness = async ({
     timers = createFakeTimers()
 } = {}) => {
     const driver = new MemoryLogicalDriver();
-    const pipeline = new MutationPipeline({ store: driver, maxBatchSize: 64 });
     let counter = 0;
     const repo = new LogicalRepository({
         store: driver,
-        pipeline,
         createUuid: () => `logical-${++counter}`,
         clock: () => 1700000000000 + (++counter)
     });
@@ -403,7 +400,7 @@ const createHarness = async ({
         timers
     });
     await service.init();
-    return { driver, pipeline, repo, chromeMock, chrome: chromeMock.api, liveSync, service, timers };
+    return { driver, repo, chromeMock, chrome: chromeMock.api, liveSync, service, timers };
 };
 
 const createSession = async (harness, name) => harness.service.createSession({ name });
@@ -515,164 +512,60 @@ test('createSession with second-argument windowId binds and init loads persisted
     assert.equal(chromeMock.getBookmarkAccessCount(), 0);
 });
 
-test('saveTabsBeforeUnloading materializes latest URL/title, maps native ids through liveLinks without find(), and fails closed before any close', async () => {
-    const harness = await createHarness({ liveSyncOptions: { importUnmapped: false } });
-    const { chromeMock, service, repo, liveSync } = harness;
-    const session = await createSession(harness, 'Save Session');
+test('action-time metadata commits before switchSession and switching performs zero primary metadata catch-up', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo, liveSync, driver } = harness;
+    assert.equal(typeof service.saveTabsBeforeUnloading, 'undefined', 'close-time metadata catch-up helper must not exist');
+    const sessionA = await createSession(harness, 'Source A');
+    const sessionB = await createSession(harness, 'Target B');
     const win = chromeMock.addWindow({
         tabs: [
             { url: 'https://old-a.test/', title: 'Old A' },
             { url: 'https://old-b.test/', title: 'Old B' }
         ]
     });
-    const nativeTabs = chromeMock.getTabs(win.id);
-    const [logicalA, logicalB] = await createTabs(repo, session.sessionId, [
-        { url: 'https://old-a.test/', title: 'Old A' },
-        { url: 'https://old-b.test/', title: 'Old B' }
-    ]);
-    for (let index = 0; index < 2; index += 1) {
-        const attach = await repo.attachLive({
-            nativeTabId: nativeTabs[index].id,
-            windowId: win.id,
-            nativeGroupId: -1,
-            lastKnownIndex: index,
-            lastKnownUrl: nativeTabs[index].url,
-            lastKnownTitle: nativeTabs[index].title
-        }, [logicalA.logicalId, logicalB.logicalId][index]);
-        await attach.materialized;
-    }
-    // Mutate native tabs: pendingUrl wins for A, regular url for B.
-    chromeMock.getLiveTab(nativeTabs[0].id).pendingUrl = 'https://new-a.test/';
-    chromeMock.getLiveTab(nativeTabs[0].id).title = 'New A';
-    chromeMock.getLiveTab(nativeTabs[1].id).url = 'https://new-b.test/';
-    chromeMock.getLiveTab(nativeTabs[1].id).title = 'New B';
+    await service.bindWindowToSession(win.id, sessionA.sessionId);
+    const sourceLinks = await repo.getLiveLinksForWindow(win.id);
+    assert.equal(sourceLinks.length, 2);
+    const linkA = sourceLinks.find(link => link.lastKnownUrl === 'https://old-a.test/');
+    assert.ok(linkA);
 
-    const originalGetLinks = repo.getLiveLinksForWindow.bind(repo);
-    repo.getLiveLinksForWindow = async windowId => {
-        const links = await originalGetLinks(windowId);
-        return new Proxy(links, {
-            get(target, prop, receiver) {
-                if (prop === 'find' || prop === 'findIndex') throw new Error(`Unexpected Array.${String(prop)} on liveLinks`);
-                return Reflect.get(target, prop, receiver);
-            }
-        });
-    };
-    let updateCalls = 0;
+    // A native tabs.onUpdated action commits its complete node + liveLinks + outbox update before resolving.
+    const action = await repo.updateTabMetadata(linkA.logicalId, { url: 'https://new-a.test/', title: 'New A' });
+    assert.equal(action.value.url, 'https://new-a.test/');
+    assert.equal((await driver.read('nodes', linkA.logicalId)).url, 'https://new-a.test/');
+    assert.equal((await driver.read('nodes', linkA.logicalId)).title, 'New A');
+    const storedLink = await driver.read('liveLinks', linkA.nativeTabId);
+    assert.equal(storedLink.lastKnownUrl, 'https://new-a.test/');
+    assert.equal(storedLink.lastPersistedUrl, 'https://new-a.test/');
+
+    let metadataCalls = 0;
     const originalUpdate = repo.updateTabMetadata.bind(repo);
-    repo.updateTabMetadata = async (logicalId, patch) => {
-        updateCalls += 1;
-        return originalUpdate(logicalId, patch);
+    repo.updateTabMetadata = async (...args) => {
+        metadataCalls += 1;
+        return originalUpdate(...args);
     };
-    await service.saveTabsBeforeUnloading(win.id, session.sessionId);
-    repo.getLiveLinksForWindow = originalGetLinks;
+    const logStart = driver.transactionLog.length;
+    const result = await service.switchSession(win.id, sessionB.sessionId);
     repo.updateTabMetadata = originalUpdate;
 
-    assert.equal(updateCalls, 2);
-    assert.equal(liveSync.calls.sync.length, 0, 'already-linked native tabs must not trigger import');
-    assert.deepEqual(chromeMock.tabsRemoved, [], 'saveTabsBeforeUnloading never closes native tabs');
-    const storedA = await harness.driver.read('nodes', logicalA.logicalId);
-    const storedB = await harness.driver.read('nodes', logicalB.logicalId);
-    assert.equal(storedA.url, 'https://new-a.test/');
-    assert.equal(storedA.title, 'New A');
-    assert.equal(storedB.url, 'https://new-b.test/');
-    assert.equal(storedB.title, 'New B');
-    assert.equal((await repo.getNode(logicalA.logicalId)).title, 'New A');
-
-    // Unmapped early creation: liveSync imports the tab once, then metadata is checkpointed into the single logical record.
-    const earlyWin = chromeMock.addWindow({ tabs: [{ url: 'https://early.test/', title: 'Early' }] });
-    liveSync.importUnmapped = true;
-    await service.saveTabsBeforeUnloading(earlyWin.id, session.sessionId);
-    assert.equal(liveSync.calls.sync.length, 1);
-    const allNodes = await harness.driver.readAll('nodes');
-    const earlyNodes = allNodes.filter(node => node.url === 'https://early.test/');
-    assert.equal(earlyNodes.length, 1);
-    assert.equal(earlyNodes[0].title, 'Early');
-    const earlyLinks = await repo.getLiveLinksForWindow(earlyWin.id);
-    assert.equal(earlyLinks.length, 1);
-    assert.equal(earlyLinks[0].logicalId, earlyNodes[0].logicalId);
-
-    // Unresolvable unmapped tab throws before any mutation or close; native tab remains open.
-    liveSync.importUnmapped = false;
-    const badWin = chromeMock.addWindow({ tabs: [{ url: 'https://unmapped.test/', title: 'Unmapped' }] });
-    const removedBefore = chromeMock.tabsRemoved.length;
-    await assert.rejects(
-        () => service.saveTabsBeforeUnloading(badWin.id, session.sessionId),
-        /Cannot save tab before unload/
-    );
-    assert.equal(chromeMock.tabsRemoved.length, removedBefore);
-    assert.equal(chromeMock.getTabs(badWin.id).length, 1);
-
-    // Internal helper tabs are filtered out and never require a logical mapping.
-    const helperWin = chromeMock.addWindow({
-        tabs: [
-            { url: 'chrome-extension://abc/mru/popup.html', title: 'Helper' },
-            { url: 'https://normal.test/', title: 'Normal' }
-        ]
-    });
-    liveSync.importUnmapped = true;
-    await service.saveTabsBeforeUnloading(helperWin.id, session.sessionId, chromeMock.getTabs(helperWin.id));
-    const helperSyncCall = liveSync.calls.sync.at(-1);
-    assert.equal(helperSyncCall.windowId, helperWin.id);
-    assert.equal(chromeMock.getBookmarkAccessCount(), 0);
+    assert.equal(result.sessionId, sessionB.sessionId);
+    assert.deepEqual(result.unmountedLogicalIds.slice().sort(), sourceLinks.map(link => link.logicalId).sort());
+    assert.equal(metadataCalls, 0, 'switchSession must not issue any metadata catch-up write');
+    const switchTransactions = driver.transactionLog.slice(logStart).filter(info => info.mode === 'readwrite');
+    assert.equal(switchTransactions.some(info => info.operations.some(op => op.store === 'nodes' && (op.op === 'put' || op.op === 'delete'))), false, 'switch must not rewrite primary nodes');
+    assert.equal(switchTransactions.some(info => info.operations.some(op => op.store === 'exportOutbox')), false, 'switch must not add outbox catch-up rows');
+    assert.equal(switchTransactions.some(info => info.operations.some(op => op.store === 'liveLinks' && op.op === 'put')), false, 'switch detaches live links only without persistence markers');
+    assert.equal((await driver.read('nodes', linkA.logicalId)).url, 'https://new-a.test/');
+    assert.equal((await driver.read('nodes', linkA.logicalId)).title, 'New A');
+    const linksAfter = await driver.readAll('liveLinks');
+    assert.equal(linksAfter.length, 0);
+    assert.equal((await repo.getSession(sessionB.sessionId)).lastBoundWindowId, win.id, 'session-binding change commits as its own action');
+    assert.equal(liveSync.calls.sync.length, 1, 'no extra import sync runs during the switch');
+    assert.equal(chromeMock.getBookmarkAccessCount(), 0, 'switch performs zero bookmark API calls');
 });
 
-test('saveTabsBeforeUnloading starts metadata updates for every tab concurrently instead of serializing per tab', async () => {
-    const harness = await createHarness({ liveSyncOptions: { importUnmapped: false } });
-    const { chromeMock, service, repo } = harness;
-    const session = await createSession(harness, 'Concurrent Save');
-    const win = chromeMock.addWindow({
-        tabs: [
-            { url: 'https://save-1.test/', title: 'Save 1' },
-            { url: 'https://save-2.test/', title: 'Save 2' },
-            { url: 'https://save-3.test/', title: 'Save 3' }
-        ]
-    });
-    const nativeTabs = chromeMock.getTabs(win.id);
-    const logicalTabs = await createTabs(repo, session.sessionId, [
-        { url: 'https://save-1.test/', title: 'Save 1' },
-        { url: 'https://save-2.test/', title: 'Save 2' },
-        { url: 'https://save-3.test/', title: 'Save 3' }
-    ]);
-    for (let index = 0; index < nativeTabs.length; index += 1) {
-        const attach = await repo.attachLive({
-            nativeTabId: nativeTabs[index].id,
-            windowId: win.id,
-            nativeGroupId: -1,
-            lastKnownIndex: index,
-            lastKnownUrl: nativeTabs[index].url,
-            lastKnownTitle: nativeTabs[index].title
-        }, logicalTabs[index].logicalId);
-        await attach.materialized;
-    }
-    for (let index = 0; index < nativeTabs.length; index += 1) {
-        const tab = chromeMock.getLiveTab(nativeTabs[index].id);
-        tab.url = `https://saved-${index + 1}.test/`;
-        tab.title = `Saved ${index + 1}`;
-    }
-    let started = 0;
-    let releaseFirst;
-    const firstGate = new Promise(resolve => { releaseFirst = resolve; });
-    const originalUpdate = repo.updateTabMetadata.bind(repo);
-    repo.updateTabMetadata = async (logicalId, patch) => {
-        started += 1;
-        if (started === 1) await firstGate;
-        return originalUpdate(logicalId, patch);
-    };
-    let saving = null;
-    try {
-        saving = service.saveTabsBeforeUnloading(win.id, session.sessionId);
-        await new Promise(resolve => setImmediate(resolve));
-        assert.equal(started, 3, 'all tab metadata updates must be started before the first update completes');
-    } finally {
-        repo.updateTabMetadata = originalUpdate;
-        releaseFirst();
-        if (saving) await saving.catch(() => {});
-    }
-    const nodes = await harness.driver.readAll('nodes');
-    assert.equal(nodes.filter(node => /https:\/\/saved-\d\.test\//.test(node.url)).length, 3);
-});
-
-test('saveTabsBeforeUnloading and switchSession classify workspace bridge URLs as internal even when liveSync and protection do not', async () => {
+test('switchSession classifies workspace bridge URLs as internal without importing or closing them into logical state', async () => {
     const harness = await createHarness({
         liveSyncOptions: {
             importUnmapped: false,
@@ -701,34 +594,6 @@ test('saveTabsBeforeUnloading and switchSession classify workspace bridge URLs a
     assert.equal(liveSync.protectedTabIds.has(witnessTab.id), false);
     assert.equal(liveSync.isInternalTab(witnessTab), false);
 
-    // Reviewer witness: the bridge-looking tab is not protected and liveSync does not classify it as internal.
-    await service.saveTabsBeforeUnloading(win.id, sessionA.sessionId);
-    assert.equal(liveSync.calls.sync.length, 0, 'saveTabsBeforeUnloading must skip the workspace bridge URL without triggering import');
-    assert.ok(!(await driver.readAll('nodes')).some(node => node.url === bridgeUrl));
-    assert.ok(!(await driver.readAll('liveLinks')).some(link => link.nativeTabId === witnessTab.id));
-
-    // Path/query variants and the fallback regex must also be excluded from logical state.
-    const variantWin = chromeMock.addWindow({
-        tabs: [
-            { url: 'about:blank', pendingUrl: `${bridgeUrl}#panel` },
-            { url: `${bridgeUrl}&source=popup` }
-        ]
-    });
-    await service.saveTabsBeforeUnloading(variantWin.id, sessionA.sessionId, chromeMock.getTabs(variantWin.id));
-    assert.ok(!(await driver.readAll('nodes')).some(node => node.url.includes('bridge=workspace')));
-
-    const originalGetUrl = chromeMock.api.runtime.getURL;
-    chromeMock.api.runtime.getURL = undefined;
-    try {
-        const fallbackWin = chromeMock.addWindow({
-            tabs: [{ url: 'chrome-extension://fallback/mru/popup.html?foo=1&bridge=workspace#panel' }]
-        });
-        await service.saveTabsBeforeUnloading(fallbackWin.id, sessionA.sessionId, chromeMock.getTabs(fallbackWin.id));
-    } finally {
-        chromeMock.api.runtime.getURL = originalGetUrl;
-    }
-
-    // The same URL must be excluded from switchSession source filtering and never imported or saved.
     const result = await service.switchSession(win.id, sessionB.sessionId);
     assert.equal(result.sessionId, sessionB.sessionId);
     assert.deepEqual(result.unmountedLogicalIds, [sourceNode.logicalId]);
@@ -746,7 +611,7 @@ test('switchSession serializes per-window switches, protects a bridge tab, mount
     let releaseUnmount;
     const unmountGate = new Promise(resolve => { releaseUnmount = resolve; });
     let gateUsed = false;
-    let materializedBeforeUnmount = null;
+    let committedBeforeUnmount = null;
     const harness = await createHarness({
         bookmarkShadow: createShadow(),
         liveSyncOptions: {
@@ -754,7 +619,7 @@ test('switchSession serializes per-window switches, protects a bridge tab, mount
                 if (gateUsed) return;
                 gateUsed = true;
                 const sourceNodes = await harness.repo.store.readAll('nodes');
-                materializedBeforeUnmount = sourceNodes.some(node => node.url === 'https://updated-source.test/' && node.title === 'Updated Source');
+                committedBeforeUnmount = sourceNodes.some(node => node.url === 'https://updated-source.test/' && node.title === 'Updated Source');
                 await unmountGate;
             }
         }
@@ -778,7 +643,9 @@ test('switchSession serializes per-window switches, protects a bridge tab, mount
     const sourceLinks = await repo.getLiveLinksForWindow(win.id);
     assert.equal(sourceLinks.length, 2);
     const sourceLogicalIds = sourceLinks.map(link => link.logicalId).sort();
-    // Update native metadata to prove save checkpoint materializes before unmount.
+    // Simulate the native onUpdated action-time commit before the switch; switching must not perform catch-up.
+    const updatedSourceLink = sourceLinks.find(link => link.lastKnownUrl === 'https://source-a.test/');
+    await repo.updateTabMetadata(updatedSourceLink.logicalId, { url: 'https://updated-source.test/', title: 'Updated Source' });
     chromeMock.getLiveTab(sourceTabs[0].id).pendingUrl = 'https://updated-source.test/';
     chromeMock.getLiveTab(sourceTabs[0].id).title = 'Updated Source';
 
@@ -809,7 +676,7 @@ test('switchSession serializes per-window switches, protects a bridge tab, mount
     releaseUnmount();
     const result = await switchPromise;
 
-    assert.equal(materializedBeforeUnmount, true, 'metadata checkpoint must materialize before unmountLogicalIds');
+    assert.equal(committedBeforeUnmount, true, 'event-time metadata must already be committed before unmountLogicalIds');
     assert.equal(result.previousSessionId, sessionA.sessionId);
     assert.equal(result.sessionId, sessionB.sessionId);
     assert.equal(result.mountedLogicalId, b2.value.logicalId);
@@ -2026,32 +1893,6 @@ test('switchSession releases both protection sets when the bridge tab already va
     assert.ok(!service.protectedBridgeTabIds.has(result.bridgeTabId));
     assert.ok(!liveSync.protectedTabIds.has(result.bridgeTabId));
     assert.equal(chromeMock.zeroTabEvents.length, 0);
-});
-
-test('saveTabsBeforeUnloading rejects a stale liveByNativeTabId fallback belonging to a foreign window', async () => {
-    const harness = await createHarness({ liveSyncOptions: { importUnmapped: false } });
-    const { chromeMock, service, repo } = harness;
-    const session = await createSession(harness, 'Foreign Link');
-    const [node] = await createTabs(repo, session.sessionId, [{ url: 'https://original-foreign.test/', title: 'Original Foreign' }]);
-    const foreignWin = chromeMock.addWindow({ tabs: [{ id: 6001, url: 'https://original-foreign.test/', title: 'Original Foreign' }] });
-    const attach = await repo.attachLive({
-        nativeTabId: 6001,
-        windowId: foreignWin.id,
-        nativeGroupId: -1,
-        lastKnownIndex: 0,
-        lastKnownUrl: 'https://original-foreign.test/',
-        lastKnownTitle: 'Original Foreign'
-    }, node.logicalId);
-    await attach.materialized;
-    assert.equal(repo.liveByNativeTabId.get(6001), node.logicalId);
-    const intruderWin = chromeMock.addWindow({ tabs: [{ id: 6001, url: 'https://intruder.test/', title: 'Intruder' }] });
-    await assert.rejects(
-        () => service.saveTabsBeforeUnloading(intruderWin.id, session.sessionId),
-        /Cannot save tab before unload/
-    );
-    const stored = await repo.getNode(node.logicalId);
-    assert.equal(stored.url, 'https://original-foreign.test/');
-    assert.equal(stored.title, 'Original Foreign');
 });
 
 test('restoreWorkspace persists lastKnownWorkspace with actual replacement window IDs and only restored sessions', async () => {

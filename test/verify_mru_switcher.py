@@ -19,6 +19,8 @@ from threading import Thread
 from urllib.parse import urlparse
 
 from playwright.sync_api import expect, sync_playwright, Error as PlaywrightError
+
+from browser_finder import find_chromium_executable
 from verify_active_tab_reload import FixtureHandler, ActiveTabReloadCheck, ChromiumProfile
 from verify_search_highlight import contrast_ratio
 from native_shortcut_driver import NativeShortcutDriver
@@ -1162,6 +1164,10 @@ def main():
     parser.add_argument("--scenario", choices=("full", "hotkeys", "transient", "sidebar", "tab-rows", "recovery", "tab-controls", "benchmark", "options-theme"), default="full")
     parser.add_argument("--executable", type=Path, help="Reuse an installed full Chromium instead of downloading the revision expected by Python Playwright")
     args = parser.parse_args()
+    if args.executable is None:
+        discovered = find_chromium_executable()
+        if discovered:
+            args.executable = Path(discovered)
     artifacts = Path(tempfile.mkdtemp(prefix="mru-qa-", dir=args.artifacts_dir))
     repo_root = Path(__file__).resolve().parents[1]
     extension = prepare_extension_copy(repo_root, artifacts)

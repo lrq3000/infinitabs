@@ -68,12 +68,12 @@ Switch back to a previous session in **under one second**.
 
 **6. Full Crash Recovery**
 
-Because logical sessions are persisted in IndexedDB with a write-ahead journal and optionally mirrored to native bookmarks by Smart Bookmark Shadow:
+Because logical sessions are persisted directly in IndexedDB at action time (schema v2, no deferred write-ahead journal) and optionally mirrored to native bookmarks by Smart Bookmark Shadow:
 
-* Crashes cannot destroy or lose committed sessions, as changes are journaled before native tabs close or workers suspend
+* Crashes cannot destroy or lose committed sessions, because each accepted action or native event commits atomically to primary IndexedDB records before success, not during tab close or session switch
 * Browser updates do not break the system
 * Smart Bookmark Shadow keeps a human-readable native bookmark copy you can inspect or extract with external tools even if Chrome cannot launch
-* No periodic manual export is needed: IndexedDB updates are materialized continuously, and shadow exports are coalesced in the background
+* No periodic manual export is needed: IndexedDB primary records commit directly at action time, and shadow exports are coalesced in the background
 
 This is unmatched by any other session manager.
 
@@ -254,7 +254,7 @@ Considered alternatives were to create a pinned tab that would point to our exte
 
 ### Why IndexedDB with an Optional Bookmark Shadow?
 
-InfiniTabs stores sessions, logical tabs, groups, ordering, revisions, live-tab associations, and the write-ahead operation journal in **IndexedDB** (`infinitabs-core`). Every logical tab and group has a stable UUID `logicalId` for its lifetime, and hot-path reads scale with the visible page cache and live tabs rather than the total number of logical items. The extension requests `unlimitedStorage` so IndexedDB is not constrained by the default extension-storage quota or evicted under storage pressure.
+InfiniTabs stores sessions, logical tabs, groups, ordering, revisions, live-tab associations, and pending bookmark shadow metadata in **IndexedDB** (`infinitabs-core`, schema v2; every accepted action commits its primary records in one atomic transaction, with no deferred primary journal). Every logical tab and group has a stable UUID `logicalId` for its lifetime, and hot-path reads scale with the visible page cache and live tabs rather than the total number of logical items. The extension requests `unlimitedStorage` so IndexedDB is not constrained by the default extension-storage quota or evicted under storage pressure.
 
 **Smart Bookmark Shadow** is enabled by default and mirrors sessions into ordinary bookmark folders under `InfiniTabs Sessions`; it can be disabled globally in Settings. Shadow exports are coalesced, update content in place through stable bookmark IDs, and never delete and recreate whole folders. The IndexedDB store remains the operational source of truth: bookmark folders are a recoverable snapshot and interchange mirror rather than the live hot-path database. If Smart Bookmark Shadow is disabled, IndexedDB and MRU remain fully functional and the extension makes zero bookmark API calls. External bookmark edits follow configurable conservative conflict policies (for example, an external delete creates a pending conflict instead of silently deleting a logical tab), and bookmark folders can be explicitly restored into a fresh IndexedDB database.
 
@@ -354,7 +354,7 @@ No. Session switching is lazy: the full structure appears immediately, and conte
 Far more than traditional always-live tab workflows, because storage shifts from RAM pressure to IndexedDB/disk capacity (with an optional bookmark mirror).
 
 ### What happens if Chrome crashes?
-Your session structure remains recoverable because it is journaled in IndexedDB continuously and optionally mirrored to bookmarks, not only saved at periodic snapshot times.
+Your session structure remains recoverable because every accepted action is committed directly to IndexedDB at action time and optionally mirrored to bookmarks, not only saved at periodic snapshot times.
 
 ### What if the extension breaks or is uninstalled?
 Your data remains in IndexedDB while the extension is installed. With Smart Bookmark Shadow enabled (default), session folders are also mirrored in native bookmarks, so you keep a readable snapshot that can be restored after reinstall or extracted with standard bookmark tooling. If Smart Bookmark Shadow was disabled, keep in mind Chrome may clear extension storage when you uninstall the extension.

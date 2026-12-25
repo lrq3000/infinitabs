@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { LogicalRepository } from '../../src/core/logical-repository.js';
-import { MutationPipeline } from '../../src/core/mutation-pipeline.js';
 import { MemoryLogicalDriver } from '../helpers/memory-logical-driver.js';
 import {
     LogicalSearch,
@@ -13,11 +12,9 @@ import {
 
 const createHarness = async (yieldEveryPages = 4) => {
     const driver = new MemoryLogicalDriver();
-    const pipeline = new MutationPipeline({ store: driver, maxBatchSize: 64 });
     let counter = 0;
     const repository = new LogicalRepository({
         store: driver,
-        pipeline,
         cacheSize: 32,
         createUuid: () => `logical-${++counter}`,
         clock: () => 1000 + counter
@@ -66,7 +63,6 @@ const createHarness = async (yieldEveryPages = 4) => {
     };
     return {
         driver,
-        pipeline,
         repository,
         search,
         pageRequests,

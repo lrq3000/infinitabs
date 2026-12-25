@@ -33,16 +33,14 @@ TEST_PAGE = """<!doctype html>
 """
 
 TEST_MODULE = r"""try {
-    const [storeModule, pipelineModule, repositoryModule, serviceModule, bridgeModule] = await Promise.all([
+    const [storeModule, repositoryModule, serviceModule, bridgeModule] = await Promise.all([
         import('./core/logical-store.js'),
-        import('./core/mutation-pipeline.js'),
         import('./core/logical-repository.js'),
         import('./core/session-service.js'),
         import('./core/session-event-bridge.js')
     ]);
     window.__sessionTest = {
         LogicalStore: storeModule.LogicalStore,
-        MutationPipeline: pipelineModule.MutationPipeline,
         LogicalRepository: repositoryModule.LogicalRepository,
         SessionService: serviceModule.SessionService,
         SessionEventBridge: bridgeModule.SessionEventBridge
@@ -77,7 +75,7 @@ chrome.runtime.onMessage.addListener((message) => {
 WORKER_SCRIPT = "self.__sessionServiceTestWorker = true;\n"
 
 SETUP_SCRIPT = r"""async ({ dbName, baseUrl }) => {
-    const { LogicalStore, MutationPipeline, LogicalRepository, SessionService, SessionEventBridge } = window.__sessionTest;
+    const { LogicalStore, LogicalRepository, SessionService, SessionEventBridge } = window.__sessionTest;
     const bookmarkAccess = { count: 0 };
     const bookmarkProxy = new Proxy({}, {
         get(_target, prop) { bookmarkAccess.count += 1; throw new Error('SessionService accessed chrome.bookmarks.' + String(prop)); },
@@ -140,8 +138,7 @@ SETUP_SCRIPT = r"""async ({ dbName, baseUrl }) => {
     const initialBookmarkTree = await bookmarkTreeSnapshot();
 
     const store = new LogicalStore({ databaseName: dbName });
-    const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
-    const repository = new LogicalRepository({ store, pipeline, cacheSize: 64 });
+    const repository = new LogicalRepository({ store, cacheSize: 64 });
     await repository.init();
     const bookmarkShadow = {
         scheduleFlushCount: 0,
@@ -267,7 +264,6 @@ SETUP_SCRIPT = r"""async ({ dbName, baseUrl }) => {
     bridge.start();
     window.__svc = {
         store,
-        pipeline,
         repository,
         bridge,
         service,
@@ -368,7 +364,7 @@ FLOW_SWITCH_SCRIPT = r"""async ({ baseUrl }) => {
     const samplesBefore = s.tabCountSamples.length;
     const zeroBefore = s.zeroTabEvents.length;
     const messageCountBefore = s.sentMessages.length;
-    // Change the source native tabs' metadata so saveTabsBeforeUnloading must materialize the checkpoint before unmount.
+    // Action-time metadata commits directly before switchSession; the switch itself performs no close-time metadata catch-up.
     await chrome.tabs.update(sourceTabIds[0], { url: `${baseUrl}/page/Updated-Source`, active: false });
     for (let attempt = 0; attempt < 120; attempt += 1) {
         const tabs = await chrome.tabs.query({ windowId: winId });
@@ -376,6 +372,11 @@ FLOW_SWITCH_SCRIPT = r"""async ({ baseUrl }) => {
         if (updated && /^Updated-Source/.test(updated.title || '')) break;
         await new Promise(resolve => setTimeout(resolve, 50));
     }
+    const metadataCommit = await s.repository.updateTabMetadata(sourceLogicalIds[0], {
+        url: `${baseUrl}/page/Updated-Source`,
+        title: 'Updated-Source'
+    });
+    await metadataCommit.materialized;
     const switched = await s.service.switchSession(winId, sessionBId, { bridgeUrl: 'about:blank' });
     const finalTabs = await chrome.tabs.query({ windowId: winId });
     let windowStillOpen = true;

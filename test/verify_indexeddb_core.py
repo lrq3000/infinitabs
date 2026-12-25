@@ -1,9 +1,10 @@
-"""Real Chromium verification for the redesigned core storage schema, strict rollback, and opJournal replay.
+"""Real Chromium verification for the v2 direct write-through core storage schema.
 
 The script serves the working tree over a loopback HTTP origin so Chromium can import the production
 `src/core/*.js` ES modules directly without a test backdoor. Each scenario uses an isolated database
 name inside a disposable persistent Chromium profile under %TEMP%\\opencode, proving real disk-backed
-IndexedDB persistence across connections, worker termination, and page termination.
+IndexedDB persistence across connections, worker termination, page termination and the v1 -> v2
+legacy opJournal-drain migration.
 """
 
 import argparse
@@ -25,6 +26,7 @@ from playwright.sync_api import sync_playwright
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEMP_OPENCODE = Path(tempfile.gettempdir()) / "opencode"
 
+# Active version 2 schema: exact primary stores/indexes, no opJournal store.
 EXPECTED_SCHEMA = {
     "meta": {"keyPath": "key", "indexes": {}},
     "sessions": {"keyPath": "sessionId", "indexes": {}},
@@ -70,12 +72,42 @@ EXPECTED_SCHEMA = {
         },
     },
     "shadowConflicts": {"keyPath": "conflictId", "indexes": {}},
-    "opJournal": {"keyPath": "seq", "indexes": {}},
 }
+
+# Historical version 1 schema used only to seed legacy profiles before production open() migrates them.
+LEGACY_V1_STORE_SPECS = [
+    ("meta", "key", []),
+    ("sessions", "sessionId", []),
+    ("nodes", "logicalId", [
+        ("byContainerLabel", ["containerId", "label"], True),
+        ("bySessionId", "sessionId", False),
+    ]),
+    ("liveLinks", "nativeTabId", [
+        ("byLogicalId", "logicalId", False),
+        ("byWindowId", "windowId", False),
+        ("bySessionId", "sessionId", False),
+    ]),
+    ("nativeGroupLinks", ["windowId", "nativeGroupId"], [
+        ("byLogicalGroupId", "logicalGroupId", False),
+    ]),
+    ("shadowLinks", "bookmarkId", [
+        ("byLogicalId", "logicalId", True),
+        ("byBaseParent", "baseParentBookmarkId", False),
+    ]),
+    ("shadowContainers", "containerId", []),
+    ("exportOutbox", "logicalId", [
+        ("bySeq", "seq", False),
+    ]),
+    ("bookmarkInbox", "key", [
+        ("bySeq", "lastSeq", False),
+    ]),
+    ("shadowConflicts", "conflictId", []),
+    ("opJournal", "seq", []),
+]
 
 
 class CoreHarnessHandler(SimpleHTTPRequestHandler):
-    """Static file handler plus two dynamic same-origin endpoints for the page harness and module worker."""
+    """Static file handler plus dynamic module-worker script endpoint."""
 
     def log_message(self, fmt, *args):  # noqa: A003 - keep test output quiet
         return
@@ -108,44 +140,51 @@ class CoreHarnessHandler(SimpleHTTPRequestHandler):
 
 WORKER_SCRIPT = r"""
 import { LogicalStore } from '/src/core/logical-store.js';
+import { LogicalRepository } from '/src/core/logical-repository.js';
 
 (async () => {
     const databaseName = __DB_NAME_JSON__;
     const store = new LogicalStore({ databaseName });
     await store.open();
-    await store.runTransaction(['opJournal', 'meta'], 'readwrite', tx => {
-        tx.put('opJournal', {
-            seq: 11,
-            kind: 'write-set',
-            writes: [
-                {
-                    store: 'nodes',
-                    key: 'worker-node',
-                    op: 'put',
-                    value: {
-                        logicalId: 'worker-node', sessionId: 'session-worker', kind: 'tab',
-                        containerId: 'session-worker', label: 1048576, revision: 1,
-                        url: 'https://example.test/worker', title: 'worker-journal-title'
-                    }
-                },
-                {
-                    store: 'exportOutbox',
-                    key: 'worker-node',
-                    op: 'put',
-                    value: {
-                        logicalId: 'worker-node', seq: 1, operation: 'upsert', nodeKind: 'tab',
-                        bookmarkId: null, dirtyContent: true, dirtyPosition: true, dirtyGroupMeta: false,
-                        anchorLogicalId: null, positionRelation: null, tombstone: null, revision: 1
-                    }
-                }
-            ],
-            createdAt: Date.now()
-        });
-        tx.put('meta', { key: 'lastAllocatedSeq', value: 11 });
-        tx.put('meta', { key: 'lastMaterializedSeq', value: 0 });
-    }, { durability: 'strict' });
-    postMessage({ type: 'journal-committed', seq: 11, strictDurabilitySupported: store.strictDurabilitySupported });
-    // Deliberately stay alive without materializing; the page terminates this worker to simulate a mid-scenario kill.
+    let uuidCounter = 0;
+    let clockCounter = 0;
+    const repository = new LogicalRepository({
+        store,
+        cacheSize: 64,
+        createUuid: () => `worker-logical-${++uuidCounter}`,
+        clock: () => 1700000000000 + (++clockCounter)
+    });
+    await repository.init();
+    const sessionReceipt = await repository.createSession({ name: 'Worker Crash Session' });
+    const sessionId = sessionReceipt.value.sessionId;
+    const tabReceipt = await repository.createTab({
+        sessionId,
+        containerId: sessionId,
+        url: 'https://worker.test/before',
+        title: 'Worker Before',
+        liveLink: {
+            nativeTabId: 6001,
+            windowId: 1,
+            nativeGroupId: -1,
+            lastKnownIndex: 0,
+            lastKnownUrl: 'https://worker.test/before',
+            lastKnownTitle: 'Worker Before'
+        }
+    });
+    const logicalId = tabReceipt.value.logicalId;
+    const updateReceipt = await repository.updateTabMetadata(logicalId, {
+        url: 'https://worker.test/after',
+        title: 'Worker After'
+    });
+    // Resolve only after the action-time atomic transaction committed; then stay alive until terminated.
+    postMessage({
+        type: 'action-committed',
+        sessionId,
+        logicalId,
+        updateSeq: updateReceipt.seq,
+        revision: updateReceipt.value.revision,
+        strictDurabilitySupported: store.strictDurabilitySupported
+    });
     await new Promise(() => {});
 })().catch(error => {
     postMessage({ type: 'error', message: String((error && error.stack) || error) });
@@ -206,9 +245,9 @@ def run_flow_schema(page, database_name):
                 };
             }
             const metaDefaults = {
-                schemaVersion: await store.read('meta', 'schemaVersion'),
-                lastAllocatedSeq: await store.read('meta', 'lastAllocatedSeq'),
-                lastMaterializedSeq: await store.read('meta', 'lastMaterializedSeq')
+                schemaVersion: (await store.read('meta', 'schemaVersion')) || null,
+                lastAllocatedSeq: (await store.read('meta', 'lastAllocatedSeq')) || null,
+                lastMaterializedSeq: (await store.read('meta', 'lastMaterializedSeq')) || null
             };
             await store.runTransaction(['liveLinks'], 'readwrite', tx => {
                 tx.put('liveLinks', {
@@ -273,14 +312,20 @@ def run_flow_schema(page, database_name):
             }
             const duplicateNode = await store.read('nodes', 'duplicate-label');
 
-            await store.runTransaction(['opJournal'], 'readwrite', tx => {
-                tx.put('opJournal', { seq: 1, kind: 'write-set', writes: [], createdAt: 1 });
-            });
+            let removedStoreRejected = false;
+            try {
+                await store.runTransaction(['opJournal'], 'readwrite', tx => {
+                    tx.put('opJournal', { seq: 1, kind: 'write-set', writes: [], createdAt: 1 });
+                });
+            } catch (error) {
+                removedStoreRejected = true;
+            }
+
             let strictDurability = null;
             let rollbackRejected = false;
             let rollbackError = null;
             try {
-                await store.runTransaction(['nodes', 'exportOutbox', 'opJournal'], 'readwrite', tx => {
+                await store.runTransaction(['nodes', 'exportOutbox'], 'readwrite', tx => {
                     strictDurability = tx.raw && tx.raw.durability ? tx.raw.durability : null;
                     tx.put('nodes', {
                         logicalId: 'rollback-node', sessionId: 'session-rb', kind: 'tab',
@@ -292,7 +337,6 @@ def run_flow_schema(page, database_name):
                         bookmarkId: null, dirtyContent: true, dirtyPosition: true, dirtyGroupMeta: false,
                         anchorLogicalId: null, positionRelation: null, tombstone: null, revision: 1
                     });
-                    tx.delete('opJournal', 1);
                     throw new Error('strict rollback probe');
                 }, { durability: 'strict' });
             } catch (error) {
@@ -300,9 +344,8 @@ def run_flow_schema(page, database_name):
                 rollbackError = String(error);
             }
             const rollbackState = {
-                node: await store.read('nodes', 'rollback-node'),
-                outbox: await store.read('exportOutbox', 'rollback-node'),
-                journalRow: await store.read('opJournal', 1)
+                node: (await store.read('nodes', 'rollback-node')) || null,
+                outbox: (await store.read('exportOutbox', 'rollback-node')) || null
             };
             const strictDurabilitySupported = store.strictDurabilitySupported;
             let invalidDurabilityRejected = false;
@@ -315,7 +358,7 @@ def run_flow_schema(page, database_name):
                 invalidDurabilityRejected = error instanceof TypeError;
                 invalidDurabilityError = String(error && error.message ? error.message : error);
             }
-            const invalidDurabilityMeta = await store.read('meta', 'invalid-durability');
+            const invalidDurabilityMeta = (await store.read('meta', 'invalid-durability')) || null;
             const strictDurabilitySupportedAfterInvalid = store.strictDurabilitySupported;
             store.close();
             return {
@@ -326,6 +369,7 @@ def run_flow_schema(page, database_name):
                 uniqueRejected,
                 uniqueError,
                 duplicateNode: duplicateNode || null,
+                removedStoreRejected,
                 strictDurability,
                 strictDurabilitySupported,
                 rollbackRejected,
@@ -333,7 +377,7 @@ def run_flow_schema(page, database_name):
                 rollbackState,
                 invalidDurabilityRejected,
                 invalidDurabilityError,
-                invalidDurabilityMeta: invalidDurabilityMeta || null,
+                invalidDurabilityMeta,
                 strictDurabilitySupportedAfterInvalid
             };
         }""",
@@ -341,321 +385,114 @@ def run_flow_schema(page, database_name):
     )
 
 
-def run_flow_reopen(page, database_name):
+def run_flow_action_time_reopen(page, database_name):
+    """Action-time direct write visibility from a second connection + fresh repository reload."""
     return page.evaluate(
         """async ({ databaseName }) => {
             const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
-            const replayWrites = [
-                {
-                    store: 'nodes', key: 'reopen-node', op: 'put',
-                    value: {
-                        logicalId: 'reopen-node', sessionId: 'session-reopen', kind: 'tab',
-                        containerId: 'session-reopen', label: 1048576, revision: 3,
-                        url: 'https://example.test/reopen', title: 'Replayed After Close'
-                    }
-                },
-                {
-                    store: 'exportOutbox', key: 'reopen-node', op: 'put',
-                    value: {
-                        logicalId: 'reopen-node', seq: 4, operation: 'upsert', nodeKind: 'tab',
-                        bookmarkId: null, dirtyContent: true, dirtyPosition: true, dirtyGroupMeta: false,
-                        anchorLogicalId: null, positionRelation: null, tombstone: null, revision: 3
-                    }
-                }
-            ];
-            const firstStore = new LogicalStore({ databaseName });
-            await firstStore.open();
-            await firstStore.runTransaction(['opJournal', 'meta'], 'readwrite', tx => {
-                tx.put('opJournal', { seq: 5, kind: 'write-set', writes: replayWrites, createdAt: 50 });
-                tx.put('meta', { key: 'lastAllocatedSeq', value: 5 });
-                tx.put('meta', { key: 'lastMaterializedSeq', value: 0 });
-            }, { durability: 'strict' });
-            const seededJournal = await firstStore.readAll('opJournal');
-            const nodesBeforeReplay = await firstStore.readAll('nodes');
-            firstStore.close();
-
-            const secondStore = new LogicalStore({ databaseName });
-            await secondStore.open();
-            const pipeline = new MutationPipeline({ store: secondStore });
-            await pipeline.init();
-            const replayState = {
-                node: await secondStore.read('nodes', 'reopen-node'),
-                outbox: await secondStore.read('exportOutbox', 'reopen-node'),
-                journalRows: await secondStore.readAll('opJournal'),
-                lastAllocatedSeq: await secondStore.read('meta', 'lastAllocatedSeq'),
-                lastMaterializedSeq: await secondStore.read('meta', 'lastMaterializedSeq'),
-                health: pipeline.getHealth()
-            };
-            const liveReceipt = pipeline.enqueueWrites([
-                {
-                    store: 'nodes', key: 'live-node', op: 'put',
-                    value: {
-                        logicalId: 'live-node', sessionId: 'session-live', kind: 'tab',
-                        containerId: 'session-live', label: 1048576, revision: 1,
-                        url: 'https://example.test/live', title: 'Strict Live Write'
-                    }
-                },
-                {
-                    store: 'exportOutbox', key: 'live-node', op: 'put',
-                    value: {
-                        logicalId: 'live-node', seq: 6, operation: 'upsert', nodeKind: 'tab',
-                        bookmarkId: null, dirtyContent: true, dirtyPosition: true, dirtyGroupMeta: false,
-                        anchorLogicalId: null, positionRelation: null, tombstone: null, revision: 1
-                    }
-                }
-            ], { strict: true });
-            await liveReceipt.durable;
-            await liveReceipt.materialized;
-            const liveState = {
-                receiptSeq: liveReceipt.seq,
-                node: await secondStore.read('nodes', 'live-node'),
-                outbox: await secondStore.read('exportOutbox', 'live-node'),
-                journalRows: await secondStore.readAll('opJournal'),
-                lastAllocatedSeq: await secondStore.read('meta', 'lastAllocatedSeq'),
-                lastMaterializedSeq: await secondStore.read('meta', 'lastMaterializedSeq'),
-                health: pipeline.getHealth()
-            };
-            await pipeline.close();
-            secondStore.close();
-
-            const thirdStore = new LogicalStore({ databaseName });
-            await thirdStore.open();
-            const persisted = {
-                reopenNode: await thirdStore.read('nodes', 'reopen-node'),
-                liveNode: await thirdStore.read('nodes', 'live-node'),
-                journalRows: await thirdStore.readAll('opJournal')
-            };
-            thirdStore.close();
-            return { seededJournal, nodesBeforeReplay, replayState, liveState, persisted };
-        }""",
-        {"databaseName": database_name},
-    )
-
-
-def run_flow_pipeline_abort(page, database_name):
-    """Real MutationPipeline materialization abort rollback, retained journal row, and fresh-init replay."""
-    return page.evaluate(
-        """async ({ databaseName }) => {
-            const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
+            const { LogicalRepository } = await import('/src/core/logical-repository.js');
             const store = new LogicalStore({ databaseName });
             await store.open();
-            const originalRunTransaction = store.runTransaction.bind(store);
-            let abortInjected = false;
-            // Harness hook: let the production materialization scope submit real IDB requests, then throw so IndexedDB aborts the whole transaction.
-            store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
-                const names = Array.isArray(storeNames) ? storeNames : [storeNames];
-                if (!abortInjected && mode === 'readwrite' && names.includes('nodes') && names.includes('opJournal')) {
-                    abortInjected = true;
-                    return originalRunTransaction(storeNames, mode, tx => {
-                        scopeFn(tx);
-                        throw new Error('injected materialization abort');
-                    }, options);
-                }
-                return originalRunTransaction(storeNames, mode, scopeFn, options);
-            };
-            const pipeline = new MutationPipeline({ store });
-            await pipeline.init();
-            const receipt = pipeline.enqueueWrites([
-                {
-                    store: 'nodes', key: 'abort-rollback-node', op: 'put',
-                    value: {
-                        logicalId: 'abort-rollback-node', sessionId: 'session-abort', kind: 'tab',
-                        containerId: 'session-abort', label: 1048576, revision: 1,
-                        url: 'https://example.test/abort', title: 'Abort Rollback Node'
-                    }
-                },
-                {
-                    store: 'exportOutbox', key: 'abort-rollback-node', op: 'put',
-                    value: {
-                        logicalId: 'abort-rollback-node', seq: 9, operation: 'upsert', nodeKind: 'tab',
-                        bookmarkId: null, dirtyContent: true, dirtyPosition: true, dirtyGroupMeta: false,
-                        anchorLogicalId: null, positionRelation: null, tombstone: null, revision: 1
-                    }
-                },
-                {
-                    store: 'liveLinks', key: 501, op: 'put',
-                    value: {
-                        nativeTabId: 501, logicalId: 'abort-rollback-node', sessionId: 'session-abort',
-                        windowId: 1, nativeGroupId: -1, lastKnownUrl: 'https://example.test/abort',
-                        lastKnownTitle: 'Abort Rollback Node', lastKnownIndex: 0,
-                        lastPersistedUrl: 'https://example.test/abort', lastPersistedTitle: 'Abort Rollback Node',
-                        updatedAt: 501
-                    }
-                }
-            ]);
-            await receipt.durable;
-            let materializedRejected = false;
-            let materializedError = null;
-            try {
-                await receipt.materialized;
-            } catch (error) {
-                materializedRejected = true;
-                materializedError = String(error && error.message ? error.message : error);
-            }
-            let pendingError = null;
-            try {
-                await pipeline.materializePending();
-            } catch (error) {
-                pendingError = String(error && error.message ? error.message : error);
-            }
-            const summarizeHealth = health => ({
-                initialized: health.initialized,
-                closed: health.closed,
-                pendingCount: health.pendingCount,
-                lastAllocatedSeq: health.lastAllocatedSeq,
-                lastMaterializedSeq: health.lastMaterializedSeq,
-                strictDurabilitySupported: health.strictDurabilitySupported,
-                strictDurabilityRequests: health.strictDurabilityRequests,
-                terminalErrorMessage: health.terminalError ? String(health.terminalError.message || health.terminalError) : null
+            let seq = 0;
+            const repository = new LogicalRepository({
+                store,
+                cacheSize: 64,
+                createUuid: () => `action-logical-${++seq}`,
+                clock: () => 1700000000000 + seq
             });
-            const afterAbort = {
-                abortInjected,
-                receiptSeq: receipt.seq,
-                journalRows: await store.readAll('opJournal'),
-                node: (await store.read('nodes', 'abort-rollback-node')) || null,
-                outbox: (await store.read('exportOutbox', 'abort-rollback-node')) || null,
-                liveLink: (await store.read('liveLinks', 501)) || null,
-                lastAllocatedSeq: await store.read('meta', 'lastAllocatedSeq'),
-                lastMaterializedSeq: await store.read('meta', 'lastMaterializedSeq'),
-                materializedRejected,
-                materializedError,
-                pendingError,
-                health: summarizeHealth(pipeline.getHealth())
-            };
-            await pipeline.close();
+            await repository.init();
+            const sessionReceipt = await repository.createSession({ name: 'Action Time Session' });
+            const sessionId = sessionReceipt.value.sessionId;
+            const observer = new LogicalStore({ databaseName });
+            await observer.open();
+            const createdSession = await observer.read('sessions', sessionId);
+            const createdCounters = { logicalTabCount: createdSession.logicalTabCount, rootItemCount: createdSession.rootItemCount };
 
-            const recoveryPipeline = new MutationPipeline({ store });
-            await recoveryPipeline.init();
-            const afterReplay = {
-                node: (await store.read('nodes', 'abort-rollback-node')) || null,
-                outbox: (await store.read('exportOutbox', 'abort-rollback-node')) || null,
-                liveLink: (await store.read('liveLinks', 501)) || null,
-                journalRows: await store.readAll('opJournal'),
-                lastAllocatedSeq: await store.read('meta', 'lastAllocatedSeq'),
-                lastMaterializedSeq: await store.read('meta', 'lastMaterializedSeq'),
-                health: summarizeHealth(recoveryPipeline.getHealth())
-            };
-            await recoveryPipeline.close();
-            store.close();
-
-            const verifyStore = new LogicalStore({ databaseName });
-            await verifyStore.open();
-            const persisted = {
-                node: (await verifyStore.read('nodes', 'abort-rollback-node')) || null,
-                outbox: (await verifyStore.read('exportOutbox', 'abort-rollback-node')) || null,
-                liveLink: (await verifyStore.read('liveLinks', 501)) || null,
-                journalRows: await verifyStore.readAll('opJournal')
-            };
-            verifyStore.close();
-            return { afterAbort, afterReplay, persisted };
-        }""",
-        {"databaseName": database_name},
-    )
-
-
-def run_flow_watermark_batch(page, database_name):
-    """Real IndexedDB proof that a paused serial journal batch commits only that batch's maximum seq."""
-    return page.evaluate(
-        """async ({ databaseName }) => {
-            const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
-            const store = new LogicalStore({ databaseName });
-            await store.open();
-            const originalRunTransaction = store.runTransaction.bind(store);
-            let releaseGate;
-            const gate = new Promise(resolve => { releaseGate = resolve; });
-            let signalEntered;
-            const entered = new Promise(resolve => { signalEntered = resolve; });
-            let gateTriggered = false;
-            // Pause the first materialization transaction after its journal transaction committed and after all three items were enqueued in memory.
-            store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
-                const names = Array.isArray(storeNames) ? storeNames : [storeNames];
-                if (!gateTriggered && mode === 'readwrite' && names.includes('nodes') && names.includes('opJournal')) {
-                    gateTriggered = true;
-                    signalEntered();
-                    await gate;
+            const tabReceipt = await repository.createTab({
+                sessionId,
+                containerId: sessionId,
+                url: 'https://action.test/before',
+                title: 'Action Before',
+                liveLink: {
+                    nativeTabId: 4001,
+                    windowId: 1,
+                    nativeGroupId: -1,
+                    lastKnownIndex: 0,
+                    lastKnownUrl: 'https://action.test/before',
+                    lastKnownTitle: 'Action Before'
                 }
-                return originalRunTransaction(storeNames, mode, scopeFn, options);
-            };
-            const pipeline = new MutationPipeline({ store, maxBatchSize: 1 });
-            await pipeline.init();
-            const receipts = [];
-            for (let index = 0; index < 3; index += 1) {
-                const logicalId = `watermark-node-${index + 1}`;
-                receipts.push(pipeline.enqueueWrites([
-                    {
-                        store: 'nodes', key: logicalId, op: 'put',
-                        value: {
-                            logicalId, sessionId: 'session-watermark', kind: 'tab',
-                            containerId: 'session-watermark', label: 1048576 * (index + 1), revision: 1,
-                            url: `https://example.test/watermark-${index + 1}`, title: `Watermark ${index + 1}`
-                        }
-                    },
-                    {
-                        store: 'exportOutbox', key: logicalId, op: 'put',
-                        value: {
-                            logicalId, seq: index + 1, operation: 'upsert', nodeKind: 'tab',
-                            bookmarkId: null, dirtyContent: true, dirtyPosition: true, dirtyGroupMeta: false,
-                            anchorLogicalId: null, positionRelation: null, tombstone: null, revision: 1
-                        }
-                    }
-                ]));
-            }
-            await Promise.all([receipts[0].durable, entered]);
-            const partial = {
-                gateTriggered,
-                seqs: receipts.map(receipt => receipt.seq),
-                journalSeqs: (await store.readAll('opJournal')).map(row => row.seq),
-                lastAllocatedSeq: await store.read('meta', 'lastAllocatedSeq'),
-                lastMaterializedSeq: await store.read('meta', 'lastMaterializedSeq'),
-                nodeIds: (await store.readAll('nodes')).map(node => node.logicalId),
-                outboxIds: (await store.readAll('exportOutbox')).map(record => record.logicalId),
-                pendingCount: pipeline.getPendingCount(),
-                health: pipeline.getHealth()
-            };
-            releaseGate();
-            await Promise.all(receipts.map(receipt => receipt.materialized));
-            const final = {
-                journalRows: await store.readAll('opJournal'),
-                nodeIds: (await store.readAll('nodes')).map(node => node.logicalId).sort(),
-                outboxIds: (await store.readAll('exportOutbox')).map(record => record.logicalId).sort(),
-                lastAllocatedSeq: await store.read('meta', 'lastAllocatedSeq'),
-                lastMaterializedSeq: await store.read('meta', 'lastMaterializedSeq'),
-                health: pipeline.getHealth()
-            };
-            await pipeline.close();
+            });
+            const logicalId = tabReceipt.value.logicalId;
+            const createdNode = await observer.read('nodes', logicalId);
+            const createdLink = await observer.read('liveLinks', 4001);
+            const createdOutbox = await observer.read('exportOutbox', logicalId);
+            const createdSessionAfterTab = await observer.read('sessions', sessionId);
+
+            const updateReceipt = await repository.updateTabMetadata(logicalId, {
+                url: 'https://action.test/after',
+                title: 'Action After'
+            });
+            // No close, unmount, switch or catch-up helper ran: raw second-connection reads must already show the action.
+            const updatedNode = await observer.read('nodes', logicalId);
+            const updatedLink = await observer.read('liveLinks', 4001);
+            const updatedOutbox = await observer.read('exportOutbox', logicalId);
+            observer.close();
             store.close();
+
+            const reopenedStore = new LogicalStore({ databaseName });
+            await reopenedStore.open();
+            let reopenedSeq = 0;
+            const reopenedRepository = new LogicalRepository({
+                store: reopenedStore,
+                cacheSize: 64,
+                createUuid: () => `reopened-logical-${++reopenedSeq}`,
+                clock: () => 1700000001000 + reopenedSeq
+            });
+            await reopenedRepository.init();
+            const reloadedNode = await reopenedRepository.getNode(logicalId);
+            const reloadedLinks = await reopenedRepository.getLiveLinksForLogical(logicalId);
+            const nextReceipt = await reopenedRepository.updateTabMetadata(logicalId, { title: 'After Reload' });
+            const nextOutbox = await reopenedStore.read('exportOutbox', logicalId);
+            const reopenedSchema = Array.from(reopenedStore.db.objectStoreNames).sort();
+            reopenedStore.close();
             return {
-                partial: {
-                    gateTriggered: partial.gateTriggered,
-                    seqs: partial.seqs,
-                    journalSeqs: partial.journalSeqs,
-                    lastAllocatedSeq: partial.lastAllocatedSeq,
-                    lastMaterializedSeq: partial.lastMaterializedSeq,
-                    nodeIds: partial.nodeIds,
-                    outboxIds: partial.outboxIds,
-                    pendingCount: partial.pendingCount,
-                    health: {
-                        initialized: partial.health.initialized,
-                        lastAllocatedSeq: partial.health.lastAllocatedSeq,
-                        lastMaterializedSeq: partial.health.lastMaterializedSeq
-                    }
-                },
-                final: {
-                    journalRows: final.journalRows,
-                    nodeIds: final.nodeIds,
-                    outboxIds: final.outboxIds,
-                    lastAllocatedSeq: final.lastAllocatedSeq,
-                    lastMaterializedSeq: final.lastMaterializedSeq,
-                    health: {
-                        initialized: final.health.initialized,
-                        lastAllocatedSeq: final.health.lastAllocatedSeq,
-                        lastMaterializedSeq: final.health.lastMaterializedSeq,
-                        pendingCount: final.health.pendingCount
-                    }
-                }
+                sessionId,
+                logicalId,
+                createdSession: createdSession ? {
+                    sessionId: createdSession.sessionId,
+                    name: createdSession.name,
+                    logicalTabCount: createdSession.logicalTabCount,
+                    rootItemCount: createdSession.rootItemCount
+                } : null,
+                createdCounters,
+                createdNode: createdNode ? { logicalId: createdNode.logicalId, title: createdNode.title, label: createdNode.label } : null,
+                createdLink: createdLink ? {
+                    nativeTabId: createdLink.nativeTabId,
+                    logicalId: createdLink.logicalId,
+                    lastPersistedUrl: createdLink.lastPersistedUrl,
+                    hasUnmountPending: Object.prototype.hasOwnProperty.call(createdLink, 'unmountPending')
+                } : null,
+                createdOutbox: createdOutbox ? { seq: createdOutbox.seq, revision: createdOutbox.revision, dirtyContent: createdOutbox.dirtyContent } : null,
+                createdSessionAfterTab,
+                updateReceipt: { seq: updateReceipt.seq, revision: updateReceipt.value.revision },
+                updatedNode: updatedNode ? { url: updatedNode.url, title: updatedNode.title, revision: updatedNode.revision } : null,
+                updatedLink: updatedLink ? {
+                    lastKnownUrl: updatedLink.lastKnownUrl,
+                    lastKnownTitle: updatedLink.lastKnownTitle,
+                    lastPersistedUrl: updatedLink.lastPersistedUrl,
+                    lastPersistedTitle: updatedLink.lastPersistedTitle,
+                    hasUnmountPending: Object.prototype.hasOwnProperty.call(updatedLink, 'unmountPending')
+                } : null,
+                updatedOutbox: updatedOutbox ? { seq: updatedOutbox.seq, revision: updatedOutbox.revision, dirtyContent: updatedOutbox.dirtyContent } : null,
+                reloadedNode: reloadedNode ? { url: reloadedNode.url, title: reloadedNode.title, revision: reloadedNode.revision } : null,
+                reloadedLinks: reloadedLinks.map(link => ({
+                    nativeTabId: link.nativeTabId,
+                    lastPersistedUrl: link.lastPersistedUrl,
+                    lastPersistedTitle: link.lastPersistedTitle
+                })),
+                nextReceipt: { seq: nextReceipt.seq },
+                nextOutbox,
+                reopenedSchema
             };
         }""",
         {"databaseName": database_name},
@@ -666,22 +503,26 @@ def run_flow_worker_termination(page, database_name, base_url):
     return page.evaluate(
         """async ({ databaseName, workerUrl }) => {
             const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
-            const worker = new Worker(workerUrl + '?db=' + encodeURIComponent(databaseName), { type: 'module', name: 'core-idb-journal-worker' });
+            const { LogicalRepository } = await import('/src/core/logical-repository.js');
+            const worker = new Worker(workerUrl + '?db=' + encodeURIComponent(databaseName), { type: 'module', name: 'core-direct-write-worker' });
             const workerMessage = await new Promise((resolve, reject) => {
-                const timer = setTimeout(() => reject(new Error('Worker timeout waiting for journal commit')), 10000);
+                const timer = setTimeout(() => reject(new Error('Worker timeout waiting for action commit')), 10000);
                 worker.onmessage = event => { clearTimeout(timer); resolve(event.data); };
                 worker.onerror = event => { clearTimeout(timer); reject(new Error('Worker error: ' + event.message)); };
             });
-            if (!workerMessage || workerMessage.type !== 'journal-committed') {
-                throw new Error('Worker failed to commit journal row: ' + JSON.stringify(workerMessage));
+            if (!workerMessage || workerMessage.type !== 'action-committed') {
+                throw new Error('Worker failed to commit action: ' + JSON.stringify(workerMessage));
             }
             const peekStore = new LogicalStore({ databaseName });
             await peekStore.open();
+            const peekNode = await peekStore.read('nodes', workerMessage.logicalId);
+            const peekLink = await peekStore.read('liveLinks', 6001);
+            const peekOutbox = await peekStore.read('exportOutbox', workerMessage.logicalId);
             const beforeTermination = {
-                journalRows: await peekStore.readAll('opJournal'),
-                node: await peekStore.read('nodes', 'worker-node'),
-                outbox: await peekStore.read('exportOutbox', 'worker-node')
+                node: peekNode ? { title: peekNode.title, url: peekNode.url, revision: peekNode.revision } : null,
+                link: peekLink ? { logicalId: peekLink.logicalId, lastPersistedUrl: peekLink.lastPersistedUrl, lastPersistedTitle: peekLink.lastPersistedTitle } : null,
+                outbox: peekOutbox ? { seq: peekOutbox.seq, revision: peekOutbox.revision, dirtyContent: peekOutbox.dirtyContent } : null,
+                schema: Array.from(peekStore.db.objectStoreNames).sort()
             };
             peekStore.close();
             worker.terminate();
@@ -689,26 +530,40 @@ def run_flow_worker_termination(page, database_name, base_url):
 
             const replayStore = new LogicalStore({ databaseName });
             await replayStore.open();
-            const pipeline = new MutationPipeline({ store: replayStore });
-            await pipeline.init();
-            const afterReplay = {
-                node: await replayStore.read('nodes', 'worker-node'),
-                outbox: await replayStore.read('exportOutbox', 'worker-node'),
-                journalRows: await replayStore.readAll('opJournal'),
-                lastAllocatedSeq: await replayStore.read('meta', 'lastAllocatedSeq'),
-                lastMaterializedSeq: await replayStore.read('meta', 'lastMaterializedSeq')
-            };
-            await pipeline.close();
+            let seq = 0;
+            const repository = new LogicalRepository({
+                store: replayStore,
+                cacheSize: 64,
+                createUuid: () => `worker-reopen-${++seq}`,
+                clock: () => 1700000100000 + seq
+            });
+            await repository.init();
+            const node = await repository.getNode(workerMessage.logicalId);
+            const links = await repository.getLiveLinksForLogical(workerMessage.logicalId);
+            const nextReceipt = await repository.updateTabMetadata(workerMessage.logicalId, { title: 'Worker After Reopen' });
+            const nextOutbox = await replayStore.read('exportOutbox', workerMessage.logicalId);
             replayStore.close();
 
             const verifyStore = new LogicalStore({ databaseName });
             await verifyStore.open();
-            const persisted = {
-                node: await verifyStore.read('nodes', 'worker-node'),
-                journalRows: await verifyStore.readAll('opJournal')
-            };
+            const persistedNode = await verifyStore.read('nodes', workerMessage.logicalId);
+            const persistedSchema = Array.from(verifyStore.db.objectStoreNames).sort();
             verifyStore.close();
-            return { workerMessage, beforeTermination, afterReplay, persisted };
+            return {
+                workerMessage,
+                beforeTermination,
+                afterReopen: {
+                    node: node ? { title: node.title, url: node.url, revision: node.revision } : null,
+                    links: links.map(link => ({ nativeTabId: link.nativeTabId, lastPersistedTitle: link.lastPersistedTitle })),
+                    nextSeq: nextReceipt.seq,
+                    nextOutbox,
+                    schema: persistedSchema
+                },
+                persisted: {
+                    node: persistedNode ? { title: persistedNode.title, revision: persistedNode.revision } : null,
+                    schema: persistedSchema
+                }
+            };
         }""",
         {"databaseName": database_name, "workerUrl": f"{base_url}/verify-worker.js"},
     )
@@ -717,75 +572,320 @@ def run_flow_worker_termination(page, database_name, base_url):
 def run_flow_page_termination(context, base_url, database_name):
     first_page = context.new_page()
     first_page.goto(f"{base_url}/harness.html", wait_until="load")
-    seeded = first_page.evaluate(
+    committed = first_page.evaluate(
         """async ({ databaseName }) => {
             const { LogicalStore } = await import('/src/core/logical-store.js');
+            const { LogicalRepository } = await import('/src/core/logical-repository.js');
             const store = new LogicalStore({ databaseName });
             await store.open();
-            await store.runTransaction(['opJournal', 'meta'], 'readwrite', tx => {
-                tx.put('opJournal', {
-                    seq: 21,
-                    kind: 'write-set',
-                    writes: [
-                        {
-                            store: 'nodes', key: 'page-node', op: 'put',
-                            value: {
-                                logicalId: 'page-node', sessionId: 'session-page', kind: 'tab',
-                                containerId: 'session-page', label: 1048576, revision: 1,
-                                url: 'https://example.test/page', title: 'Replayed After Page Termination'
-                            }
-                        },
-                        {
-                            store: 'exportOutbox', key: 'page-node', op: 'put',
-                            value: {
-                                logicalId: 'page-node', seq: 2, operation: 'upsert', nodeKind: 'tab',
-                                bookmarkId: null, dirtyContent: true, dirtyPosition: true, dirtyGroupMeta: false,
-                                anchorLogicalId: null, positionRelation: null, tombstone: null, revision: 1
-                            }
-                        }
-                    ],
-                    createdAt: 70
-                });
-                tx.put('meta', { key: 'lastAllocatedSeq', value: 21 });
-                tx.put('meta', { key: 'lastMaterializedSeq', value: 0 });
-            }, { durability: 'strict' });
-            const journalRows = await store.readAll('opJournal');
-            const node = await store.read('nodes', 'page-node');
-            // Intentionally leave the page and its connection to terminate without materializing or closing cleanly.
-            return { journalRows, node: node || null };
+            let seq = 0;
+            const repository = new LogicalRepository({
+                store,
+                cacheSize: 64,
+                createUuid: () => `page-logical-${++seq}`,
+                clock: () => 1700000200000 + seq
+            });
+            await repository.init();
+            const session = await repository.createSession({ name: 'Page Crash Session' });
+            const tab = await repository.createTab({
+                sessionId: session.value.sessionId,
+                containerId: session.value.sessionId,
+                url: 'https://page.test/initial',
+                title: 'Page Initial'
+            });
+            const update = await repository.updateTabMetadata(tab.value.logicalId, {
+                url: 'https://page.test/committed',
+                title: 'Page Committed'
+            });
+            const outbox = await store.read('exportOutbox', tab.value.logicalId);
+            return {
+                sessionId: session.value.sessionId,
+                logicalId: tab.value.logicalId,
+                updateSeq: update.seq,
+                updateRevision: update.value.revision,
+                outbox
+            };
         }""",
         {"databaseName": database_name},
     )
+    # Terminate the page abruptly without running close/unmount/switch logic.
     first_page.close()
 
     second_page = context.new_page()
     second_page.goto(f"{base_url}/harness.html", wait_until="load")
-    replayed = second_page.evaluate(
-        """async ({ databaseName }) => {
+    reopened = second_page.evaluate(
+        """async ({ databaseName, logicalId }) => {
             const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
+            const { LogicalRepository } = await import('/src/core/logical-repository.js');
             const store = new LogicalStore({ databaseName });
             await store.open();
-            const pipeline = new MutationPipeline({ store });
-            await pipeline.init();
-            const result = {
-                node: await store.read('nodes', 'page-node'),
-                outbox: await store.read('exportOutbox', 'page-node'),
-                journalRows: await store.readAll('opJournal'),
-                lastMaterializedSeq: await store.read('meta', 'lastMaterializedSeq')
-            };
-            await pipeline.close();
+            let seq = 0;
+            const repository = new LogicalRepository({
+                store,
+                cacheSize: 64,
+                createUuid: () => `page-reopen-${++seq}`,
+                clock: () => 1700000300000 + seq
+            });
+            await repository.init();
+            const node = await repository.getNode(logicalId);
+            const next = await repository.updateTabMetadata(logicalId, { title: 'Page After Reopen' });
+            const outbox = await store.read('exportOutbox', logicalId);
+            const schema = Array.from(store.db.objectStoreNames).sort();
             store.close();
-            return result;
+            return {
+                node: node ? { url: node.url, title: node.title, revision: node.revision } : null,
+                nextSeq: next.seq,
+                outbox,
+                schema
+            };
+        }""",
+        {"databaseName": database_name, "logicalId": committed["logicalId"]},
+    )
+    second_page.close()
+    return {"committed": committed, "reopened": reopened}
+
+
+LEGACY_V1_SPEC_JS = json.dumps(LEGACY_V1_STORE_SPECS)
+
+def run_flow_legacy_migration(page, database_name):
+    return page.evaluate(
+        """async ({ databaseName }) => {
+            const { LogicalStore } = await import('/src/core/logical-store.js');
+            const { LogicalRepository } = await import('/src/core/logical-repository.js');
+            const storeSpecs = """ + LEGACY_V1_SPEC_JS + """;
+            const legacyOutboxRow = (logicalId, seq, revision, flags = {}) => ({
+                logicalId, seq, operation: 'upsert', nodeKind: 'tab', bookmarkId: null,
+                dirtyContent: Boolean(flags.dirtyContent), dirtyPosition: Boolean(flags.dirtyPosition),
+                dirtyGroupMeta: Boolean(flags.dirtyGroupMeta), anchorLogicalId: flags.anchorLogicalId ?? null,
+                positionRelation: flags.positionRelation ?? null, tombstone: null, revision
+            });
+            const legacyLiveLink = (nativeTabId, logicalId, url, title, updatedAt) => ({
+                nativeTabId, logicalId, sessionId: 'journal-session', windowId: 1, nativeGroupId: -1,
+                lastKnownUrl: url, lastKnownTitle: title, lastKnownIndex: 0,
+                lastPersistedUrl: url, lastPersistedTitle: title, updatedAt, unmountPending: true
+            });
+            const legacyNode = (logicalId, sessionId, label, revision, url, title, updatedAt = 1) => ({
+                logicalId, sessionId, kind: 'tab', containerId: sessionId, label, revision,
+                url, title, createdAt: 1, updatedAt
+            });
+            const v1Nodes = {
+                migratedNode: legacyNode('migrated-node', 'journal-session', 2097152, 1, 'https://legacy.test/v1', 'Legacy V1', 1),
+                migratedNodeMid: legacyNode('migrated-node', 'journal-session', 2097152, 2, 'https://legacy.test/v2', 'V2 Title', 2),
+                migratedNodeFinal: legacyNode('migrated-node', 'journal-session', 1048576, 3, 'https://legacy.test/final', 'Migrated Final', 3),
+                swapNode: legacyNode('swap-node', 'journal-session', 1048576, 1, 'https://legacy.test/swap1', 'Swap V1', 1),
+                swapNodeFinal: legacyNode('swap-node', 'journal-session', 2097152, 2, 'https://legacy.test/swap2', 'Swap Final', 2)
+            };
+            const v1LinkInitial = legacyLiveLink(7001, 'migrated-node', 'https://legacy.test/v1', 'Legacy V1', 1);
+            const v1LinkMid = legacyLiveLink(7001, 'migrated-node', 'https://legacy.test/v2', 'V2 Title', 2);
+            const v1LinkFinal = legacyLiveLink(7001, 'migrated-node', 'https://legacy.test/final', 'Migrated Final', 3);
+            const v1LinkPreExisting = {
+                nativeTabId: 8100, logicalId: 'existing-node', sessionId: 'legacy-existing', windowId: 1,
+                nativeGroupId: -1, lastKnownUrl: 'https://legacy.test/existing', lastKnownTitle: 'Existing',
+                lastKnownIndex: 0, lastPersistedUrl: 'https://legacy.test/existing',
+                lastPersistedTitle: 'Existing', updatedAt: 1, unmountPending: true
+            };
+            const journalRows = [
+                {
+                    seq: 5, kind: 'write-set', createdAt: 50, writes: [
+                        { store: 'sessions', key: 'journal-session', op: 'put', value: {
+                            sessionId: 'journal-session', name: 'Journal Session', createdAt: 1, updatedAt: 1,
+                            lastActiveLogicalId: null, lastBoundWindowId: null,
+                            logicalTabCount: 2, rootItemCount: 2, revision: 1
+                        } },
+                        { store: 'nodes', key: 'migrated-node', op: 'put', value: v1Nodes.migratedNode },
+                        { store: 'nodes', key: 'swap-node', op: 'put', value: v1Nodes.swapNode },
+                        { store: 'liveLinks', key: 7001, op: 'put', value: v1LinkInitial },
+                        { store: 'exportOutbox', key: 'migrated-node', op: 'put', value: legacyOutboxRow('migrated-node', 101, 1, { dirtyContent: true, dirtyPosition: true }) }
+                    ]
+                },
+                {
+                    seq: 6, kind: 'write-set', createdAt: 60, writes: [
+                        { store: 'nodes', key: 'migrated-node', op: 'put', value: v1Nodes.migratedNodeMid },
+                        { store: 'liveLinks', key: 7001, op: 'put', value: v1LinkMid },
+                        { store: 'exportOutbox', key: 'migrated-node', op: 'put', value: legacyOutboxRow('migrated-node', 102, 2, { dirtyContent: true, anchorLogicalId: 'anchor-node', positionRelation: 'after' }) }
+                    ]
+                },
+                {
+                    seq: 7, kind: 'write-set', createdAt: 70, writes: [
+                        { store: 'nodes', key: 'migrated-node', op: 'put', value: v1Nodes.migratedNodeFinal },
+                        { store: 'nodes', key: 'swap-node', op: 'put', value: v1Nodes.swapNodeFinal },
+                        { store: 'liveLinks', key: 7001, op: 'put', value: v1LinkFinal },
+                        { store: 'exportOutbox', key: 'migrated-node', op: 'put', value: legacyOutboxRow('migrated-node', 103, 3, { dirtyContent: true, dirtyPosition: true }) },
+                        { store: 'exportOutbox', key: 'existing-node', op: 'delete' }
+                    ]
+                }
+            ];
+            await new Promise((resolve, reject) => {
+                const request = indexedDB.open(databaseName, 1);
+                request.onupgradeneeded = event => {
+                    const db = event.target.result;
+                    for (const [storeName, keyPath, indexes] of storeSpecs) {
+                        const objectStore = db.createObjectStore(storeName, { keyPath });
+                        for (const [indexName, indexKeyPath, unique] of indexes) {
+                            objectStore.createIndex(indexName, indexKeyPath, { unique });
+                        }
+                    }
+                };
+                request.onerror = () => reject(request.error);
+                request.onsuccess = () => {
+                    const db = request.result;
+                    window.__legacyV1VersionBefore = db.version;
+                    window.__legacyV1StoresBefore = Array.from(db.objectStoreNames).sort();
+                    const tx = db.transaction(Array.from(db.objectStoreNames), 'readwrite');
+                    const meta = tx.objectStore('meta');
+                    meta.put({ key: 'schemaVersion', value: 1 });
+                    meta.put({ key: 'lastAllocatedSeq', value: 7 });
+                    meta.put({ key: 'lastMaterializedSeq', value: 5 });
+                    meta.put({ key: 'coreMigration', value: { state: 'not-started', version: 1, sessionsDone: [], startedAt: null, completedAt: null } });
+                    meta.put({ key: 'rootBookmarkFolderId', value: null });
+                    tx.objectStore('sessions').put({
+                        sessionId: 'legacy-existing', name: 'Legacy Existing', createdAt: 1, updatedAt: 1,
+                        lastActiveLogicalId: null, lastBoundWindowId: null,
+                        logicalTabCount: 1, rootItemCount: 1, revision: 1
+                    });
+                    tx.objectStore('nodes').put(legacyNode('existing-node', 'legacy-existing', 1048576, 1, 'https://legacy.test/existing', 'Existing', 1));
+                    tx.objectStore('liveLinks').put(v1LinkPreExisting);
+                    tx.objectStore('exportOutbox').put(legacyOutboxRow('existing-node', 55, 1, { dirtyContent: true, dirtyPosition: false }));
+                    for (const row of journalRows) tx.objectStore('opJournal').put(row);
+                    tx.oncomplete = () => { db.close(); resolve(true); };
+                    tx.onerror = () => reject(tx.error);
+                    tx.onabort = () => reject(tx.error || new Error('legacy profile seed aborted'));
+                };
+            });
+
+            const store = new LogicalStore({ databaseName });
+            await store.open();
+            const migratedSchema = Array.from(store.db.objectStoreNames).sort();
+            const migratedVersion = store.db.version;
+            const migratedNode = await store.read('nodes', 'migrated-node');
+            const swapNode = await store.read('nodes', 'swap-node');
+            const migratedLink = await store.read('liveLinks', 7001);
+            const preExistingLink = await store.read('liveLinks', 8100);
+            const migratedOutbox = await store.read('exportOutbox', 'migrated-node');
+            const deletedOutbox = (await store.read('exportOutbox', 'existing-node')) || null;
+            const session = await store.read('sessions', 'journal-session');
+            const metaSchema = (await store.read('meta', 'schemaVersion')) || null;
+            const metaAllocated = (await store.read('meta', 'lastAllocatedSeq')) || null;
+            const metaMaterialized = (await store.read('meta', 'lastMaterializedSeq')) || null;
+            store.close();
+
+            const freshStore = new LogicalStore({ databaseName });
+            await freshStore.open();
+            let seq = 0;
+            const repository = new LogicalRepository({
+                store: freshStore,
+                cacheSize: 64,
+                createUuid: () => `migration-reopen-${++seq}`,
+                clock: () => 1700000400000 + seq
+            });
+            await repository.init();
+            const repoNode = await repository.getNode('migrated-node');
+            const repoLinks = await repository.getLiveLinksForLogical('migrated-node');
+            const nextReceipt = await repository.updateTabMetadata('migrated-node', { title: 'After Migration' });
+            const nextOutbox = await freshStore.read('exportOutbox', 'migrated-node');
+            freshStore.close();
+            return {
+                versionBefore: window.__legacyV1VersionBefore,
+                storesBefore: window.__legacyV1StoresBefore,
+                migratedVersion,
+                migratedSchema,
+                migratedNode,
+                swapNode,
+                migratedLink,
+                preExistingLink,
+                migratedOutbox,
+                deletedOutbox,
+                session,
+                metaSchema,
+                metaAllocated,
+                metaMaterialized,
+                repoNode: repoNode ? { title: repoNode.title, url: repoNode.url, revision: repoNode.revision } : null,
+                repoLinks: repoLinks.map(link => ({ nativeTabId: link.nativeTabId, lastPersistedUrl: link.lastPersistedUrl, lastPersistedTitle: link.lastPersistedTitle })),
+                nextReceipt: { seq: nextReceipt.seq },
+                nextOutbox
+            };
         }""",
         {"databaseName": database_name},
     )
-    second_page.close()
-    return {"seeded": seeded, "replayed": replayed}
+
+
+def run_flow_corrupt_legacy_migration(page, database_name):
+    return page.evaluate(
+        """async ({ databaseName }) => {
+            const { LogicalStore } = await import('/src/core/logical-store.js');
+            const storeSpecs = """ + LEGACY_V1_SPEC_JS + """;
+            await new Promise((resolve, reject) => {
+                const request = indexedDB.open(databaseName, 1);
+                request.onupgradeneeded = event => {
+                    const db = event.target.result;
+                    for (const [storeName, keyPath, indexes] of storeSpecs) {
+                        const objectStore = db.createObjectStore(storeName, { keyPath });
+                        for (const [indexName, indexKeyPath, unique] of indexes) {
+                            objectStore.createIndex(indexName, indexKeyPath, { unique });
+                        }
+                    }
+                };
+                request.onerror = () => reject(request.error);
+                request.onsuccess = () => {
+                    const db = request.result;
+                    const tx = db.transaction(Array.from(db.objectStoreNames), 'readwrite');
+                    tx.objectStore('meta').put({ key: 'schemaVersion', value: 1 });
+                    tx.objectStore('meta').put({ key: 'lastAllocatedSeq', value: 2 });
+                    tx.objectStore('opJournal').put({ seq: 1, kind: 'write-set', createdAt: 10, writes: [
+                        { store: 'nodes', key: 'should-not-land', op: 'put', value: {
+                            logicalId: 'should-not-land', sessionId: 'aborted-session', kind: 'tab',
+                            containerId: 'aborted-session', label: 1048576, revision: 1,
+                            url: 'https://legacy.test/corrupt', title: 'Must Not Land', createdAt: 1, updatedAt: 1
+                        } }
+                    ] });
+                    tx.objectStore('opJournal').put({ seq: 2, kind: 'unsupported-kind', createdAt: 20, writes: [] });
+                    tx.oncomplete = () => { db.close(); resolve(true); };
+                    tx.onerror = () => reject(tx.error);
+                    tx.onabort = () => reject(tx.error || new Error('corrupt legacy seed aborted'));
+                };
+            });
+
+            const store = new LogicalStore({ databaseName });
+            let rejected = false;
+            let errorMessage = null;
+            try {
+                await store.open();
+            } catch (error) {
+                rejected = true;
+                errorMessage = String((error && error.message) || error);
+            }
+            const raw = await new Promise((resolve, reject) => {
+                const request = indexedDB.open(databaseName);
+                request.onerror = () => reject(request.error);
+                request.onsuccess = () => {
+                    const db = request.result;
+                    const version = db.version;
+                    const storeNames = Array.from(db.objectStoreNames).sort();
+                    const tx = db.transaction(storeNames, 'readonly');
+                    const journalRequest = tx.objectStore('opJournal').getAll();
+                    const nodeRequest = tx.objectStore('nodes').getAll();
+                    tx.oncomplete = () => {
+                        const result = {
+                            version,
+                            storeNames,
+                            journalSeqs: journalRequest.result.map(row => row.seq).sort(),
+                            nodeIds: nodeRequest.result.map(node => node.logicalId).sort()
+                        };
+                        db.close();
+                        resolve(result);
+                    };
+                    tx.onerror = () => reject(tx.error);
+                };
+            });
+            return { rejected, errorMessage, raw };
+        }""",
+        {"databaseName": database_name},
+    )
 
 
 def verify_schema(schema):
     assert sorted(schema.keys()) == sorted(EXPECTED_SCHEMA.keys()), f"store list mismatch: {sorted(schema.keys())}"
+    assert "opJournal" not in schema, "v2 schema must not contain the legacy opJournal store"
     for store_name, expected in EXPECTED_SCHEMA.items():
         actual = schema[store_name]
         assert actual["keyPath"] == expected["keyPath"], f"{store_name} keyPath mismatch: {actual['keyPath']}"
@@ -800,12 +900,13 @@ def verify_schema(schema):
 
 def verify_schema_flow(result):
     verify_schema(result["schema"])
-    assert result["metaDefaults"]["schemaVersion"]["value"] == 1
-    assert result["metaDefaults"]["lastAllocatedSeq"]["value"] == 0
-    assert result["metaDefaults"]["lastMaterializedSeq"]["value"] == 0
+    assert result["metaDefaults"]["schemaVersion"]["value"] == 2
+    assert result["metaDefaults"]["lastAllocatedSeq"] is None, "v2 fresh schema seeds no journal sequence watermark"
+    assert result["metaDefaults"]["lastMaterializedSeq"] is None
     assert result["liveLink"]["nativeTabId"] == 7
     assert result["liveLink"]["lastPersistedUrl"] == "https://example.test/live"
     assert result["liveLink"]["lastPersistedTitle"] == "Live Title"
+    assert "unmountPending" not in result["liveLink"], "new liveLinks rows carry no legacy marker field"
 
     pages = result["pages"]
     labels = [1048576 * (index + 1) for index in range(5)]
@@ -824,132 +925,129 @@ def verify_schema_flow(result):
     assert result["uniqueRejected"] is True, "unique byContainerLabel index must reject a duplicate container/label"
     assert "ConstraintError" in str(result["uniqueError"]), f"expected ConstraintError, got {result['uniqueError']}"
     assert result["duplicateNode"] is None
-
+    assert result["removedStoreRejected"] is True, "opJournal must not be an accessible transaction store in v2"
     assert result["strictDurabilitySupported"] is True, "Chromium must support strict transaction durability"
     assert result["strictDurability"] == "strict", f"expected raw transaction durability strict, got {result['strictDurability']}"
     assert result["rollbackRejected"] is True
     assert result["rollbackState"]["node"] is None, "nodes row must roll back on strict transaction abort"
     assert result["rollbackState"]["outbox"] is None, "exportOutbox row must roll back on strict transaction abort"
-    assert result["rollbackState"]["journalRow"] is not None, "opJournal deletion must roll back on strict transaction abort"
-    assert result["rollbackState"]["journalRow"]["seq"] == 1
     assert result["invalidDurabilityRejected"] is True, f"invalid durability must throw TypeError, got {result['invalidDurabilityError']}"
     assert result["invalidDurabilityMeta"] is None, "invalid durability request must not open a transaction or write"
     assert result["strictDurabilitySupportedAfterInvalid"] is True, "invalid durability string must not be recorded as unsupported strict durability"
 
 
-def verify_reopen_flow(result):
-    assert len(result["seededJournal"]) == 1 and result["seededJournal"][0]["seq"] == 5
-    assert result["nodesBeforeReplay"] == [], "seeded crash snapshot must not have materialized nodes"
-    replay = result["replayState"]
-    assert replay["node"]["logicalId"] == "reopen-node"
-    assert replay["node"]["title"] == "Replayed After Close"
-    assert replay["node"]["label"] == 1048576
-    assert replay["outbox"]["logicalId"] == "reopen-node" and replay["outbox"]["seq"] == 4
-    assert replay["journalRows"] == [], "replay must delete processed opJournal rows"
-    assert replay["lastAllocatedSeq"]["value"] == 5
-    assert replay["lastMaterializedSeq"]["value"] == 5
-    assert replay["health"]["strictDurabilitySupported"] is True
-    live = result["liveState"]
-    assert live["receiptSeq"] == 6
-    assert live["node"]["title"] == "Strict Live Write"
-    assert live["outbox"]["seq"] == 6
-    assert live["journalRows"] == []
-    assert live["lastAllocatedSeq"]["value"] == 6
-    assert live["lastMaterializedSeq"]["value"] == 6
-    assert live["health"]["strictDurabilitySupported"] is True
-    assert live["health"]["strictDurabilityRequests"] == 1
-    persisted = result["persisted"]
-    assert persisted["reopenNode"]["title"] == "Replayed After Close"
-    assert persisted["liveNode"]["title"] == "Strict Live Write"
-    assert persisted["journalRows"] == []
-
-
-def verify_pipeline_abort_flow(result):
-    after = result["afterAbort"]
-    assert after["abortInjected"] is True
-    assert after["receiptSeq"] == 1
-    assert len(after["journalRows"]) == 1 and after["journalRows"][0]["seq"] == 1
-    assert len(after["journalRows"][0]["writes"]) == 3
-    assert after["node"] is None, "aborted materialization must roll back nodes writes"
-    assert after["outbox"] is None, "aborted materialization must roll back exportOutbox writes"
-    assert after["liveLink"] is None, "aborted materialization must roll back liveLinks writes"
-    assert after["lastAllocatedSeq"]["value"] == 1, "journal commit must persist the committed batch maximum"
-    assert after["lastMaterializedSeq"]["value"] == 0, "materialization watermark must not advance on abort"
-    assert after["materializedRejected"] is True
-    assert "injected materialization abort" in after["materializedError"]
-    assert "injected materialization abort" in (after["pendingError"] or "")
-    assert "injected materialization abort" in (after["health"]["terminalErrorMessage"] or "")
-    assert after["health"]["pendingCount"] == 0
-
-    replay = result["afterReplay"]
-    assert replay["node"]["title"] == "Abort Rollback Node"
-    assert replay["node"]["label"] == 1048576
-    assert replay["outbox"]["logicalId"] == "abort-rollback-node" and replay["outbox"]["seq"] == 9
-    assert replay["liveLink"]["nativeTabId"] == 501
-    assert replay["journalRows"] == [], "fresh pipeline replay must delete the retained journal row"
-    assert replay["lastAllocatedSeq"]["value"] == 1
-    assert replay["lastMaterializedSeq"]["value"] == 1
-    assert replay["health"]["terminalErrorMessage"] is None
-
-    persisted = result["persisted"]
-    assert persisted["node"]["title"] == "Abort Rollback Node"
-    assert persisted["outbox"]["logicalId"] == "abort-rollback-node" and persisted["outbox"]["seq"] == 9
-    assert persisted["liveLink"]["nativeTabId"] == 501
-    assert persisted["journalRows"] == []
-
-
-def verify_watermark_flow(result):
-    partial = result["partial"]
-    assert partial["gateTriggered"] is True
-    assert partial["seqs"] == [1, 2, 3]
-    assert partial["journalSeqs"] == [1], f"only the first maxBatchSize=1 batch may be journaled while paused, got {partial['journalSeqs']}"
-    assert partial["lastAllocatedSeq"]["value"] == 1, "journal meta watermark must reflect only the committed batch maximum, not later enqueued items"
-    assert partial["lastMaterializedSeq"]["value"] == 0
-    assert partial["nodeIds"] == []
-    assert partial["outboxIds"] == []
-    assert partial["pendingCount"] == 3
-    assert partial["health"]["lastAllocatedSeq"] == 3, "in-memory allocation health includes all three queued items"
-    assert partial["health"]["lastMaterializedSeq"] == 0
-
-    final = result["final"]
-    assert final["journalRows"] == []
-    assert final["nodeIds"] == ["watermark-node-1", "watermark-node-2", "watermark-node-3"]
-    assert final["outboxIds"] == ["watermark-node-1", "watermark-node-2", "watermark-node-3"]
-    assert final["lastAllocatedSeq"]["value"] == 3
-    assert final["lastMaterializedSeq"]["value"] == 3
-    assert final["health"]["lastAllocatedSeq"] == 3
-    assert final["health"]["lastMaterializedSeq"] == 3
-    assert final["health"]["pendingCount"] == 0
+def verify_action_time_flow(result):
+    assert result["createdSession"]["name"] == "Action Time Session"
+    assert result["createdCounters"] == {"logicalTabCount": 0, "rootItemCount": 0}
+    assert result["createdNode"]["title"] == "Action Before"
+    assert result["createdLink"]["lastPersistedUrl"] == "https://action.test/before"
+    assert result["createdLink"]["hasUnmountPending"] is False
+    assert result["createdOutbox"]["revision"] == 1
+    assert result["createdSessionAfterTab"]["logicalTabCount"] == 1
+    assert result["createdSessionAfterTab"]["rootItemCount"] == 1
+    assert result["updateReceipt"]["revision"] == 2
+    assert result["updatedNode"] == {"url": "https://action.test/after", "title": "Action After", "revision": 2}
+    assert result["updatedLink"]["lastKnownUrl"] == "https://action.test/after"
+    assert result["updatedLink"]["lastPersistedUrl"] == "https://action.test/after"
+    assert result["updatedLink"]["lastPersistedTitle"] == "Action After"
+    assert result["updatedLink"]["hasUnmountPending"] is False
+    assert result["updatedOutbox"]["revision"] == 2
+    assert result["updatedOutbox"]["dirtyContent"] is True
+    assert result["updatedOutbox"]["seq"] > result["createdOutbox"]["seq"]
+    assert result["reloadedNode"]["title"] == "Action After"
+    assert result["reloadedNode"]["revision"] == 2
+    assert result["reloadedLinks"][0]["lastPersistedTitle"] == "Action After"
+    assert result["nextReceipt"]["seq"] >= 1
+    assert result["nextOutbox"]["revision"] == 3
+    assert result["nextOutbox"]["seq"] > result["updatedOutbox"]["seq"], "fresh repository must resume outbox allocation above committed watermark"
+    assert "opJournal" not in result["reopenedSchema"]
+    assert sorted(result["reopenedSchema"]) == sorted(EXPECTED_SCHEMA.keys())
 
 
 def verify_worker_flow(result):
     message = result["workerMessage"]
-    assert message["type"] == "journal-committed" and message["seq"] == 11
-    assert message["strictDurabilitySupported"] is True
+    assert message["type"] == "action-committed" and message["strictDurabilitySupported"] is True
     before = result["beforeTermination"]
-    assert len(before["journalRows"]) == 1 and before["journalRows"][0]["seq"] == 11
-    assert before["node"] is None and before["outbox"] is None, "worker kill must happen before materialization"
-    after = result["afterReplay"]
-    assert after["node"]["title"] == "worker-journal-title"
-    assert after["node"]["logicalId"] == "worker-node"
-    assert after["outbox"]["logicalId"] == "worker-node" and after["outbox"]["seq"] == 1
-    assert after["journalRows"] == []
-    assert after["lastAllocatedSeq"]["value"] == 11
-    assert after["lastMaterializedSeq"]["value"] == 11
+    assert before["node"] == {"title": "Worker After", "url": "https://worker.test/after", "revision": 2}
+    assert before["link"]["lastPersistedUrl"] == "https://worker.test/after"
+    assert before["link"]["lastPersistedTitle"] == "Worker After"
+    assert before["outbox"]["revision"] == 2 and before["outbox"]["dirtyContent"] is True
+    assert "opJournal" not in before["schema"]
+    after = result["afterReopen"]
+    assert after["node"] == {"title": "Worker After", "url": "https://worker.test/after", "revision": 2}
+    assert after["links"][0] == {"nativeTabId": 6001, "lastPersistedTitle": "Worker After"}
+    assert after["nextSeq"] >= 1
+    assert after["nextOutbox"]["revision"] == 3
+    assert after["nextOutbox"]["seq"] > before["outbox"]["seq"], "fresh worker repository must resume outbox allocation above committed watermark"
+    assert "opJournal" not in after["schema"]
     persisted = result["persisted"]
-    assert persisted["node"]["title"] == "worker-journal-title"
-    assert persisted["journalRows"] == []
+    assert persisted["node"] == {"title": "Worker After Reopen", "revision": 3}
+    assert "opJournal" not in persisted["schema"]
 
 
 def verify_page_flow(result):
-    seeded = result["seeded"]
-    assert len(seeded["journalRows"]) == 1 and seeded["journalRows"][0]["seq"] == 21
-    assert seeded["node"] is None
-    replayed = result["replayed"]
-    assert replayed["node"]["title"] == "Replayed After Page Termination"
-    assert replayed["outbox"]["logicalId"] == "page-node" and replayed["outbox"]["seq"] == 2
-    assert replayed["journalRows"] == []
-    assert replayed["lastMaterializedSeq"]["value"] == 21
+    committed = result["committed"]
+    assert committed["updateRevision"] == 2
+    reopened = result["reopened"]
+    assert reopened["node"] == {"url": "https://page.test/committed", "title": "Page Committed", "revision": 2}
+    assert reopened["nextSeq"] >= 1
+    assert reopened["outbox"]["revision"] == 3
+    assert reopened["outbox"]["dirtyContent"] is True
+    assert reopened["outbox"]["seq"] > committed["outbox"]["seq"], "reopened page repository must resume outbox allocation above committed watermark"
+    assert "opJournal" not in reopened["schema"]
+    assert sorted(reopened["schema"]) == sorted(EXPECTED_SCHEMA.keys())
+
+
+def verify_legacy_migration_flow(result):
+    assert result["versionBefore"] == 1
+    assert "opJournal" in result["storesBefore"]
+    assert result["migratedVersion"] == 2
+    assert sorted(result["migratedSchema"]) == sorted(EXPECTED_SCHEMA.keys())
+    assert "opJournal" not in result["migratedSchema"]
+    assert result["metaSchema"]["value"] == 2
+    assert result["metaAllocated"] is None, "obsolete lastAllocatedSeq watermark must be deleted by migration"
+    assert result["metaMaterialized"] is None, "obsolete lastMaterializedSeq watermark must be deleted by migration"
+
+    migrated = result["migratedNode"]
+    assert migrated["title"] == "Migrated Final" and migrated["url"] == "https://legacy.test/final"
+    assert migrated["revision"] == 3 and migrated["label"] == 1048576, "latest journal write and swapped label must win"
+    swap = result["swapNode"]
+    assert swap["title"] == "Swap Final" and swap["label"] == 2097152
+    assert swap["revision"] == 2, "two-phase label swap must keep both nodes' final labels"
+    assert result["session"]["logicalTabCount"] == 2 and result["session"]["rootItemCount"] == 2
+
+    link = result["migratedLink"]
+    assert link["logicalId"] == "migrated-node"
+    assert link["lastKnownUrl"] == "https://legacy.test/final"
+    assert link["lastPersistedUrl"] == "https://legacy.test/final"
+    assert link["lastPersistedTitle"] == "Migrated Final"
+    assert "unmountPending" not in link, "migration must strip legacy unmountPending from migrated live links"
+    existing_link = result["preExistingLink"]
+    assert existing_link["nativeTabId"] == 8100 and existing_link["logicalId"] == "existing-node"
+    assert "unmountPending" not in existing_link, "migration must strip legacy markers from untouched existing live links"
+
+    outbox = result["migratedOutbox"]
+    assert outbox["seq"] == 103 and outbox["revision"] == 3
+    assert outbox["dirtyContent"] is True and outbox["dirtyPosition"] is True
+    assert result["deletedOutbox"] is None, "coalesced delete in journal row must remove the outbox row"
+
+    repo_node = result["repoNode"]
+    assert repo_node == {"title": "Migrated Final", "url": "https://legacy.test/final", "revision": 3}
+    assert result["repoLinks"][0]["lastPersistedTitle"] == "Migrated Final"
+    assert result["nextReceipt"]["seq"] >= 1
+    next_outbox = result["nextOutbox"]
+    assert next_outbox["revision"] == 4
+    assert next_outbox["seq"] > 103, f"post-migration outbox allocation must resume above migrated watermark, got {next_outbox['seq']}"
+
+
+def verify_corrupt_legacy_flow(result):
+    assert result["rejected"] is True, "corrupt opJournal migration must reject instead of exposing partial state"
+    assert result["errorMessage"], "corrupt migration rejection must carry an error message"
+    raw = result["raw"]
+    assert raw["version"] == 1, "aborted migration must keep the database at schema version 1"
+    assert "opJournal" in raw["storeNames"]
+    assert raw["journalSeqs"] == [1, 2], "aborted migration must retain every legacy journal row"
+    assert raw["nodeIds"] == [], "aborted migration must not partially apply earlier journal rows"
 
 
 def write_evidence(artifacts_dir, evidence):
@@ -973,11 +1071,11 @@ def main():
     database_suffix = f"{stamp}-{os.urandom(3).hex()}"
     database_names = {
         "schema": f"it-core-schema-{database_suffix}",
-        "reopen": f"it-core-reopen-{database_suffix}",
+        "actionTime": f"it-core-action-{database_suffix}",
         "worker": f"it-core-worker-{database_suffix}",
         "page": f"it-core-page-{database_suffix}",
-        "pipelineAbort": f"it-core-pipeline-abort-{database_suffix}",
-        "watermark": f"it-core-watermark-{database_suffix}",
+        "legacy": f"it-core-legacy-{database_suffix}",
+        "corruptLegacy": f"it-core-corrupt-{database_suffix}",
     }
     executable = find_chromium_executable(args.browser_executable)
     evidence = {
@@ -1022,42 +1120,42 @@ def main():
                 }
 
                 flow_started = time.monotonic()
-                reopen_result = run_flow_reopen(page, database_names["reopen"])
-                verify_reopen_flow(reopen_result)
-                evidence["flows"]["closeAndReopenReplay"] = {
+                action_result = run_flow_action_time_reopen(page, database_names["actionTime"])
+                verify_action_time_flow(action_result)
+                evidence["flows"]["actionTimeAndReopen"] = {
                     "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
-                    "result": reopen_result,
-                }
-
-                flow_started = time.monotonic()
-                pipeline_abort_result = run_flow_pipeline_abort(page, database_names["pipelineAbort"])
-                verify_pipeline_abort_flow(pipeline_abort_result)
-                evidence["flows"]["pipelineAbortReplay"] = {
-                    "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
-                    "result": pipeline_abort_result,
-                }
-
-                flow_started = time.monotonic()
-                watermark_result = run_flow_watermark_batch(page, database_names["watermark"])
-                verify_watermark_flow(watermark_result)
-                evidence["flows"]["watermarkBatchCommit"] = {
-                    "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
-                    "result": watermark_result,
+                    "result": action_result,
                 }
 
                 flow_started = time.monotonic()
                 worker_result = run_flow_worker_termination(page, database_names["worker"], base_url)
                 verify_worker_flow(worker_result)
-                evidence["flows"]["workerTerminationReplay"] = {
+                evidence["flows"]["workerTerminationActionRecovery"] = {
                     "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
                     "result": worker_result,
+                }
+
+                flow_started = time.monotonic()
+                legacy_result = run_flow_legacy_migration(page, database_names["legacy"])
+                verify_legacy_migration_flow(legacy_result)
+                evidence["flows"]["legacyV1ToV2JournalMigration"] = {
+                    "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
+                    "result": legacy_result,
+                }
+
+                flow_started = time.monotonic()
+                corrupt_result = run_flow_corrupt_legacy_migration(page, database_names["corruptLegacy"])
+                verify_corrupt_legacy_flow(corrupt_result)
+                evidence["flows"]["corruptLegacyMigrationAbort"] = {
+                    "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
+                    "result": corrupt_result,
                 }
                 page.close()
 
                 flow_started = time.monotonic()
                 page_result = run_flow_page_termination(context, base_url, database_names["page"])
                 verify_page_flow(page_result)
-                evidence["flows"]["pageTerminationReplay"] = {
+                evidence["flows"]["pageTerminationActionRecovery"] = {
                     "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
                     "result": page_result,
                 }
@@ -1085,7 +1183,7 @@ def main():
     evidence["durationMs"] = round((time.monotonic() - started) * 1000, 2)
     evidence["status"] = "passed"
     artifact_path = write_evidence(artifacts_dir, evidence)
-    print(f"PASS: real Chromium IndexedDB schema, strict rollback, pipeline abort/watermark, close/reopen replay, worker/page termination replay")
+    print("PASS: real Chromium v2 schema, strict rollback, action-time direct visibility, worker/page action crash recovery, v1->v2 opJournal drain migration and corrupt migration abort")
     print(f"Evidence: {artifact_path}")
     print(f"Profile: {profile_dir} (cleaned={profile_cleaned}, kept={args.keep_profile})")
 

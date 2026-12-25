@@ -2,17 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { LogicalRepository } from '../../src/core/logical-repository.js';
-import { MutationPipeline } from '../../src/core/mutation-pipeline.js';
 import { MemoryLogicalDriver } from '../helpers/memory-logical-driver.js';
 import { SessionEventBridge } from '../../src/core/session-event-bridge.js';
 
 const createHarness = async ({ maxPageSize, maxItemsPerCall, windowToSession = {}, chrome = null, getWindowToSession = null } = {}) => {
     const driver = new MemoryLogicalDriver();
-    const pipeline = new MutationPipeline({ store: driver, maxBatchSize: 64 });
     let counter = 0;
     const repo = new LogicalRepository({
         store: driver,
-        pipeline,
         cacheSize: 32,
         createUuid: () => `logical-${++counter}`,
         clock: () => 1000 + (++counter)
@@ -29,7 +26,7 @@ const createHarness = async ({ maxPageSize, maxItemsPerCall, windowToSession = {
     if (maxItemsPerCall !== undefined) options.maxItemsPerCall = maxItemsPerCall;
     if (chrome !== null) options.chrome = chrome;
     const bridge = new SessionEventBridge(options);
-    return { driver, pipeline, repo, bridge, messages, binding };
+    return { driver, repo, bridge, messages, binding };
 };
 
 const createSession = async (repo, name) => {
@@ -68,8 +65,8 @@ test('event bridge routes deltas only to bound windows and maps every repository
     assert.ok(messages.every(message => message.type === 'LOGICAL_NODES_CHANGED'));
     assert.ok(messages.every(message => message.windowId === 10));
     assert.ok(messages.every(message => message.sessionId === sessionA.sessionId));
-    assert.ok(messages.every(message => message.durabilityState === 'pending-journal'));
-    assert.ok(messages.every(message => message.corrective === false), 'ordinary pending events must explicitly carry corrective:false');
+    assert.ok(messages.every(message => message.durabilityState === 'committed'));
+    assert.ok(messages.every(message => message.corrective === false), 'ordinary committed events must explicitly carry corrective:false');
     assert.ok(messages.every(message => !Object.prototype.hasOwnProperty.call(message, 'logicalTabs')));
     assert.ok(messages.every(message => JSON.stringify(message).length < 4000));
     const upsertA1 = messages.find(message => message.upserts.some(node => node.logicalId === tabA1.logicalId));
@@ -702,7 +699,7 @@ test('cross-session node-move removes the moved row from old session windows and
     assert.equal(oldMessage.sessionId, sessionA.sessionId);
     assert.equal(oldMessage.crossSessionMoveOut, true);
     assert.equal(oldMessage.corrective, false);
-    assert.equal(oldMessage.durabilityState, 'pending-journal');
+    assert.equal(oldMessage.durabilityState, 'committed');
     assert.deepEqual(oldMessage.moved, []);
     assert.deepEqual(oldMessage.upserts, []);
 
@@ -712,7 +709,7 @@ test('cross-session node-move removes the moved row from old session windows and
     assert.ok(newMessage, 'new-session window must receive the moved/upsert delta');
     assert.equal(newMessage.sessionId, sessionB.sessionId);
     assert.equal(newMessage.corrective, false);
-    assert.equal(newMessage.durabilityState, 'pending-journal');
+    assert.equal(newMessage.durabilityState, 'committed');
     const movedEntry = newMessage.moved.find(entry => entry.logicalId === tabA.logicalId);
     assert.ok(movedEntry, 'new-session delta includes the moved entry');
     assert.equal(movedEntry.containerId, sessionB.sessionId);
@@ -750,7 +747,7 @@ test('corrective committed events forward corrective:true across mapped delta ty
     assert.equal(correctiveUpsert[0].upserts[0].revision, tab.revision);
     assert.equal(correctiveUpsert[0].upserts[0].title, 'Restored Older');
 
-    // Ordinary pending upsert without a corrective marker stays non-corrective and pending.
+    // Explicit legacy pending inputs still forward unchanged when supplied by a non-repository producer.
     const pendingUpsert = dispatch({
         type: 'node-upsert',
         logicalId: tab.logicalId,
@@ -763,11 +760,11 @@ test('corrective committed events forward corrective:true across mapped delta ty
     assert.equal(pendingUpsert[0].durabilityState, 'pending-journal');
     assert.equal(pendingUpsert[0].upserts[0].title, 'Pending Only');
 
-    // Omitted durability defaults to pending-journal while the absent corrective flag normalizes to false.
+    // Omitted durability defaults to committed while the absent corrective flag normalizes to false.
     const defaultedUpsert = dispatch({ type: 'node-upsert', logicalId: tab.logicalId, node: tab });
     assert.equal(defaultedUpsert.length, 1);
     assert.equal(defaultedUpsert[0].corrective, false);
-    assert.equal(defaultedUpsert[0].durabilityState, 'pending-journal');
+    assert.equal(defaultedUpsert[0].durabilityState, 'committed');
 
     // Committed non-corrective deltas (for example administrative import) remain distinguishable from rollback corrections.
     const committedNonCorrective = dispatch({
@@ -902,50 +899,40 @@ test('cross-session move forwarding carries corrective:true and committed durabi
     assert.equal(destinationMessage.upserts[0].logicalId, node.logicalId);
 });
 
-test('event bridge forwards committed corrective deltas emitted by real repository journal-failure rollback', async () => {
+test('event bridge emits nothing for a failed repository action and later reports the committed state', async () => {
     const harness = await createHarness();
     const { driver, repo, bridge, messages, binding } = harness;
-    const session = await createSession(repo, 'Rollback Session');
-    const tab = await createTab(repo, session.sessionId, 'https://rolled-back.test/', 'Committed Title');
+    const session = await createSession(repo, 'Failed Action Session');
+    const tab = await createTab(repo, session.sessionId, 'https://committed-action.test/', 'Committed Title');
     const attachReceipt = await repo.attachLive({
         nativeTabId: 701,
         windowId: 10,
-        url: 'https://rolled-back.test/',
+        url: 'https://committed-action.test/',
         title: 'Committed Title',
         index: 0
     }, tab.logicalId);
     await attachReceipt.materialized;
-    await repo.materializePending();
     binding['10'] = session.sessionId;
     bridge.start();
     messages.length = 0;
 
-    driver.failNextTransaction('injected journal failure for bridge rollback test', info => info.mode === 'readwrite' && info.storeNames.includes('opJournal'));
+    driver.failNextTransaction('injected direct write failure for bridge test', info => info.mode === 'readwrite');
     await assert.rejects(
         () => repo.applyExternalTabMetadata(tab.logicalId, { title: 'Uncommitted Title', url: 'https://uncommitted.test/' }),
-        /injected journal failure for bridge rollback test/
+        /injected direct write failure for bridge test/
     );
+    assert.deepEqual(messages, [], 'a failed transaction must emit neither optimistic nor corrective deltas');
+    assert.equal((await driver.read('nodes', tab.logicalId)).title, 'Committed Title');
+    assert.equal((await driver.read('nodes', tab.logicalId)).url, 'https://committed-action.test/');
 
-    // The optimistic delta delivered before the failure stays pending and non-corrective; recovery then emits committed corrective deltas.
-    const pendingMessage = messages.find(message => message.upserts.some(node => node.logicalId === tab.logicalId && node.title === 'Uncommitted Title'));
-    assert.ok(pendingMessage, 'optimistic pending node-upsert delta must have been delivered to the bound window');
-    assert.equal(pendingMessage.windowId, 10);
-    assert.equal(pendingMessage.corrective, false);
-    assert.equal(pendingMessage.durabilityState, 'pending-journal');
-
-    const correctiveMessages = messages.filter(message => message.corrective === true);
-    assert.ok(correctiveMessages.length >= 2, 'rollback recovery must emit corrective node and live deltas');
-    assert.ok(correctiveMessages.every(message => message.windowId === 10 && message.sessionId === session.sessionId));
-    assert.ok(correctiveMessages.every(message => message.durabilityState === 'committed'));
-    const correctiveNode = correctiveMessages.find(message => message.upserts.some(node => node.logicalId === tab.logicalId));
-    assert.ok(correctiveNode, 'rollback corrective node-upsert must reach the bound window');
-    const restoredNode = correctiveNode.upserts.find(node => node.logicalId === tab.logicalId);
-    assert.equal(restoredNode.title, 'Committed Title');
-    assert.equal(restoredNode.url, 'https://rolled-back.test/');
-    assert.equal(restoredNode.revision, tab.revision, 'corrective upsert carries the older committed revision');
-    const correctiveLive = correctiveMessages.find(message => message.liveChanges.some(entry => entry.logicalId === tab.logicalId));
-    assert.ok(correctiveLive, 'rollback corrective live-change must reach the bound window');
-    assert.ok(correctiveLive.liveChanges.some(entry => entry.logicalId === tab.logicalId && entry.liveTabIds.includes(701)));
+    const successfulUpdate = await repo.updateTabMetadata(tab.logicalId, { title: 'Durable Title', url: 'https://durable.test/' });
+    await successfulUpdate.materialized;
+    assert.ok(messages.length >= 1);
+    assert.ok(messages.every(message => message.durabilityState === 'committed'));
+    assert.ok(messages.every(message => message.corrective === false));
+    const updatedMessage = messages.find(message => message.upserts.some(node => node.logicalId === tab.logicalId && node.title === 'Durable Title'));
+    assert.ok(updatedMessage, 'the next successful committed action must reach the bound window');
+    assert.equal(updatedMessage.upserts.find(node => node.logicalId === tab.logicalId).revision, tab.revision + 1);
     bridge.stop();
 });
 

@@ -3,13 +3,13 @@
 The script copies the production `src/` tree into a disposable unpacked extension under `%TEMP%\\opencode`,
 injects an isolated harness page and a no-op service worker into that copy only, and launches Chromium with a
 disposable profile. The harness page imports and runs the real production modules together against real browser
-APIs: IndexedDB `LogicalStore` + `MutationPipeline` + `LogicalRepository`, `SessionService`, `SessionEventBridge`,
+APIs: IndexedDB `LogicalStore` + direct-write `LogicalRepository`, `SessionService`, `SessionEventBridge`,
 `LiveTabSync` driven by real `chrome.tabs`/`chrome.windows` events, and `BookmarkGateway` + `BookmarkShadowCoordinator`
 on the real `chrome.bookmarks` tree. It covers:
 
-1. Strict unmount checkpoint against the real `commitLiveMetadataCheckpoint`/pipeline (journal durable precedes
-   `chrome.tabs.remove`, unmount does not wait for node materialization, and close failure clears `unmountPending`).
-2. Startup `unmountPending` reconciliation for surviving and missing native tabs.
+1. Action-time metadata commits directly before unmount and the atomic live-link detach commits before
+   `chrome.tabs.remove`, with zero close-time metadata catch-up writes.
+2. Startup reconciliation of surviving and missing native tabs through direct writes without legacy close markers.
 3. `SessionService.switchSession` over real native tabs: protected bridge classification and removal, source unmount,
    destination mount, no zero-tab window, binding diff, and failure rollback with retry.
 4. Cross-session native tab move via real `chrome.tabs.move` between windows bound to different sessions with live
@@ -115,7 +115,6 @@ HARNESS_HTML = """<!doctype html>
 
 HARNESS_JS = """// Disposable isolated harness: imports the real production core modules copied into this extension.
 import { LogicalStore } from './core/logical-store.js';
-import { MutationPipeline } from './core/mutation-pipeline.js';
 import { LogicalRepository } from './core/logical-repository.js';
 import { SessionService } from './core/session-service.js';
 import { SessionEventBridge } from './core/session-event-bridge.js';
@@ -125,7 +124,6 @@ import { BookmarkShadowCoordinator } from './core/bookmark-shadow.js';
 
 window.__integrationHarness = {
     LogicalStore,
-    MutationPipeline,
     LogicalRepository,
     SessionService,
     SessionEventBridge,
@@ -146,7 +144,6 @@ console.log('Session x Live integration verification harness worker ready');
 FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
     const {
         LogicalStore,
-        MutationPipeline,
         LogicalRepository,
         SessionService,
         SessionEventBridge,
@@ -225,16 +222,14 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
     };
     await cleanBookmarkRoots();
 
-    // Each scenario builds a fresh real IndexedDB database, real pipeline/repository, real services and real browser windows.
+    // Each scenario builds a fresh real IndexedDB database, real direct-write repository, real services and real browser windows.
     const createStack = async ({ prefix, hiddenWindow = null, useShadow = false, shadowEnabled = true }) => {
         const dbName = `${databaseName}-${prefix}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
         const store = new LogicalStore({ databaseName: dbName });
-        const pipeline = new MutationPipeline({ store, maxBatchSize: 64, strictByDefault: false });
         let counter = 0;
         const clock = (() => { let now = 1900000000000; return () => now += 7; })();
         const repository = new LogicalRepository({
             store,
-            pipeline,
             cacheSize: 64,
             createUuid: () => `${prefix}-logical-${String(++counter).padStart(5, '0')}`,
             clock
@@ -321,11 +316,9 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
             return win.id;
         };
         const readNodes = async () => {
-            await repository.materializePending();
             return repository.store.readAll('nodes');
         };
         const readLinks = async () => {
-            await repository.materializePending();
             return repository.store.readAll('liveLinks');
         };
         const createLogicalTab = async (sessionId, url, title, containerId = sessionId) => {
@@ -342,7 +335,6 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
             for (const windowId of removeWindows) {
                 try { await chrome.windows.remove(windowId); } catch { /* vanished externally */ }
             }
-            try { await pipeline.close(); } catch { /* terminal failure */ }
             store.close();
             if (forceDeleteDb) {
                 await new Promise(resolve => {
@@ -356,7 +348,7 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
             }
         };
         return {
-            dbName, store, pipeline, repository, sessionService, eventBridge, liveSync, shadowCoordinator,
+            dbName, store, repository, sessionService, eventBridge, liveSync, shadowCoordinator,
             sentMessages, preexistingTabs, isInternalTab, createLocalWindow, waitTitles, readNodes, readLinks, createLogicalTab, dispose, clock
         };
     };
@@ -374,150 +366,135 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
     };
 
     // ------------------------------------------------------------------
-    // Scenario 1: strict unmount checkpoint over real pipeline and native tabs
+    // Scenario 1: action-time metadata commit and atomic unmount detach before native close
     // ------------------------------------------------------------------
-    await runScenario('1-strict-unmount-checkpoint-real-throttled-materialization', async () => {
+    await runScenario('1-action-time-unmount-atomic-real-indexeddb', async () => {
         const stack = await createStack({ prefix: 'strict' });
-        const { repository, pipeline, sessionService, liveSync } = stack;
-        const session = await sessionService.createSession({ name: 'Strict Checkpoint Session' });
+        const { repository, sessionService, liveSync, store } = stack;
+        const session = await sessionService.createSession({ name: 'Action Time Unmount Session' });
+        const startUrl = `${baseUrl}/strict-start?title=Strict%20Start`;
         const finalUrl = `${baseUrl}/strict-final?title=Strict%20Final`;
-        // Real native tab is already loaded at its final URL/title before the stale logical node is attached, so no
-        // onUpdated event can update the logical metadata first: the unmount strict checkpoint must carry BOTH the
-        // updated node content and liveLinks.unmountPending:true in one journal write set.
-        const strictWin = await stack.createLocalWindow([{ url: finalUrl, title: 'Strict Final' }]);
-        const initialLinks = await chrome.tabs.query({ windowId: strictWin });
-        const nativeTabId = initialLinks[0].id;
-        const staleLogicalTab = await stack.createLogicalTab(session.sessionId, 'https://stale-node.test/', 'Stale Title');
-        const logicalId = staleLogicalTab.logicalId;
+        const strictWin = await stack.createLocalWindow([{ url: startUrl, title: 'Strict Start' }]);
+        const nativeTab = (await chrome.tabs.query({ windowId: strictWin }))[0];
+        const logicalTab = await stack.createLogicalTab(session.sessionId, startUrl, 'Strict Start');
+        const logicalId = logicalTab.logicalId;
         const attachInitial = await repository.attachLive({
-            nativeTabId,
+            nativeTabId: nativeTab.id,
             windowId: strictWin,
             nativeGroupId: -1,
-            lastKnownIndex: 0,
-            lastKnownUrl: 'https://stale-node.test/',
-            lastKnownTitle: 'Stale Title'
+            lastKnownIndex: nativeTab.index ?? 0,
+            lastKnownUrl: startUrl,
+            lastKnownTitle: 'Strict Start'
         }, logicalId);
         await attachInitial.materialized;
         await sessionService.bindWindowToSession(strictWin, session.sessionId, { skipLiveSync: true });
-        await repository.materializePending();
+        await liveSync.syncWindowToSession(strictWin, session.sessionId);
 
-        // Deterministically stall only the pipeline materialization transaction for the strict checkpoint so this test
-        // proves chrome.tabs.remove happens before nodes/liveLinks materialization commits, not merely quickly.
-        const originalRunTransaction = stack.store.runTransaction.bind(stack.store);
-        let gateRelease;
-        let gateArmed = false;
-        const gate = new Promise(resolve => { gateRelease = resolve; });
-        stack.store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
-            const names = typeof storeNames === 'string' ? [storeNames] : [...storeNames];
-            // The strict journal transaction touches only opJournal+meta; materialization touches liveLinks (and
-            // nodes when content changed) with non-strict durability. Gate the first such materialization.
-            if (gateArmed && mode === 'readwrite' && names.includes('liveLinks') && options && options.durability !== 'strict') {
-                gateArmed = false;
-                await gate;
-            }
-            return originalRunTransaction(storeNames, mode, scopeFn, options);
+        const staleCapabilities = {
+            commitLiveMetadataCheckpoint: typeof repository.commitLiveMetadataCheckpoint,
+            clearUnmountPending: typeof repository.clearUnmountPending,
+            supportsStrictUnmountCheckpoint: typeof repository.supportsStrictUnmountCheckpoint,
+            materializePending: typeof repository.materializePending,
+            replaceLiveLinks: typeof repository.replaceLiveLinks
         };
+        check('repository exposes no legacy close-time checkpoint or materialization APIs',
+            staleCapabilities.commitLiveMetadataCheckpoint === 'undefined'
+            && staleCapabilities.clearUnmountPending === 'undefined'
+            && staleCapabilities.supportsStrictUnmountCheckpoint === 'undefined'
+            && staleCapabilities.materializePending === 'undefined', staleCapabilities);
 
+        // Navigation event commits metadata directly at action time (no close/unmount checkpoint involved).
         const order = [];
-        let materializedObserved = false;
-        const originalCheckpoint = repository.commitLiveMetadataCheckpoint.bind(repository);
-        repository.commitLiveMetadataCheckpoint = async (links, metadata) => {
-            // Arm the materialization gate only when the real checkpoint write set is being submitted so no unrelated
-            // earlier metadata materialization (from navigation events) can consume the gate first.
-            gateArmed = true;
-            order.push('checkpoint-planned');
-            const receipt = await originalCheckpoint(links, metadata);
-            return {
-                ...receipt,
-                durable: receipt.durable.then(() => { order.push('journal-durable'); }),
-                materialized: receipt.materialized.then(() => {
-                    materializedObserved = true;
-                    order.push('materialized');
-                })
-            };
+        await chrome.tabs.update(nativeTab.id, { url: finalUrl });
+        await waitFor(async () => {
+            const node = await store.read('nodes', logicalId);
+            const link = await store.read('liveLinks', nativeTab.id);
+            return node && node.url === finalUrl && node.title === 'Strict Final'
+                && link && link.lastPersistedUrl === finalUrl && link.lastPersistedTitle === 'Strict Final';
+        }, 'metadata action-time commit reflected in primary records');
+        order.push('metadata-committed');
+        const committedNode = await store.read('nodes', logicalId);
+        const committedLink = await store.read('liveLinks', nativeTab.id);
+        check('action-time metadata updates node and live link together',
+            committedNode.url === finalUrl && committedNode.title === 'Strict Final'
+            && committedLink.lastKnownUrl === finalUrl && committedLink.lastPersistedTitle === 'Strict Final'
+            && !Object.prototype.hasOwnProperty.call(committedLink, 'unmountPending'), { committedNode, committedLink });
+
+        // Count real IndexedDB transactions during unmount only.
+        const originalRunTransaction = store.runTransaction.bind(store);
+        const writesDuringUnmount = [];
+        store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
+            const names = typeof storeNames === 'string' ? [storeNames] : [...storeNames];
+            const entry = { names, mode, durability: options?.durability ?? 'default', committed: false };
+            try {
+                const result = await originalRunTransaction(storeNames, mode, scopeFn, options);
+                entry.committed = true;
+                return result;
+            } finally {
+                writesDuringUnmount.push(entry);
+            }
         };
-        const originalDetach = repository.detachLive.bind(repository);
-        repository.detachLive = async (...args) => {
-            order.push('link-detached');
-            return originalDetach(...args);
+        const originalBatchDetach = repository.detachLiveLinks.bind(repository);
+        repository.detachLiveLinks = async entries => {
+            const receipt = await originalBatchDetach(entries);
+            const rawLink = await store.read('liveLinks', nativeTab.id);
+            check('detach transaction is committed before tabs.remove', rawLink === undefined, rawLink);
+            order.push('detach-committed');
+            return receipt;
         };
-        let materializedAtRemove = null;
-        let pendingAtRemove = null;
-        let committedLinkAtRemove = null;
         const originalRemove = chrome.tabs.remove.bind(chrome.tabs);
         let removeObserved = false;
+        let rowAtRemove = 'not-observed';
         chrome.tabs.remove = async (...args) => {
             if (!removeObserved) {
                 removeObserved = true;
-                order.push('native-tabs-remove');
-                materializedAtRemove = materializedObserved;
-                pendingAtRemove = pipeline.getPendingCount();
-                removeSnapshot = await captureJournalAndCommitted();
+                rowAtRemove = (await store.read('liveLinks', nativeTab.id)) ?? null;
+                order.push('tabs.remove');
             }
-            try {
-                return await originalRemove(...args);
-            } finally {
-                gateRelease();
-            }
+            return originalRemove(...args);
         };
-        // Capture the pre-materialization journal row and committed liveLinks row directly from IndexedDB while
-        // the materialization transaction is gated: journal durability must already be proven while the liveLinks row
-        // still reflects the pre-checkpoint state.
-        const captureJournalAndCommitted = async () => {
-            const journal = await stack.store.readAll('opJournal');
-            const committed = await stack.store.read('liveLinks', nativeTabId);
-            return { journal, committed };
-        };
-        let removeSnapshot = null;
         let unmountResult;
         let unmountError = null;
         try {
-            unmountResult = await Promise.race([
-                liveSync.unmountLogicalIds([logicalId]),
-                sleep(15000).then(() => { throw new Error('unmount waited for materialization instead of journal durable'); })
-            ]);
+            unmountResult = await liveSync.unmountLogicalIds([logicalId]);
         } catch (error) {
             unmountError = String(error && error.stack || error);
-            gateRelease();
             throw error;
         } finally {
-            gateRelease();
             chrome.tabs.remove = originalRemove;
-            stack.store.runTransaction = originalRunTransaction;
+            repository.detachLiveLinks = originalBatchDetach;
+            store.runTransaction = originalRunTransaction;
         }
-        await stack.readNodes();
-        await stack.readLinks();
-        const journalWritesAtRemove = (removeSnapshot?.journal || []).flatMap(row => row.writes || []);
-        const journalLinkWrite = journalWritesAtRemove.find(write => write.store === 'liveLinks' && write.key === nativeTabId);
-        const journalNodeWrite = journalWritesAtRemove.find(write => write.store === 'nodes' && write.key === logicalId);
-        check('strict unmount called real commitLiveMetadataCheckpoint and completed', unmountResult.unmountedIds.includes(logicalId) && unmountResult.failedIds.length === 0, { unmountResult, unmountError });
-        check('strict unmount does not wait for materialization', materializedAtRemove === false, { order, materializedAtRemove });
-        check('strict unmount keeps materialization pending at tabs.remove', pendingAtRemove > 0, { pendingAtRemove, journalLinkWrite });
-        check('strict journal row carries unmountPending:true before materialization', journalLinkWrite?.op === 'put' && journalLinkWrite?.value?.unmountPending === true, { journalLinkWrite, removeSnapshot, order, pendingAtRemove, materializedAtRemove, health: pipeline.getHealth() });
-        check('strict journal row carries final native metadata', journalNodeWrite?.value?.url === finalUrl && journalNodeWrite?.value?.title === 'Strict Final', journalNodeWrite);
-        check('materialization has not committed liveLinks before tabs.remove', removeSnapshot?.committed?.unmountPending !== true, removeSnapshot?.committed);
-        check('strict unmount order checkpoint->durable->remove->detach', order.indexOf('checkpoint-planned') < order.indexOf('journal-durable')
-            && order.indexOf('journal-durable') < order.indexOf('native-tabs-remove')
-            && order.indexOf('native-tabs-remove') < order.indexOf('link-detached')
-            && order.indexOf('native-tabs-remove') < order.indexOf('materialized'), order);
+        check('unmount succeeds and reports exact logical id', unmountResult.unmountedIds.includes(logicalId) && unmountResult.failedIds.length === 0, { unmountResult, unmountError });
+        check('unmount commits detach before native close with no close-time metadata catch-up',
+            order.join('>') === 'metadata-committed>detach-committed>tabs.remove' && rowAtRemove === null, { order, rowAtRemove });
+        check('unmount uses exactly one strict primary liveLinks-only transaction',
+            writesDuringUnmount.length === 1
+            && writesDuringUnmount[0].mode === 'readwrite'
+            && writesDuringUnmount[0].durability === 'strict'
+            && writesDuringUnmount[0].committed === true
+            && writesDuringUnmount[0].names.join(',') === 'liveLinks'
+            && !writesDuringUnmount.some(entry => entry.names.includes('opJournal') || entry.names.includes('nodes') || entry.names.includes('exportOutbox')),
+            writesDuringUnmount);
         const survivingNodes = await stack.readNodes();
         const survivingLinks = await stack.readLinks();
-        const node = survivingNodes.find(entry => entry.logicalId === logicalId);
-        check('unmounted logical node keeps latest metadata and URL', Boolean(node) && node.url === finalUrl && node.title === 'Strict Final', node);
-        check('unmounted live link detached after close', !survivingLinks.some(entry => entry.nativeTabId === nativeTabId), survivingLinks);
-
-        // Close failure: current fleet cannot fail a real tabs.remove on demand, so verify that an unmount whose native
-        // tab has already closed externally still clears unmountPending during startup reconciliation below.
+        const nodeAfter = survivingNodes.find(entry => entry.logicalId === logicalId);
+        check('unmounted logical node keeps committed action-time metadata and revision unchanged',
+            Boolean(nodeAfter) && nodeAfter.url === finalUrl && nodeAfter.title === 'Strict Final'
+            && nodeAfter.revision === committedNode.revision, nodeAfter);
+        check('unmounted live link detached and no legacy markers ever stored',
+            survivingLinks.every(entry => entry.nativeTabId !== nativeTab.id)
+            && !survivingLinks.some(entry => Object.prototype.hasOwnProperty.call(entry, 'unmountPending')), survivingLinks);
         await stack.dispose({ removeWindows: [strictWin] });
-        return { unmountResult, order, pendingAtRemove };
+        return { unmountResult, order, writesDuringUnmount };
     });
 
     // ------------------------------------------------------------------
-    // Scenario 2: startup unmountPending recovery with surviving + missing native tabs
+    // Scenario 2: startup reconciliation refreshes committed metadata directly without legacy marker clearing
     // ------------------------------------------------------------------
-    await runScenario('2-startup-unmountPending-recovery-real-tabs', async () => {
+    await runScenario('2-startup-reconciliation-direct-writes-real-tabs', async () => {
         const stack = await createStack({ prefix: 'startup' });
-        const { repository, sessionService } = stack;
+        const { repository, sessionService, store, liveSync } = stack;
         const session = await sessionService.createSession({ name: 'Startup Recovery Session' });
         const startWin = await stack.createLocalWindow([
             { url: `${baseUrl}/survive-a?title=Survive%20A`, title: 'Survive A' },
@@ -532,31 +509,61 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
         await attachA.materialized;
         const attachB = await repository.attachLive({ nativeTabId: vanishTab.id, windowId: startWin, nativeGroupId: -1, lastKnownIndex: vanishTab.index ?? 0, lastKnownUrl: vanishTab.url, lastKnownTitle: 'Vanish B' }, nodeB.logicalId);
         await attachB.materialized;
-        // Mark both links as interrupted unmounts through the real repository checkpoint writer.
-        const markA = await repository.updateTabMetadata(nodeA.logicalId, { url: surviveTab.url, title: 'Survive A' }, { strict: true, unmountPending: true });
-        await markA.materialized;
-        const markB = await repository.updateTabMetadata(nodeB.logicalId, { url: vanishTab.url, title: 'Vanish B' }, { strict: true, unmountPending: true });
-        await markB.materialized;
         const seeded = await stack.readLinks();
-        check('seeded links both unmountPending:true', seeded.filter(link => link.unmountPending === true).length === 2, seeded);
+        check('seeded live links contain no legacy unmount marker',
+            seeded.length === 2 && seeded.every(link => !Object.prototype.hasOwnProperty.call(link, 'unmountPending')), seeded);
 
-        // Remove one native tab externally while listeners are stopped so the persisted link stays unmountPending,
-        // then start listeners again and run startup reconciliation exactly like a worker wake.
+        // Simulate missed events while the worker was suspended: surviving native tab navigates, other tab is closed.
         stack.liveSync.stop();
+        const updatedUrl = `${baseUrl}/survive-updated?title=Survive%20Updated`;
+        await chrome.tabs.update(surviveTab.id, { url: updatedUrl });
+        await waitFor(async () => {
+            const native = await chrome.tabs.get(surviveTab.id);
+            return native.title === 'Survive Updated';
+        }, 'surviving native tab loaded updated page while listeners stopped');
         await chrome.tabs.remove(vanishTab.id);
+
+        const originalRunTransaction = store.runTransaction.bind(store);
+        const syncWrites = [];
+        store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
+            const names = typeof storeNames === 'string' ? [storeNames] : [...storeNames];
+            const entry = { names, mode, durability: options?.durability ?? 'default', committed: false };
+            try {
+                const result = await originalRunTransaction(storeNames, mode, scopeFn, options);
+                entry.committed = true;
+                return result;
+            } finally {
+                syncWrites.push(entry);
+            }
+        };
         stack.liveSync.start();
-        const syncResult = await stack.liveSync.syncWindowToSession(startWin, session.sessionId);
-        await stack.readLinks();
+        let syncResult;
+        try {
+            syncResult = await liveSync.syncWindowToSession(startWin, session.sessionId);
+        } finally {
+            store.runTransaction = originalRunTransaction;
+        }
         const recovered = await stack.readLinks();
         const linkA = recovered.find(link => link.nativeTabId === surviveTab.id);
         const linkB = recovered.find(link => link.nativeTabId === vanishTab.id);
-        check('recovery attaches surviving tab and skips removed one', syncResult.attached >= 1 && linkA && linkA.unmountPending === false, { syncResult, linkA, linkB });
-        check('missing native tab link removed without deleting logical node', !linkB, recovered);
+        check('startup reconciliation attaches surviving tab and links it to refreshed committed metadata',
+            syncResult.attached >= 1 && Boolean(linkA) && linkA.logicalId === nodeA.logicalId
+            && linkA.lastKnownUrl === updatedUrl && linkA.lastPersistedUrl === updatedUrl
+            && linkA.lastKnownTitle === 'Survive Updated' && linkA.lastPersistedTitle === 'Survive Updated'
+            && !Object.prototype.hasOwnProperty.call(linkA, 'unmountPending'), { syncResult, linkA });
+        check('startup reconciliation removes missing native tab link without deleting logical node', !linkB, recovered);
         const nodes = await stack.readNodes();
-        check('removed tab logical record survives with URL intact', nodes.some(node => node.logicalId === nodeB.logicalId && node.url === vanishTab.url), nodes);
-        check('surviving tab logical record not duplicated', nodes.filter(node => node.url === surviveTab.url).length === 1, nodes);
+        check('closed native tab logical record survives with URL intact',
+            nodes.some(node => node.logicalId === nodeB.logicalId && node.url === vanishTab.url), nodes);
+        check('surviving tab logical record refreshed once without duplicate',
+            nodes.filter(node => node.title === 'Survive Updated').length === 1
+            && nodes.some(node => node.logicalId === nodeA.logicalId && node.url === updatedUrl), nodes);
+        check('reconciliation writes only direct primary-store transactions with no opJournal or legacy marker writes',
+            syncWrites.length >= 1 && syncWrites.every(entry => entry.committed && !entry.names.includes('opJournal'))
+            && syncWrites.some(entry => entry.names.includes('nodes') && entry.names.includes('liveLinks') && entry.names.includes('exportOutbox'))
+            && syncWrites.some(entry => entry.names.includes('liveLinks') && entry.names.length === 1), syncWrites);
         await stack.dispose({ removeWindows: [startWin] });
-        return { syncResult };
+        return { syncResult, syncWrites };
     });
 
     // ------------------------------------------------------------------
@@ -831,11 +838,11 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
     });
 
     // ------------------------------------------------------------------
-    // Scenario 6: failed native close clears unmountPending over real IndexedDB + real clearUnmountPending
+    // Scenario 6: failed native close repairs the live link through action-time attach without legacy marker writes
     // ------------------------------------------------------------------
-    await runScenario('6-failed-native-close-clears-unmountPending', async () => {
+    await runScenario('6-failed-native-close-repairs-link-directly', async () => {
         const stack = await createStack({ prefix: 'closefail' });
-        const { repository, sessionService } = stack;
+        const { repository, sessionService, liveSync, store } = stack;
         const session = await sessionService.createSession({ name: 'Close Failure Session' });
         const closeFailUrl = `${baseUrl}/close-fail?title=Close%20Fail`;
         const closeWin = await stack.createLocalWindow([{ url: closeFailUrl, title: 'Close Fail' }]);
@@ -851,15 +858,32 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
         }, logicalNode.logicalId);
         await attach.materialized;
         await sessionService.bindWindowToSession(closeWin, session.sessionId, { skipLiveSync: true });
-        await repository.materializePending();
+        await liveSync.syncWindowToSession(closeWin, session.sessionId);
 
-        // Only tabs.remove rejects once; all other native APIs and the real repository clear path stay live.
-        const clearCalls = [];
-        const originalClear = repository.clearUnmountPending.bind(repository);
-        repository.clearUnmountPending = async nativeTabIds => {
-            clearCalls.push([...nativeTabIds]);
-            return originalClear(nativeTabIds);
+        const legacyApis = {
+            clearUnmountPending: typeof repository.clearUnmountPending,
+            commitLiveMetadataCheckpoint: typeof repository.commitLiveMetadataCheckpoint,
+            materializePending: typeof repository.materializePending
         };
+        check('failed-close scenario starts without legacy checkpoint APIs',
+            legacyApis.clearUnmountPending === 'undefined'
+            && legacyApis.commitLiveMetadataCheckpoint === 'undefined'
+            && legacyApis.materializePending === 'undefined', legacyApis);
+
+        const originalRunTransaction = store.runTransaction.bind(store);
+        const writesDuringUnmount = [];
+        store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
+            const names = typeof storeNames === 'string' ? [storeNames] : [...storeNames];
+            const entry = { names, mode, durability: options?.durability ?? 'default', committed: false };
+            try {
+                const result = await originalRunTransaction(storeNames, mode, scopeFn, options);
+                entry.committed = true;
+                return result;
+            } finally {
+                writesDuringUnmount.push(entry);
+            }
+        };
+        // Only tabs.remove rejects once; detachment and failure repair use the real repository direct transactions.
         const originalRemove = chrome.tabs.remove.bind(chrome.tabs);
         let failOnce = true;
         chrome.tabs.remove = async (...args) => {
@@ -871,27 +895,39 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
         };
         let unmountResult;
         try {
-            unmountResult = await stack.liveSync.unmountLogicalIds([logicalNode.logicalId]);
+            unmountResult = await liveSync.unmountLogicalIds([logicalNode.logicalId]);
         } finally {
             chrome.tabs.remove = originalRemove;
+            store.runTransaction = originalRunTransaction;
         }
-        await sleep(80);
         const links = await stack.readLinks();
         const nodes = await stack.readNodes();
-        check('failed native close reports failedIds and keeps logical node', unmountResult.unmountedIds.length === 0
-            && unmountResult.failedIds.includes(logicalNode.logicalId) && nodes.some(node => node.logicalId === logicalNode.logicalId), { unmountResult, nodes });
-        check('failed native close clears unmountPending via real clearUnmountPending', clearCalls.some(ids => ids.includes(nativeTab.id))
-            && links.length === 1 && links[0].nativeTabId === nativeTab.id && links[0].logicalId === logicalNode.logicalId && links[0].unmountPending === false, { links, clearCalls });
-        check('failed native close keeps the native tab open', (await chrome.tabs.get(nativeTab.id).then(() => true).catch(() => false))
+        check('failed native close reports failedIds and keeps logical node',
+            unmountResult.unmountedIds.length === 0
+            && unmountResult.failedIds.includes(logicalNode.logicalId)
+            && nodes.some(node => node.logicalId === logicalNode.logicalId), { unmountResult, nodes });
+        const repairedLink = links.find(link => link.nativeTabId === nativeTab.id);
+        check('failed native close repairs the live link directly with no legacy unmount marker',
+            Boolean(repairedLink) && repairedLink.logicalId === logicalNode.logicalId
+            && !Object.prototype.hasOwnProperty.call(repairedLink, 'unmountPending'), { links, repairedLink });
+        check('failed native close writes one detach and one repair transaction with no metadata catch-up',
+            writesDuringUnmount.length === 2
+            && writesDuringUnmount.every(entry => entry.committed && entry.names.join(',') === 'liveLinks' && entry.durability === 'strict')
+            && !writesDuringUnmount.some(entry => entry.names.includes('nodes') || entry.names.includes('exportOutbox') || entry.names.includes('opJournal')),
+            writesDuringUnmount);
+        check('failed native close keeps the native tab open',
+            (await chrome.tabs.get(nativeTab.id).then(() => true).catch(() => false))
             && (await chrome.tabs.query({ windowId: closeWin })).some(tab => tab.id === nativeTab.id));
-        const syncResult = await stack.liveSync.syncWindowToSession(closeWin, session.sessionId);
+        const syncResult = await liveSync.syncWindowToSession(closeWin, session.sessionId);
         const finalLinks = await stack.readLinks();
         const finalNodes = await stack.readNodes();
-        check('later sync attaches surviving tab once without creating duplicate node', syncResult.created === 0
-            && syncResult.attached >= 1 && finalNodes.filter(node => node.url === closeFailUrl).length === 1
-            && finalLinks.filter(link => link.nativeTabId === nativeTab.id && link.unmountPending === false).length === 1, { syncResult, finalLinks, finalNodes });
+        check('later sync attaches surviving repaired tab once without creating duplicate node',
+            syncResult.created === 0 && syncResult.attached >= 1
+            && finalNodes.filter(node => node.url === closeFailUrl).length === 1
+            && finalLinks.filter(link => link.nativeTabId === nativeTab.id && !Object.prototype.hasOwnProperty.call(link, 'unmountPending')).length === 1,
+            { syncResult, finalLinks, finalNodes });
         await stack.dispose({ removeWindows: [closeWin] });
-        return { unmountResult, clearCalls, syncResult };
+        return { unmountResult, writesDuringUnmount, syncResult };
     });
 
     // ------------------------------------------------------------------

@@ -4,13 +4,12 @@
 // registered listener (background runtime, LiveTabSync, MRU wiring) and `listeners[name]` stays a
 // dispatch function so existing tests can drive events through the public listener boundary.
 // The harness also exposes production BackgroundRuntime boot helpers with an injected
-// MemoryLogicalDriver; ordinary operations thus run against the real pipeline/repository without
+// MemoryLogicalDriver; ordinary operations thus run against the real direct-write repository without
 // needing a browser IndexedDB implementation.
 
 import { readFileSync } from 'node:fs';
 import { BackgroundRuntime } from '../src/core/background-runtime.js';
 import { LogicalRepository } from '../src/core/logical-repository.js';
-import { MutationPipeline } from '../src/core/mutation-pipeline.js';
 import { MemoryLogicalDriver } from './helpers/memory-logical-driver.js';
 
 // Read the authoritative package version instead of pinning a release literal in the Node Chrome mock.
@@ -597,27 +596,22 @@ export function createBackgroundStore() {
 
 /**
  * Seeds one logical session/tabs/live links in a MemoryLogicalDriver before BackgroundRuntime
- * initialization. Returns the seed callback result; the seed repository and pipeline are closed
- * so a fresh runtime pipeline replays/materializes persisted driver state.
+ * initialization. Returns the seed callback result; every repository action commits directly to primary
+ * records, so a fresh runtime over the same driver starts from committed state without replay.
  */
 let seedSequence = 0;
 
 export async function seedCoreRepository(store, seed) {
-    const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
     const prefix = ++seedSequence;
     let counter = 0;
     const repository = new LogicalRepository({
         store,
-        pipeline,
         cacheSize: 128,
         createUuid: () => `${prefix}-seed-${++counter}`,
         clock: () => 1000 + counter
     });
     await repository.init();
-    const result = await seed(repository);
-    await repository.materializePending();
-    await pipeline.close();
-    return result;
+    return seed(repository);
 }
 
 /** Seeds one flat logical session (optionally with live-link attachments and lastActive). */

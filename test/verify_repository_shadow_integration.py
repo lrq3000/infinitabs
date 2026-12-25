@@ -2,7 +2,7 @@
 
 Copies production `src/` modules plus an external test page into a disposable unpacked extension under the supplied
 (or default `%TEMP%/opencode`) artifacts directory, launches Chromium with a disposable profile, and drives the REAL
-LogicalStore (unique IndexedDB database names), real MutationPipeline, real LogicalRepository, real BookmarkGateway,
+LogicalStore (unique IndexedDB database names), real direct-write LogicalRepository, real BookmarkGateway,
 real BookmarkShadowCoordinator/BookmarkImporter against the REAL chrome.bookmarks API.
 """
 import argparse
@@ -79,12 +79,11 @@ TEST_PAGE = """<!doctype html>
 """
 
 TEST_MODULE = """try {
-    const [gatewayMod, shadowMod, importerMod, storeMod, pipelineMod, repoMod, labelsMod] = await Promise.all([
+    const [gatewayMod, shadowMod, importerMod, storeMod, repoMod, labelsMod] = await Promise.all([
         import('./core/bookmark-gateway.js'),
         import('./core/bookmark-shadow.js'),
         import('./core/bookmark-importer.js'),
         import('./core/logical-store.js'),
-        import('./core/mutation-pipeline.js'),
         import('./core/logical-repository.js'),
         import('./core/order-labels.js')
     ]);
@@ -94,7 +93,6 @@ TEST_MODULE = """try {
         computeBookmarkOrderHash: shadowMod.computeBookmarkOrderHash,
         BookmarkImporter: importerMod.BookmarkImporter,
         LogicalStore: storeMod.LogicalStore,
-        MutationPipeline: pipelineMod.MutationPipeline,
         LogicalRepository: repoMod.LogicalRepository,
         LABEL_GAP: labelsMod.LABEL_GAP
     };
@@ -112,7 +110,6 @@ async () => {
         BookmarkShadowCoordinator,
         BookmarkImporter,
         LogicalStore,
-        MutationPipeline,
         LogicalRepository
     } = window.repositoryShadowTest;
     const checks = [];
@@ -262,12 +259,10 @@ async () => {
     const createEnv = async prefix => {
         const databaseName = `infinitabs-repo-shadow-${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
         const store = new LogicalStore({ databaseName });
-        const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
         let counter = 0;
         const clock = (() => { let now = 1790000000000; return () => ++now; })();
         const repo = new LogicalRepository({
             store,
-            pipeline,
             cacheSize: 64,
             createUuid: () => `${prefix}-${String(++counter).padStart(6, '0')}`,
             clock
@@ -283,10 +278,9 @@ async () => {
             createUuid: () => `${prefix}-imp-${String(++counter).padStart(6, '0')}`
         });
         return {
-            databaseName, store, pipeline, repo, coordinator, importer, timers, clock,
+            databaseName, store, repo, coordinator, importer, timers, clock,
             async dispose({ disposeCoordinator = true, deleteDatabase = true } = {}) {
                 if (disposeCoordinator) await coordinator.dispose();
-                await pipeline.close();
                 store.close();
                 if (deleteDatabase) await deleteDb(databaseName);
             }
@@ -355,14 +349,12 @@ async () => {
         const logicalIdsBefore = (await env.store.readAll('nodes')).map(node => node.logicalId).sort();
         check('logical IDs are UUID-style repository IDs', logicalIdsBefore.every(id => /^mirror-\d{6}$/.test(id)), logicalIdsBefore);
         const folderIdsBefore = sessionFolders.map(folder => folder.id).join('|');
-        // Reload: close pipeline/store, reopen the same real IndexedDB database with a fresh repository + coordinator.
+        // Reload: close store, reopen the same real IndexedDB database with a fresh repository + coordinator.
         await env.dispose({ disposeCoordinator: true, deleteDatabase: false });
         const reopenedStore = new LogicalStore({ databaseName: env.databaseName });
-        const reopenedPipeline = new MutationPipeline({ store: reopenedStore, maxBatchSize: 64 });
         let reloadCounter = 0;
         const reloadedRepo = new LogicalRepository({
             store: reopenedStore,
-            pipeline: reopenedPipeline,
             cacheSize: 64,
             createUuid: () => `reload-${String(++reloadCounter).padStart(6, '0')}`,
             clock: () => 1790000001000 + reloadCounter++
@@ -378,7 +370,6 @@ async () => {
         check('logical IDs unchanged after reload/flush', JSON.stringify((await reopenedStore.readAll('nodes')).map(node => node.logicalId).sort()) === JSON.stringify(logicalIdsBefore));
         check('bookmark folder IDs/order unchanged after reload/flush', (await chrome.bookmarks.getChildren(root.id)).map(folder => folder.id).join('|') === folderIdsBefore);
         await reloadedCoordinator.dispose();
-        await reopenedPipeline.close();
         reopenedStore.close();
         await deleteDb(env.databaseName);
     });
@@ -412,7 +403,7 @@ async () => {
         });
     });
 
-    await scenario('3-concurrent-domain-mutations-during-delayed-bookmark-write-real-pipeline', async () => {
+    await scenario('3-concurrent-domain-mutations-during-delayed-bookmark-write-real-direct-write', async () => {
         await withEnv('concurrent', async env => {
             const { repo, store, coordinator } = env;
             const session = await createSession(repo, 'Concurrent');
@@ -489,7 +480,7 @@ async () => {
         });
     });
 
-    await scenario('4-disable-reenable-real-pipeline-zero-calls-while-disabled', async () => {
+    await scenario('4-disable-reenable-real-direct-write-zero-calls-while-disabled', async () => {
         await withEnv('disable', async env => {
             const { repo, store, coordinator } = env;
             const session = await createSession(repo, 'Disable');
@@ -978,12 +969,14 @@ async () => {
             const tab = await createTab(repo, session.sessionId, session.sessionId, 'https://attach.example/', 'Attach');
             const attach = await repo.attachLive({ id: 910, windowId: 1, groupId: -1, url: 'https://attach.example/', title: 'Attach', index: 0 }, tab.logicalId);
             await attach.materialized;
-            const checkpoint = await repo.commitLiveMetadataCheckpoint([{ nativeTabId: 910, logicalId: tab.logicalId }], { url: 'https://checkpoint.example/', title: 'Checkpoint' });
-            await checkpoint.materialized;
-            const refresh = await repo.attachLive({ id: 910, windowId: 2, groupId: -1, url: 'https://checkpoint.example/', title: 'Checkpoint', index: 0 }, tab.logicalId);
+            const refreshMetadata = await repo.updateTabMetadata(tab.logicalId, { url: 'https://refreshed.example/', title: 'Refreshed' });
+            await refreshMetadata.materialized;
+            const refreshed = await store.read('liveLinks', 910);
+            check('updateTabMetadata commits refreshed live link snapshot directly', refreshed.lastKnownUrl === 'https://refreshed.example/' && refreshed.lastPersistedUrl === 'https://refreshed.example/' && refreshed.lastPersistedTitle === 'Refreshed', refreshed);
+            const refresh = await repo.attachLive({ id: 910, windowId: 2, groupId: -1, url: 'https://refreshed.example/', title: 'Refreshed', index: 0 }, tab.logicalId);
             await refresh.materialized;
             const row = await store.read('liveLinks', 910);
-            check('attachLive refresh preserves pending unmount marker and updates window', row.unmountPending === true && row.windowId === 2, row);
+            check('attachLive refresh updates window without any legacy unmount marker', row.windowId === 2 && row.lastKnownUrl === 'https://refreshed.example/' && !Object.prototype.hasOwnProperty.call(row, 'unmountPending'), row);
         });
     });
 

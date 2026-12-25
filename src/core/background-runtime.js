@@ -4,8 +4,8 @@
 //
 // MV3 worker wake invariant: background.js registers chrome.runtime.onMessage synchronously at
 // module evaluation so Chrome delivers the event that woke the worker. Every handler then awaits
-// this runtime's single shared init()/ready() promise before touching core services. The mutation
-// pipeline's `ready` gate and opJournal replay complete before normal operations are served.
+// this runtime's single shared init()/ready() promise before touching core services. Store open
+// (including legacy journal migration) and repository initialization complete before normal operations are served.
 //
 // Integration module seams:
 //   - MRU wiring: `loadMruWiringModule()` returns the statically imported `../mru/wiring.js` module so
@@ -20,7 +20,6 @@
 // bookmark reads live only inside BookmarkImporter.
 
 import { LogicalStore, DATABASE_NAME } from './logical-store.js';
-import { MutationPipeline } from './mutation-pipeline.js';
 import { LogicalRepository } from './logical-repository.js';
 import { BookmarkGateway } from './bookmark-gateway.js';
 import { BookmarkShadowCoordinator, mergeBookmarkShadowSettings } from './bookmark-shadow.js';
@@ -216,7 +215,6 @@ export class BackgroundRuntime {
         chrome,
         logger = console,
         store = null,
-        pipeline = null,
         repository = null,
         gateway = null,
         sessionService = null,
@@ -254,7 +252,6 @@ export class BackgroundRuntime {
         this.#injectedServices = new Set();
         // Optional injected foundation services keep the lifecycle unit-testable in Node without IndexedDB.
         if (store) this.#injectedServices.add('store');
-        if (pipeline) this.#injectedServices.add('pipeline');
         if (repository) this.#injectedServices.add('repository');
         if (gateway) this.#injectedServices.add('gateway');
         if (sessionService) this.#injectedServices.add('sessionService');
@@ -264,7 +261,6 @@ export class BackgroundRuntime {
         if (bookmarkShadow) this.#injectedServices.add('bookmarkShadow');
         if (mru) this.#injectedServices.add('mru');
         this.store = store;
-        this.pipeline = pipeline;
         this.repository = repository;
         this.gateway = gateway;
         this.sessionService = sessionService;
@@ -294,6 +290,7 @@ export class BackgroundRuntime {
     #startupRestorePending;
     #mruStarted;
     #shadowInitialized = false;
+    #repositoryEventListener = null;
     #workspaceTimer;
     #storageChangeHandler;
     #moveQueue = Promise.resolve();
@@ -313,7 +310,7 @@ export class BackgroundRuntime {
     }
 
     /**
-     * Initializes the core once and awaits opJournal replay before serving operations. A failed
+     * Initializes the core once (including any legacy journal migration during store open) before serving operations. A failed
      * startup workspace restoration is retryable without tearing down already initialized services.
      */
     init(options = {}) {
@@ -348,7 +345,7 @@ export class BackgroundRuntime {
 
     #coreServicesReady() {
         return Boolean(
-            this.store && this.pipeline && this.repository && this.gateway &&
+            this.store && this.repository && this.gateway &&
             this.sessionService && this.eventBridge && this.liveSync && this.shadowCoordinator && this.mru
         );
     }
@@ -381,12 +378,8 @@ export class BackgroundRuntime {
                     : { databaseName: DATABASE_NAME };
                 this.store = new LogicalStore(storeOptions);
             }
-            if (!this.pipeline) this.pipeline = new MutationPipeline({ store: this.store, maxBatchSize: 64 });
-            // MV3 wake gate: pipeline.ready loads opJournal watermarks and pending row maxima before
-            // any repository planning; repository.init() awaits full replay and small live-map load.
-            await this.pipeline.ready;
             if (!this.repository) {
-                this.repository = new LogicalRepository({ store: this.store, pipeline: this.pipeline, clock: this.clock });
+                this.repository = new LogicalRepository({ store: this.store, clock: this.clock });
             }
             await this.repository.init();
 
@@ -515,6 +508,12 @@ export class BackgroundRuntime {
             // API calls (including bookmark event subscriptions).
             this.#shadowInitialized = false;
             if (this.#shadowEnabled()) await this.#ensureShadowInitialized();
+            // Schedule coalesced shadow exports whenever a committed action actually wrote bookmark outbox rows; disabled coordinators no-op without bookmark calls.
+            if (!this.#repositoryEventListener && typeof this.repository.onDomainEvent === 'function') {
+                this.#repositoryEventListener = this.repository.onDomainEvent(event => {
+                    if (event?.outboxChanged === true) this.shadowCoordinator?.scheduleFlush?.();
+                });
+            }
 
             this.logicalSearch = new LogicalSearch({ repository: this.repository });
             this.#installStorageChangeListener();
@@ -539,6 +538,10 @@ export class BackgroundRuntime {
         if (this.#cleaningCore) return;
         this.#cleaningCore = true;
         try {
+            if (typeof this.#repositoryEventListener === 'function') {
+                try { this.#repositoryEventListener(); } catch { /* ignore */ }
+                this.#repositoryEventListener = null;
+            }
             if (!this.#injectedServices.has('liveSync')) {
                 try { this.liveSync?.stop?.(); } catch { /* ignore */ }
             }
@@ -548,9 +551,6 @@ export class BackgroundRuntime {
             if (!this.#injectedServices.has('bookmarkShadow')) {
                 try { await this.shadowCoordinator?.dispose?.(); } catch { /* ignore */ }
             }
-            if (!this.#injectedServices.has('pipeline')) {
-                try { await this.pipeline?.close?.(); } catch { /* ignore */ }
-            }
             if (!this.#injectedServices.has('store')) {
                 try { this.store?.close?.(); } catch { /* ignore */ }
             }
@@ -559,7 +559,6 @@ export class BackgroundRuntime {
         }
         const clearIfInternal = (key, value) => (!this.#injectedServices.has(key) ? null : value);
         this.store = clearIfInternal('store', this.store);
-        this.pipeline = clearIfInternal('pipeline', this.pipeline);
         this.repository = clearIfInternal('repository', this.repository);
         this.gateway = clearIfInternal('gateway', this.gateway);
         this.sessionService = clearIfInternal('sessionService', this.sessionService);
@@ -1177,7 +1176,6 @@ export class BackgroundRuntime {
         if ((message.confirmedTabIds !== undefined || ids.length > 1) && ids.some(id => !confirmed.has(id))) {
             return { confirmationRequired: ids };
         }
-        await this.sessionService.saveTabsBeforeUnloading(windowId, sourceSessionId, tabs);
         if (this.sessionService.getWindowSession(windowId) !== sourceSessionId) {
             throw makeCodedError('SOURCE_SESSION_CHANGED', 'The current session changed while saving tabs.');
         }
@@ -1284,7 +1282,7 @@ export class BackgroundRuntime {
         }
         let logicalId = await this.#waitForNativeLogicalMapping(newTab.id);
         if (!logicalId && sessionId) {
-            // Robust fallback when LiveTabSync's onCreated import did not materialize within the bounded
+            // Robust fallback when LiveTabSync's onCreated import did not commit within the bounded
             // wait: create the logical tab directly at the requested anchor/container and attach the
             // native tab so ADD_NEW_TAB never resolves with a null logicalId for a live native tab.
             const title = typeof message.title === 'string' && message.title.trim().length > 0
@@ -1318,8 +1316,7 @@ export class BackgroundRuntime {
                     nativeGroupId: Number.isInteger(latestTab?.groupId) ? latestTab.groupId : (groupId ?? -1),
                     lastKnownIndex: Number.isInteger(latestTab?.index) ? latestTab.index : 0,
                     lastKnownUrl: url,
-                    lastKnownTitle: typeof latestTab?.title === 'string' ? latestTab.title : '',
-                    unmountPending: false
+                    lastKnownTitle: typeof latestTab?.title === 'string' ? latestTab.title : ''
                 }, logicalId);
                 if (linkReceipt?.materialized) await linkReceipt.materialized;
             }
@@ -2158,16 +2155,7 @@ export class BackgroundRuntime {
                 ? conflict.logicalId
                 : null;
             if (deletedSessionId) {
-                // The coordinator materializes pending moves before reading the deleted session tree;
-                // do the same here so pending move-in live links are captured before deleteSession.
-                // Capture failures stay visible but non-fatal: resolution still proceeds on current live state.
-                if (typeof this.repository.materializePending === 'function') {
-                    try {
-                        await this.repository.materializePending();
-                    } catch (error) {
-                        this.logger.warn('[InfiniTabs] Failed to materialize pending writes before bookmark conflict capture; using current live state', error);
-                    }
-                }
+                // Source node/live-link state is already committed; only live link metadata needs bounded capture before deleteSession.
                 const liveLinks = await this.#collectSessionLiveLinks(deletedSessionId);
                 for (const link of liveLinks) {
                     if (!Number.isSafeInteger(link.nativeTabId)) continue;

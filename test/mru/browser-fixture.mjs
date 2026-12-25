@@ -1,5 +1,4 @@
 import { LogicalRepository } from '../../src/core/logical-repository.js';
-import { MutationPipeline } from '../../src/core/mutation-pipeline.js';
 import { MemoryLogicalDriver } from '../helpers/memory-logical-driver.js';
 import { MemoryStorage } from './storage-fixture.mjs';
 
@@ -105,10 +104,8 @@ export class BrowserFixture {
 
     async #initialize() {
         this.driver = new MemoryLogicalDriver();
-        this.pipeline = new MutationPipeline({ store: this.driver, maxBatchSize: 64 });
         this.repository = new LogicalRepository({
             store: this.driver,
-            pipeline: this.pipeline,
             cacheSize: 64,
             createUuid: this.createUuid,
             clock: () => Date.now()

@@ -1,12 +1,11 @@
-// Real integration tests for LogicalRepository + MutationPipeline + BookmarkShadowCoordinator + BookmarkImporter.
+// Real integration tests for LogicalRepository + BookmarkShadowCoordinator + BookmarkImporter.
 // Unlike bookmark-coordinator.test.mjs (which uses a deterministic ShadowDomainPort test double), every scenario here
-// wires the real repository/pipeline over MemoryLogicalDriver and drives BookmarkGateway over ChromeBookmarkSimulator.
+// wires the real repository directly over MemoryLogicalDriver and drives BookmarkGateway over ChromeBookmarkSimulator.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { LogicalRepository } from '../../src/core/logical-repository.js';
-import { MutationPipeline } from '../../src/core/mutation-pipeline.js';
 import { BookmarkGateway } from '../../src/core/bookmark-gateway.js';
 import { BookmarkShadowCoordinator } from '../../src/core/bookmark-shadow.js';
 import { BookmarkImporter } from '../../src/core/bookmark-importer.js';
@@ -99,12 +98,9 @@ async function createHarness({
     repo = null,
     coordinator = null
 } = {}) {
-    let pipeline = null;
     if (!repo) {
-        pipeline = new MutationPipeline({ store: driver, maxBatchSize: 64 });
         repo = new LogicalRepository({
             store: driver,
-            pipeline,
             cacheSize: 64,
             createUuid: createUuidFactory(uuidPrefix),
             clock
@@ -129,7 +125,7 @@ async function createHarness({
         now: clock,
         createUuid: createUuidFactory(`${uuidPrefix}-import`)
     });
-    return { driver, simulator, counted, gateway, repo, pipeline, timers, coordinator: shadowCoordinator, importer, clock };
+    return { driver, simulator, counted, gateway, repo, timers, coordinator: shadowCoordinator, importer, clock };
 }
 
 const materialize = async receipt => {
@@ -261,13 +257,10 @@ test('integration 1: initial mirror of real repository sessions and groups match
     assert.equal((await driver.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length, 0);
     const logicalIdsBefore = (await driver.readAll('nodes')).map(node => node.logicalId).sort();
     assert.ok(logicalIdsBefore.every(id => /^id-\d{6}$/.test(id)), 'repository UUIDs are string logical IDs');
-    // Reload into a fresh repository/pipeline over the same committed store: identical logical IDs and zero extra writes.
+    // Reload into a fresh repository over the same committed store: identical logical IDs and zero extra writes.
     await coordinator.dispose();
-    await harness.pipeline.close();
-    const freshPipeline = new MutationPipeline({ store: driver, maxBatchSize: 64 });
     const freshRepo = new LogicalRepository({
         store: driver,
-        pipeline: freshPipeline,
         cacheSize: 64,
         createUuid: createUuidFactory('reload'),
         clock: createClock(5000)
@@ -287,7 +280,6 @@ test('integration 1: initial mirror of real repository sessions and groups match
     assert.deepEqual((await driver.readAll('nodes')).map(node => node.logicalId).sort(), logicalIdsBefore);
     assert.equal((await gateway.getChildren(root.id)).map(folder => folder.id).join('|'), sessionFolders.map(folder => folder.id).join('|'));
     await freshCoordinator.dispose();
-    await freshPipeline.close();
     void simulator;
 });
 
@@ -423,7 +415,7 @@ test('integration 3: concurrent real repository mutations during delayed bookmar
     void simulator;
 });
 
-test('integration 4: disable then re-enable with real pipeline makes zero bookmark calls while disabled and exports latest IDB state', async () => {
+test('integration 4: disable then re-enable with real repository makes zero bookmark calls while disabled and exports latest IDB state', async () => {
     const harness = await createHarness();
     const { repo, driver, gateway, simulator, counted, coordinator } = harness;
     const session = await createSession(repo, 'Disable');
@@ -746,13 +738,10 @@ test('integration 9: restore from bookmarks into fresh store restores tabs/group
     const bookmarkTreeBefore = JSON.stringify(await gateway.getSubTree(root.id));
     const oldLogicalIds = new Set((await driver.readAll('nodes')).map(node => node.logicalId));
     await coordinator.dispose();
-    await harness.pipeline.close();
     // Simulated loss of domain data: brand-new empty store/repository, browser bookmarks remain.
     const freshDriver = new MemoryLogicalDriver();
-    const freshPipeline = new MutationPipeline({ store: freshDriver, maxBatchSize: 64 });
     const freshRepo = new LogicalRepository({
         store: freshDriver,
-        pipeline: freshPipeline,
         cacheSize: 64,
         createUuid: createUuidFactory('restored'),
         clock: createClock(9000)
@@ -820,7 +809,6 @@ test('integration 9: restore from bookmarks into fresh store restores tabs/group
     await freshCoordinator.flushNow();
     assert.equal((await outboxRows(freshDriver)).length, 0);
     await freshCoordinator.dispose();
-    await freshPipeline.close();
     void tabA; void tabG; void tabP; void tabB;
 });
 
@@ -907,7 +895,6 @@ test('integration 11: group item metadata edit after external folder move never 
         assert.equal((await gateway.get(oldChildBookmarkId)).title, 'Child', 'externally moved folder child remains untouched');
         assert.equal((await outboxRows(driver)).length, 0);
         await coordinator.dispose();
-        await harness.pipeline.close();
     }
 });
 
@@ -1390,7 +1377,6 @@ test('integration 19: externally moved session folder is repaired into InfiniTab
         assert.equal((await outboxRows(driver)).length, 0);
         assert.equal((await driver.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length, 0);
         await coordinator.dispose();
-        await harness.pipeline.close();
     }
 });
 
@@ -1481,7 +1467,6 @@ test('integration 20 (witness A): externally deleted root with missed inbox even
     assert.equal((await outboxRows(driver)).length, 0);
     assert.equal((await driver.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length, 0);
     await coordinator.dispose();
-    await harness.pipeline.close();
 });
 
 test('integration 21 (witness B): externally moved root is replaced under bookmarks bar on a dirty flush without touching the moved subtree, with and without prior inbox reconcile', async () => {
@@ -1569,6 +1554,5 @@ test('integration 21 (witness B): externally moved root is replaced under bookma
         assert.equal((await outboxRows(driver)).length, 0);
         assert.equal((await driver.readAll('shadowConflicts')).filter(conflict => conflict.status === 'pending').length, 0);
         await coordinator.dispose();
-        await harness.pipeline.close();
     }
 });

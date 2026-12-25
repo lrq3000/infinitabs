@@ -129,7 +129,6 @@ class InMemoryShadowDomainPort {
         this.timeline = timeline;
         this.events = [];
         this.calls = {
-            materializePending: 0,
             getNode: 0,
             getNodesByIds: 0,
             getContainerPage: 0,
@@ -149,7 +148,6 @@ class InMemoryShadowDomainPort {
             importExternalTab: 0,
             importBookmarkPlan: 0
         };
-        this.materializeGate = null;
         this.hooks = {};
         this._outboxSeq = 0;
         this._uuidCounter = 0;
@@ -157,8 +155,7 @@ class InMemoryShadowDomainPort {
         this.lastApplyExternalContainerOrder = null;
         this.simulatedNodes = new Map();
         this.simulatedContainers = new Map();
-        // Faithful ShadowDomainPort.runExclusive model: a mutex shared with materializePending so a background
-        // materializer cannot interleave with the exclusive callback, plus an instrumented nested-mutation trap.
+        // Faithful ShadowDomainPort.runExclusive model: one mutex shared with other exclusive domain work and an instrumented nested-mutation trap.
         this._domainMutex = Promise.resolve();
         this._exclusiveDepth = 0;
         this.exclusiveEvents = [];
@@ -168,7 +165,7 @@ class InMemoryShadowDomainPort {
 
     _assertNotInExclusive(operation) {
         if (this._exclusiveDepth > 0) {
-            const message = `Domain mutation/materialization ${operation} called inside runExclusive would deadlock or enqueue pipeline work`;
+            const message = `Domain mutation ${operation} called inside runExclusive would deadlock the serial mutation lock`;
             this.nestedMutationViolations.push({ operation, message });
             throw new Error(message);
         }
@@ -204,15 +201,14 @@ class InMemoryShadowDomainPort {
         }
     }
 
-    /** Test-only model of an external pipeline materialization worker sharing the domain mutex. */
-    async simulateBackgroundMaterialization({ gate = null } = {}) {
+    /** Test-only model of another exclusive repository task sharing the domain mutex. */
+    async simulateBackgroundExclusive({ gate = null } = {}) {
         const release = await this._acquireDomainMutex();
-        this.timeline.push({ source: 'domain', op: 'background-materialize-enter' });
+        this.timeline.push({ source: 'domain', op: 'background-exclusive-enter' });
         try {
             if (gate) await gate;
-            if (typeof this.hooks.onBackgroundMaterialize === 'function') await this.hooks.onBackgroundMaterialize({ domain: this });
         } finally {
-            this.timeline.push({ source: 'domain', op: 'background-materialize-exit' });
+            this.timeline.push({ source: 'domain', op: 'background-exclusive-exit' });
             release();
         }
     }
@@ -315,22 +311,6 @@ class InMemoryShadowDomainPort {
     async _linkedBookmarkId(logicalId) {
         const link = await this.store.getByIndex('shadowLinks', 'byLogicalId', logicalId);
         return link?.bookmarkId ?? null;
-    }
-
-    async materializePending() {
-        this._assertNotInExclusive('materializePending');
-        this.calls.materializePending++;
-        const entry = this._record('materializePending', { seq: this.calls.materializePending });
-        this.timeline.push({ source: 'domain', op: 'materializePending', seq: entry.seq });
-        const release = await this._acquireDomainMutex();
-        this.timeline.push({ source: 'domain', op: 'materialize-enter', seq: entry.seq });
-        try {
-            if (this.materializeGate) await this.materializeGate;
-            if (typeof this.hooks.onMaterialize === 'function') await this.hooks.onMaterialize({ seq: entry.seq });
-        } finally {
-            this.timeline.push({ source: 'domain', op: 'materialize-exit', seq: entry.seq });
-            release();
-        }
     }
 
     async getNode(logicalId) {
@@ -1011,7 +991,7 @@ test('re-enable exports accumulated coalesced outbox over stale bookmarks instea
     assert.equal(contentConflicts[0].localSnapshot.url, 'https://fresh.example/');
 });
 
-test('flushNow awaits materializePending before reading exportOutbox and updates URL in place through the fast anchor path', async () => {
+test('flushNow reads action-time committed outbox rows directly and updates URL in place through the fast anchor path', async () => {
     const harness = await createHarness();
     const { coordinator, domain, simulator, counted, gateway, timeline, store } = harness;
     const { folder } = await seedSessionWithFolder(harness, { sessionId: 's1', name: 'Work' });
@@ -1029,13 +1009,15 @@ test('flushNow awaits materializePending before reading exportOutbox and updates
     assert.equal((await gateway.get(groupLink.bookmarkId)).title, 'Group [blue]');
     assert.equal((await gateway.get(groupLink.bookmarkId)).parentId, folder.id);
     assert.equal((await gateway.get(groupTabLink.bookmarkId)).parentId, groupLink.bookmarkId);
-    // Barrier ordering: materializePending must occur before exportOutbox is read during the coordinator flush.
+    // The metadata action commits its outbox row immediately; flushNow consumes that committed row without any barrier.
     await domain.updateTabMetadata(tab.logicalId, { title: 'A updated', url: 'https://a-updated.example/' });
+    const pendingBeforeFlush = await domain.store.read('exportOutbox', tab.logicalId);
+    assert.ok(pendingBeforeFlush && pendingBeforeFlush.dirtyContent === true, 'metadata action must commit its outbox row immediately');
     timeline.length = 0;
     await coordinator.flushNow();
-    const materializeIndex = timeline.findIndex(entry => entry.source === 'domain' && entry.op === 'materializePending');
+    assert.equal(timeline.some(entry => entry.source === 'domain' && entry.op === 'materializePending'), false, 'no deferred materialization barrier exists');
     const outboxReadIndex = timeline.findIndex(entry => entry.source === 'store' && entry.op === 'readAll' && entry.store === 'exportOutbox');
-    assert.ok(materializeIndex !== -1 && outboxReadIndex !== -1 && materializeIndex < outboxReadIndex, `materializePending (${materializeIndex}) precedes exportOutbox read (${outboxReadIndex})`);
+    assert.ok(outboxReadIndex !== -1, 'flush reads committed exportOutbox rows');
     const updatedBookmark = await gateway.get(tabLink.bookmarkId);
     assert.equal(updatedBookmark.id, tabLink.bookmarkId, 'URL/title update preserves bookmark ID');
     assert.equal(updatedBookmark.url, 'https://a-updated.example/');
@@ -1943,7 +1925,7 @@ function deferred() {
     return { promise, resolve, reject };
 }
 
-test('C1 outbox ack runs inside domain.runExclusive: waits for in-progress materialization, blocks later materialization, avoids nested mutations', async () => {
+test('C1 outbox ack runs inside domain.runExclusive and waits for a concurrent exclusive lock without nested mutations', async () => {
     const harness = await createHarness();
     const { coordinator, domain, gateway, store, timeline } = harness;
     const { folder } = await seedSessionWithFolder(harness, { sessionId: 's1', name: 'Ack' });
@@ -1965,38 +1947,38 @@ test('C1 outbox ack runs inside domain.runExclusive: waits for in-progress mater
     const bgGate = deferred();
     let bgStarted = false;
     let laterMatPromise = null;
-    // During the awaited gateway.update, start a background materialization worker that holds the shared mutex.
+    // During the awaited gateway.update, start another exclusive task that holds the shared mutex.
     const originalUpdate = gateway.update.bind(gateway);
     gateway.update = async (id, changes) => {
         const updated = await originalUpdate(id, changes);
         if (id === link.bookmarkId) {
             bgStarted = true;
-            domain.simulateBackgroundMaterialization({ gate: bgGate.promise }).catch(() => {});
+            domain.simulateBackgroundExclusive({ gate: bgGate.promise }).catch(() => {});
         }
         return updated;
     };
     domain.hooks.onExclusiveStart = () => {
-        // Later materialization attempt raised exactly when ack receives the exclusive gate; it must wait for exit.
-        laterMatPromise = domain.simulateBackgroundMaterialization();
+        // A later exclusive task raised exactly when ack receives the exclusive gate must wait for ack to exit.
+        laterMatPromise = domain.simulateBackgroundExclusive();
     };
     const flushPromise = coordinator.flushNow();
-    // Wait until background materialization has acquired the mutex and gateway update has run.
-    for (let guard = 0; guard < 200 && !(bgStarted && timeline.some(entry => entry.op === 'background-materialize-enter')); guard++) {
+    // Wait until the concurrent exclusive task has acquired the mutex and gateway update has run.
+    for (let guard = 0; guard < 200 && !(bgStarted && timeline.some(entry => entry.op === 'background-exclusive-enter')); guard++) {
         await new Promise(resolve => setImmediate(resolve));
     }
     assert.equal(bgStarted, true);
-    assert.ok(timeline.some(entry => entry.op === 'background-materialize-enter'));
-    assert.equal(timeline.some(entry => entry.op === 'exclusive-enter'), false, 'ack cannot enter exclusive while another materialization holds the mutex');
-    assert.equal((await store.readAll('exportOutbox')).length, 1, 'outbox row not acknowledged while materialization is pending');
+    assert.ok(timeline.some(entry => entry.op === 'background-exclusive-enter'));
+    assert.equal(timeline.some(entry => entry.op === 'exclusive-enter'), false, 'ack cannot enter exclusive while another exclusive task holds the mutex');
+    assert.equal((await store.readAll('exportOutbox')).length, 1, 'outbox row not acknowledged while the other exclusive task holds the mutex');
     bgGate.resolve();
     await flushPromise;
-    assert.ok(laterMatPromise, 'exclusive hook scheduled a later materialization attempt');
+    assert.ok(laterMatPromise, 'exclusive hook scheduled a later exclusive task');
     await laterMatPromise;
     const exclusiveEnter = timeline.findIndex(entry => entry.op === 'exclusive-enter');
     const exclusiveExit = timeline.findIndex(entry => entry.op === 'exclusive-exit');
     assert.ok(exclusiveEnter !== -1 && exclusiveExit > exclusiveEnter);
-    const lastBgEnter = timeline.map(entry => entry.op).lastIndexOf('background-materialize-enter');
-    assert.ok(lastBgEnter > exclusiveExit, `later materialization (${lastBgEnter}) cannot interleave before exclusive exit (${exclusiveExit})`);
+    const lastBgEnter = timeline.map(entry => entry.op).lastIndexOf('background-exclusive-enter');
+    assert.ok(lastBgEnter > exclusiveExit, `later exclusive task (${lastBgEnter}) cannot interleave before exclusive exit (${exclusiveExit})`);
     assert.equal(domain.nestedMutationViolations.length, 0, 'coordinator never calls a domain mutation inside domain.runExclusive');
     assert.equal((await store.readAll('exportOutbox')).length, 0);
     assert.equal((await gateway.get(link.bookmarkId)).title, 'V2');
@@ -2694,7 +2676,7 @@ test('I5 restoreSession rejects cross-session folder binding without overwriting
     assert.deepEqual(await store.getAllByIndex('nodes', 'bySessionId', otherMapping.sessionId), nodesBefore);
 });
 
-test('I5 restoreSession materializes pending before reading target state and old outbox rows do not survive restore', async () => {
+test('I5 restoreSession reads action-time committed target state and old outbox rows do not survive restore', async () => {
     const harness = await createHarness();
     const { simulator, domain, gateway, store } = harness;
     const root = await simulator.create({ parentId: '1', title: 'InfiniTabs Sessions' });
@@ -2703,44 +2685,28 @@ test('I5 restoreSession materializes pending before reading target state and old
     const importer = new BookmarkImporter({ gateway, domain, shadowStore: store, now: () => 5555 });
     const imported = await importer.importInitialFromBookmarks({ rootBookmarkId: root.id });
     const sessionId = imported[0].sessionId;
-    const oldNodes = await store.getAllByIndex('nodes', 'nodes', sessionId).catch(() => []);
     const oldSessionNodes = await store.getAllByIndex('nodes', 'bySessionId', sessionId);
     assert.ok(oldSessionNodes.length >= 1);
     const oldLogicalId = oldSessionNodes[0].logicalId;
-    let materialized = false;
-    let injected = false;
-    domain.hooks.onMaterialize = async () => {
-        materialized = true;
-        if (!injected) {
-            injected = true;
-            // Model a pending journal write materializing an old outbox row during the start-of-restore barrier.
-            await domain.store.runTransaction(['exportOutbox'], 'readwrite', tx => {
-                tx.put('exportOutbox', {
-                    logicalId: oldLogicalId,
-                    seq: 41,
-                    operation: 'upsert',
-                    nodeKind: 'tab',
-                    bookmarkId: null,
-                    dirtyContent: true,
-                    dirtyPosition: false,
-                    dirtyGroupMeta: false,
-                    tombstone: null,
-                    revision: 1
-                });
-            });
-        }
-    };
-    const callsBefore = domain.calls.materializePending;
+    // An action-time committed outbox row for the old target session exists before restore.
+    await store.runTransaction(['exportOutbox'], 'readwrite', tx => {
+        tx.put('exportOutbox', {
+            logicalId: oldLogicalId,
+            seq: 41,
+            operation: 'upsert',
+            nodeKind: 'tab',
+            bookmarkId: null,
+            dirtyContent: true,
+            dirtyPosition: false,
+            dirtyGroupMeta: false,
+            tombstone: null,
+            revision: 1
+        });
+    });
     await importer.restoreSession({ sessionId, bookmarkFolderId: folder.id, confirmed: true });
-    assert.ok(domain.calls.materializePending > callsBefore, 'restoreSession calls materializePending before reading target session state');
-    assert.equal(materialized, true);
+    assert.equal(domain.calls.materializePending, undefined, 'no materializePending barrier exists on the domain contract');
     const outboxAfter = await store.readAll('exportOutbox');
-    assert.equal(outboxAfter.some(row => row.logicalId === oldLogicalId), false, 'old pending outbox row cleared by restore');
-    // Simulate a late materialization barrier after restore; no old outbox row may be resurrected.
-    await domain.materializePending();
-    const outboxAfterLateBarrier = await store.readAll('exportOutbox');
-    assert.equal(outboxAfterLateBarrier.some(row => row.logicalId === oldLogicalId), false);
-    void oldNodes;
+    assert.equal(outboxAfter.some(row => row.logicalId === oldLogicalId), false, 'old target-session outbox row cleared by restore');
 });
 
 test('I5 partial restore interruption plus retry does not duplicate sessions or nodes', async () => {
@@ -3092,7 +3058,7 @@ test('disable during import clears importInProgress so re-enable processes exter
     assert.equal((await domain.inboxRows()).length, 0);
 });
 
-test('session-folder delete-logical materializes pending journal moves before reading the session tree for mapping cleanup', async () => {
+test('session-folder delete-logical reads action-time committed session tree and cleans mappings for moved tabs', async () => {
     const harness = await createHarness();
     const { coordinator, domain, simulator, gateway } = harness;
     const { root, folder: folder1 } = await seedSessionWithFolder(harness, { sessionId: 's1', name: 'SessionOne' });
@@ -3116,19 +3082,15 @@ test('session-folder delete-logical materializes pending journal moves before re
     await coordinator.reconcileInboxNow();
     const conflict = (await domain.conflictRows()).find(entry => entry.status === 'pending' && entry.type === 'session-folder' && entry.logicalId === 's1');
     assert.ok(conflict);
-    // Simulate a pending journal move of tab2 from s2 into s1 that only materializes during the delete-logical barrier.
+    // Commit a cross-session move of tab2 from s2 into s1 before resolving the conflict; delete-logical must delete it with s1.
     const tab2BeforeMove = await domain.getNode(tab2.logicalId);
-    let moved = false;
-    domain.hooks.onMaterialize = async () => {
-        if (moved) return;
-        moved = true;
-        await domain.store.runTransaction(['nodes'], 'readwrite', tx => {
-            tx.put('nodes', { ...tab2BeforeMove, containerId: 's1', sessionId: 's1', label: (tab1.label ?? LABEL_GAP) + LABEL_GAP, revision: (tab2BeforeMove.revision ?? 0) + 1 });
-        });
-    };
+    await domain.moveNodes([tab2.logicalId], 's1', { endOfContainer: true });
+    const tab2AfterMove = await domain.getNode(tab2.logicalId);
+    assert.equal(tab2AfterMove.containerId, 's1');
+    assert.equal(tab2AfterMove.sessionId, 's1');
+    void tab2BeforeMove;
     const resolved = await coordinator.resolveConflict(conflict.conflictId, 'delete-logical', { confirmed: true });
     assert.equal(resolved.status, 'resolved');
-    assert.equal(moved, true);
     assert.equal(domain.deleteSessionCalls.includes('s1'), true);
     assert.equal(await domain.getNode(tab2.logicalId), null, 'moved tab was deleted with target session');
     const linksAfter = await domain.shadowLinks();

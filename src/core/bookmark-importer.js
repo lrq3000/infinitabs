@@ -486,7 +486,7 @@ export class BookmarkImporter {
 
     /**
      * C-INT defense: removes stale operation:'delete' outbox rows whose bookmarkId is contained in the freshly imported
-     * plan's links. Called inside the domain exclusive gate (or pipeline exclusive fence) after a successful import and
+     * plan's links. Called inside the domain exclusive gate after a successful import and
      * before the importer returns, so a flushNow immediately after import can never delete newly re-imported bookmarks.
      */
     async _clearStaleDeleteTombstonesForPlan(plan, { batchSize = 200 } = {}) {
@@ -594,7 +594,6 @@ export class BookmarkImporter {
         const rootChildren = await this._readRootChildren(rootBookmarkId);
         const sessionFolders = rootChildren.filter(child => child.url == null && (selectedIds === null || selectedIds.has(child.id)));
         const mappings = [];
-        if (typeof this._domain.materializePending === 'function') await this._domain.materializePending();
         if (forceNewSession && sessionFolders.length > 0) {
             // Enforce explicit takeover for a folder already bound to an existing session BEFORE importing any folder so
             // a rejected call leaves both domain state and shadow mappings byte-identical (never two sessions on one folder).
@@ -675,8 +674,6 @@ export class BookmarkImporter {
         }
         if (typeof sessionId !== 'string' || sessionId.length === 0) throw new TypeError('restoreSession requires a sessionId');
         if (typeof bookmarkFolderId !== 'string' || bookmarkFolderId.length === 0) throw new TypeError('restoreSession requires a bookmarkFolderId');
-        // Fence pending journal rows before reading target session nodes/links; importBookmarkPlan owns its own pipeline exclusive fence.
-        if (typeof this._domain.materializePending === 'function') await this._domain.materializePending();
         const containersBefore = await this._shadowStore.readAll('shadowContainers');
         const conflictingContainers = containersBefore.filter(container => container.bookmarkContainerId === bookmarkFolderId && container.containerId !== sessionId);
         const conflictingContainer = conflictingContainers[0] ?? null;
@@ -719,7 +716,7 @@ export class BookmarkImporter {
         if (plan.sessionPlan.sessionId !== sessionId) {
             throw new Error('Restore plan did not reuse the requested sessionId');
         }
-        // Do NOT wrap importBookmarkPlan in domain.runExclusive: Lane A fences it internally with pipeline.runExclusive.
+        // Do not wrap importBookmarkPlan in domain.runExclusive: it acquires the repository exclusive mutation lock internally.
         const result = await this._domain.importBookmarkPlan(plan);
         if (result && result.sessionId !== undefined && result.sessionId !== sessionId) {
             throw new Error(`Domain restore returned unexpected sessionId ${result.sessionId}`);

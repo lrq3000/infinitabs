@@ -1,10 +1,10 @@
-"""Real Chromium verification for LogicalRepository, live placement persistence, strict journal checkpoint, and replay.
+"""Real Chromium verification for LogicalRepository direct action-time persistence, live placement metadata, and worker crash recovery.
 
 The script serves the working tree over loopback HTTP and opens isolated IndexedDB database names in a disposable
 persistent Chromium profile under %TEMP%\\opencode. It exercises concurrent label operations on real IndexedDB,
-terminates a module worker immediately after a strict journal commit and before materialization, replays the
-journal with a fresh repository instance, and verifies that hot operations over a large preloaded container use
-bounded page queries instead of container scans.
+terminates a module worker immediately after an action-time atomic commit, reloads the committed state with a fresh
+repository instance, and verifies that hot operations over a large preloaded container use bounded page queries
+instead of container scans.
 """
 
 import argparse
@@ -29,28 +29,16 @@ TEMP_OPENCODE = Path(tempfile.gettempdir()) / "opencode"
 
 WORKER_SCRIPT = r"""
 import { LogicalStore } from '/src/core/logical-store.js';
-import { MutationPipeline } from '/src/core/mutation-pipeline.js';
 import { LogicalRepository } from '/src/core/logical-repository.js';
 
 (async () => {
     const databaseName = __DB_NAME_JSON__;
     const store = new LogicalStore({ databaseName });
-    let blockMaterialization = false;
-    const originalRunTransaction = store.runTransaction.bind(store);
-    store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
-        const names = Array.isArray(storeNames) ? storeNames : [storeNames];
-        // Journal transactions target opJournal/meta; the domain materialization transaction targets nodes/exportOutbox.
-        if (blockMaterialization && mode === 'readwrite' && names.includes('nodes') && names.includes('exportOutbox')) {
-            postMessage({ type: 'materialization-blocked' });
-            await new Promise(() => {});
-        }
-        return originalRunTransaction(storeNames, mode, scopeFn, options);
-    };
-    const pipeline = new MutationPipeline({ store, maxBatchSize: 64, strictByDefault: true });
+    await store.open();
     let counter = 0;
     const repo = new LogicalRepository({
         store,
-        pipeline,
+        cacheSize: 64,
         createUuid: () => `worker-${++counter}`,
         clock: () => 1700000000000 + counter
     });
@@ -61,7 +49,7 @@ import { LogicalRepository } from '/src/core/logical-repository.js';
         sessionId: sessionReceipt.value.sessionId,
         containerId: sessionReceipt.value.sessionId,
         url: 'https://before.test/',
-        title: 'Before checkpoint'
+        title: 'Before action'
     });
     await tabReceipt.materialized;
     const attachReceipt = await repo.attachLive({
@@ -69,27 +57,27 @@ import { LogicalRepository } from '/src/core/logical-repository.js';
         windowId: 1,
         groupId: -1,
         url: 'https://before.test/',
-        title: 'Before checkpoint',
+        title: 'Before action',
         index: 0
     }, tabReceipt.value.logicalId);
     await attachReceipt.materialized;
 
-    blockMaterialization = true;
-    const checkpoint = await repo.updateTabMetadata(tabReceipt.value.logicalId, {
+    // Action-time atomic commit: the primary node, live link and outbox rows are committed before the promise resolves.
+    const action = await repo.updateTabMetadata(tabReceipt.value.logicalId, {
         url: 'https://after-checkpoint.test/',
-        title: 'After checkpoint'
+        title: 'After action'
     });
-    await checkpoint.durable;
+    await action.durable;
+    await action.materialized;
     postMessage({
-        type: 'journal-committed',
-        seq: checkpoint.seq,
+        type: 'action-committed',
+        seq: action.seq,
         sessionId: sessionReceipt.value.sessionId,
         logicalId: tabReceipt.value.logicalId,
         nativeTabId: 404,
-        strictDurabilitySupported: store.strictDurabilitySupported,
-        pipelineHealth: pipeline.getHealth()
+        strictDurabilitySupported: store.strictDurabilitySupported
     });
-    // Stay alive without resolving materialization; the parent terminates this worker.
+    // Stay alive without any close/unmount/switch cleanup; the parent terminates this worker immediately.
     await new Promise(() => {});
 })().catch(error => {
     postMessage({ type: 'error', message: String((error && error.stack) || error) });
@@ -164,14 +152,11 @@ def run_concurrent_flow(page, database_name):
     return page.evaluate(
         """async ({ databaseName }) => {
             const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
             const { LogicalRepository } = await import('/src/core/logical-repository.js');
             const store = new LogicalStore({ databaseName });
-            const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
             let counter = 0;
             const repo = new LogicalRepository({
                 store,
-                pipeline,
                 cacheSize: 32,
                 createUuid: () => `conc-${++counter}`,
                 clock: () => 1700000000000 + counter
@@ -225,7 +210,6 @@ def run_concurrent_flow(page, database_name):
             const metaLastOutboxSeq = await store.read('meta', 'lastOutboxSeq');
             const session = await repo.getSession(sessionId);
             const receiptSeqs = receipts.map(receipt => receipt.seq);
-            await pipeline.close();
             store.close();
             return {
                 receiptCount: receipts.length,
@@ -299,29 +283,25 @@ def run_worker_termination_flow(page, database_name, base_url):
                     }
                 });
             });
-            await waitForMessages(snapshot => snapshot.some(message => message.type === 'journal-committed')
-                && snapshot.some(message => message.type === 'materialization-blocked'));
-            const committed = messages.find(message => message.type === 'journal-committed');
-            const blocked = messages.find(message => message.type === 'materialization-blocked');
+            await waitForMessages(snapshot => snapshot.some(message => message.type === 'action-committed'));
+            const committed = messages.find(message => message.type === 'action-committed');
             worker.terminate();
+            await new Promise(resolve => setTimeout(resolve, 100));
 
             const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
             const { LogicalRepository } = await import('/src/core/logical-repository.js');
             const inspectionStore = new LogicalStore({ databaseName });
             await inspectionStore.open();
-            const journalBeforeReplay = await inspectionStore.readAll('opJournal');
+            const inspectionSchema = Array.from(inspectionStore.db.objectStoreNames).sort();
             const nodeBeforeReplay = await inspectionStore.read('nodes', committed.logicalId);
             const linkBeforeReplay = await inspectionStore.read('liveLinks', committed.nativeTabId);
             const outboxBeforeReplay = await inspectionStore.read('exportOutbox', committed.logicalId);
             inspectionStore.close();
 
             const freshStore = new LogicalStore({ databaseName });
-            const freshPipeline = new MutationPipeline({ store: freshStore, maxBatchSize: 64 });
             let counter = 0;
             const freshRepo = new LogicalRepository({
                 store: freshStore,
-                pipeline: freshPipeline,
                 createUuid: () => `fresh-${++counter}`,
                 clock: () => 1700000010000 + counter
             });
@@ -329,25 +309,26 @@ def run_worker_termination_flow(page, database_name, base_url):
             const replayedNode = await freshStore.read('nodes', committed.logicalId);
             const replayedLink = await freshStore.read('liveLinks', committed.nativeTabId);
             const replayedOutbox = await freshStore.read('exportOutbox', committed.logicalId);
-            const journalAfterReplay = await freshStore.readAll('opJournal');
             const session = await freshRepo.getSession(committed.sessionId);
             const cachedNode = await freshRepo.getNode(committed.logicalId);
-            await freshPipeline.close();
+            const nextReceipt = await freshRepo.updateTabMetadata(committed.logicalId, { title: 'After Reload' });
+            const nextOutbox = await freshStore.read('exportOutbox', committed.logicalId);
+            const schemaAfter = Array.from(freshStore.db.objectStoreNames).sort();
             freshStore.close();
             return {
                 committed,
-                blocked,
-                journalRowsBeforeReplay: journalBeforeReplay.length,
-                journalRowBeforeReplay: journalBeforeReplay[0] || null,
+                inspectionSchema,
                 nodeBeforeReplay,
                 linkBeforeReplay,
                 outboxBeforeReplay,
                 replayedNode,
                 replayedLink,
                 replayedOutbox,
-                journalAfterReplay: journalAfterReplay.length,
                 session,
-                cachedNode
+                cachedNode,
+                nextReceipt: { seq: nextReceipt.seq },
+                nextOutbox,
+                schemaAfter
             };
         }""",
         {"databaseName": database_name, "baseUrl": base_url},
@@ -356,44 +337,47 @@ def run_worker_termination_flow(page, database_name, base_url):
 
 
 def verify_worker_termination_flow(result):
-    assert result["journalRowsBeforeReplay"] == 1, result
-    assert result["journalRowBeforeReplay"]["kind"] == "write-set", result
-    assert result["blocked"]["type"] == "materialization-blocked", result
-    assert result["committed"]["type"] == "journal-committed", result
+    assert result["committed"]["type"] == "action-committed", result
     assert result["committed"]["strictDurabilitySupported"] is True, result
-    assert result["committed"]["pipelineHealth"]["strictDurabilityRequests"] >= 1, result
-    # The worker died after the journal commit, so the main tables still hold the pre-checkpoint metadata.
-    assert result["nodeBeforeReplay"]["title"] == "Before checkpoint", result
-    assert result["nodeBeforeReplay"]["url"] == "https://before.test/", result
-    assert result["linkBeforeReplay"]["lastPersistedTitle"] == "Before checkpoint", result
-    assert result["linkBeforeReplay"]["lastPersistedUrl"] == "https://before.test/", result
-    assert result["outboxBeforeReplay"]["revision"] == 1, result
-    # Fresh repository initialization replays the durable write set atomically.
-    assert result["replayedNode"]["title"] == "After checkpoint", result
+    assert "opJournal" not in result["inspectionSchema"], result["inspectionSchema"]
+    assert "opJournal" not in result["schemaAfter"], result["schemaAfter"]
+    # The worker died immediately after the action resolved: primary tables must already hold the committed action.
+    assert result["nodeBeforeReplay"]["title"] == "After action", result
+    assert result["nodeBeforeReplay"]["url"] == "https://after-checkpoint.test/", result
+    assert result["nodeBeforeReplay"]["revision"] == 2, result
+    assert result["linkBeforeReplay"]["lastPersistedTitle"] == "After action", result
+    assert result["linkBeforeReplay"]["lastPersistedUrl"] == "https://after-checkpoint.test/", result
+    assert result["outboxBeforeReplay"]["revision"] == 2, result
+    assert result["outboxBeforeReplay"]["dirtyContent"] is True, result
+    assert result["outboxBeforeReplay"]["dirtyPosition"] is True, result
+    assert result["outboxBeforeReplay"]["seq"] >= 1, result
+    # Fresh repository initialization observes the exact committed action state without any replay step.
+    assert result["replayedNode"]["title"] == "After action", result
     assert result["replayedNode"]["url"] == "https://after-checkpoint.test/", result
     assert result["replayedNode"]["revision"] == 2, result
-    assert result["replayedLink"]["lastPersistedTitle"] == "After checkpoint", result
+    assert result["replayedLink"]["lastPersistedTitle"] == "After action", result
     assert result["replayedLink"]["lastPersistedUrl"] == "https://after-checkpoint.test/", result
+    assert result["replayedOutbox"]["revision"] == 2, result
     assert result["replayedOutbox"]["dirtyContent"] is True, result
     assert result["replayedOutbox"]["dirtyPosition"] is True, result
-    assert result["replayedOutbox"]["revision"] == 2, result
-    assert result["journalAfterReplay"] == 0, result
     assert result["session"]["name"] == "Worker Session", result
-    assert result["cachedNode"]["title"] == "After checkpoint", result
+    assert result["cachedNode"]["title"] == "After action", result
+    # A subsequent action resumes outbox sequence allocation above the committed watermark.
+    assert result["nextReceipt"]["seq"] >= 1, result
+    assert result["nextOutbox"]["revision"] == 3, result
+    assert result["nextOutbox"]["seq"] > result["outboxBeforeReplay"]["seq"], result
+    assert result["nextOutbox"]["dirtyContent"] is True, result
 
 
 def run_large_container_flow(page, database_name):
     return page.evaluate(
         """async ({ databaseName }) => {
             const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
             const { LogicalRepository } = await import('/src/core/logical-repository.js');
             const store = new LogicalStore({ databaseName });
-            const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
             let counter = 0;
             const repo = new LogicalRepository({
                 store,
-                pipeline,
                 cacheSize: 32,
                 createUuid: () => `large-${++counter}`,
                 clock: () => 1700000020000 + counter
@@ -483,7 +467,6 @@ def run_large_container_flow(page, database_name):
             const pageResult = await repo.getContainerPage(sessionId, { afterLabel: anchorLabelBefore, limit: 25 });
             const firstItem = await repo.getFirstContainerItem(sessionId);
             const adjacent = await repo.getAdjacentInContainer(sessionId, anchorLabelBefore, 'next');
-            await repo.materializePending();
             const readAllCallsDuringOperations = readAllCalls;
             store.readAll = originalReadAll;
 
@@ -516,7 +499,6 @@ def run_large_container_flow(page, database_name):
                     < rootNodes.findIndex(node => node.logicalId === `preload-${middle + 1}`),
                 appendedIsLastBeforeMoves: lastNode ? lastNode.logicalId === appendedReceipt.value.logicalId : false
             };
-            await pipeline.close();
             store.close();
             return page;
         }""",
@@ -547,14 +529,11 @@ def run_external_import_failure_flow(page, database_name):
     return page.evaluate(
         """async ({ databaseName }) => {
             const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
             const { LogicalRepository } = await import('/src/core/logical-repository.js');
             const store = new LogicalStore({ databaseName });
-            const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
             let counter = 0;
             const repo = new LogicalRepository({
                 store,
-                pipeline,
                 createUuid: () => `extfail-${++counter}`,
                 clock: () => 1700000030000 + counter
             });
@@ -568,20 +547,19 @@ def run_external_import_failure_flow(page, database_name):
                 title: 'Old'
             });
             await tabReceipt.materialized;
-            await repo.materializePending();
             const events = [];
             repo.onDomainEvent(event => events.push(event));
             let unhandledRejections = 0;
             const onUnhandled = () => { unhandledRejections += 1; };
             window.addEventListener('unhandledrejection', onUnhandled);
             const originalRunTransaction = store.runTransaction.bind(store);
-            let failNextJournal = true;
+            let failNextDirectWrite = true;
             store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
                 const names = Array.isArray(storeNames) ? storeNames : [storeNames];
-                // Journal writes target opJournal/meta only; materialization includes nodes, so this injects a real journal transaction failure.
-                if (failNextJournal && mode === 'readwrite' && names.includes('opJournal') && !names.includes('nodes')) {
-                    failNextJournal = false;
-                    throw new Error('injected real IndexedDB journal failure');
+                // Direct action writes commit nodes + exportOutbox in one atomic readwrite transaction; inject one real failure there.
+                if (failNextDirectWrite && mode === 'readwrite' && names.includes('nodes') && names.includes('exportOutbox')) {
+                    failNextDirectWrite = false;
+                    throw new Error('injected real IndexedDB direct action failure');
                 }
                 return originalRunTransaction(storeNames, mode, scopeFn, options);
             };
@@ -597,14 +575,26 @@ def run_external_import_failure_flow(page, database_name):
             store.runTransaction = originalRunTransaction;
             const immediateNode = await repo.getNode(tabReceipt.value.logicalId);
             const storedNode = await store.read('nodes', tabReceipt.value.logicalId);
+            const storedLink = await store.read('liveLinks', 0);
+            await new Promise(resolve => setTimeout(resolve, 30));
+            const eventsAfterFailure = events.slice();
+            const eventsAfterFailureTitles = events.map(event => ({
+                type: event.type,
+                logicalId: event.logicalId,
+                durabilityState: event.durabilityState,
+                title: event.node ? event.node.title : null
+            }));
+            // Retry after the failure: the direct transaction commits and emits one committed event.
+            await repo.applyExternalTabMetadata(tabReceipt.value.logicalId, {
+                title: 'New',
+                url: 'https://new.test/'
+            });
+            const retry = true;
+            const retriedNode = await repo.getNode(tabReceipt.value.logicalId);
+            const storedTitleAfterRetry = (await store.read('nodes', tabReceipt.value.logicalId))?.title ?? null;
             await new Promise(resolve => setTimeout(resolve, 30));
             window.removeEventListener('unhandledrejection', onUnhandled);
-            const correctiveSeen = events.some(event => event.type === 'node-upsert'
-                && event.logicalId === tabReceipt.value.logicalId
-                && event.durabilityState === 'committed'
-                && event.node
-                && event.node.title === 'Old');
-            await pipeline.close();
+            const eventsAfterRetry = events.slice(eventsAfterFailure.length);
             store.close();
             return {
                 rejectionMessage,
@@ -612,7 +602,17 @@ def run_external_import_failure_flow(page, database_name):
                 immediateUrl: immediateNode ? immediateNode.url : null,
                 storedTitle: storedNode ? storedNode.title : null,
                 unhandledRejections,
-                correctiveSeen
+                eventsAfterFailureCount: eventsAfterFailure.length,
+                eventsAfterFailureTitles,
+                retryResolved: Boolean(retry),
+                retriedTitle: retriedNode ? retriedNode.title : null,
+                retriedUrl: retriedNode ? retriedNode.url : null,
+                storedTitleAfterRetry,
+                retryCommittedEventSeen: eventsAfterRetry.some(event => event.type === 'node-upsert'
+                    && event.logicalId === tabReceipt.value.logicalId
+                    && event.durabilityState === 'committed'
+                    && event.node
+                    && event.node.title === 'New')
             };
         }""",
         {"databaseName": database_name},
@@ -620,27 +620,29 @@ def run_external_import_failure_flow(page, database_name):
 
 
 def verify_external_import_failure_flow(result):
-    assert "injected real IndexedDB journal failure" in (result["rejectionMessage"] or ""), result
+    assert "injected real IndexedDB direct action failure" in (result["rejectionMessage"] or ""), result
     assert result["immediateTitle"] == "Old", result
     assert result["immediateUrl"] == "https://old.test/", result
     assert result["storedTitle"] == "Old", result
     assert result["unhandledRejections"] == 0, result
-    assert result["correctiveSeen"] is True, result
+    assert result["eventsAfterFailureCount"] == 0, result["eventsAfterFailureTitles"]
+    assert result["retryResolved"] is True, result
+    assert result["retriedTitle"] == "New", result
+    assert result["retriedUrl"] == "https://new.test/", result
+    assert result["storedTitleAfterRetry"] == "New", result
+    assert result["retryCommittedEventSeen"] is True, result
 
 
 def run_import_outbox_replacement_flow(page, database_name):
     return page.evaluate(
         """async ({ databaseName }) => {
             const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
             const { LogicalRepository } = await import('/src/core/logical-repository.js');
             const { buildSessionImportPlan } = await import('/src/core/bookmark-importer.js');
             const store = new LogicalStore({ databaseName });
-            const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
             let repoCounter = 0;
             const repo = new LogicalRepository({
                 store,
-                pipeline,
                 createUuid: () => `importflow-repo-${++repoCounter}`,
                 clock: () => 1700000040000 + repoCounter
             });
@@ -681,7 +683,6 @@ def run_import_outbox_replacement_flow(page, database_name):
                 title: 'Pending tab'
             });
             await pendingTabReceipt.materialized;
-            await repo.materializePending();
             const outboxBefore = await store.readAll('exportOutbox');
             const pendingTabId = pendingTabReceipt.value.logicalId;
             const newPlan = makePlan('new', 4);
@@ -694,7 +695,6 @@ def run_import_outbox_replacement_flow(page, database_name):
             const oldIds = new Set(oldPlan.tabNodes.map(node => node.logicalId));
             const oldNodesRemaining = targetNodes.filter(node => oldIds.has(node.logicalId)).length;
             const session = await repo.getSession(targetSessionId);
-            await pipeline.close();
             store.close();
             return {
                 outboxBeforeCount: outboxBefore.length,
@@ -729,14 +729,11 @@ def run_large_group_move_flow(page, database_name):
     return page.evaluate(
         """async ({ databaseName }) => {
             const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
             const { LogicalRepository } = await import('/src/core/logical-repository.js');
             const store = new LogicalStore({ databaseName });
-            const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
             let counter = 0;
             const repo = new LogicalRepository({
                 store,
-                pipeline,
                 createUuid: () => `moveflow-${++counter}`,
                 clock: () => 1700000050000 + counter
             });
@@ -791,34 +788,58 @@ def run_large_group_move_flow(page, database_name):
             });
             await repo.reloadCacheFromStore();
 
+            // Record every real readwrite transaction submitted during the move to prove the whole graph commits once.
             const originalRunTransaction = store.runTransaction.bind(store);
-            let blockMaterialization = false;
-            let releaseBlock;
-            let resolveBlocked;
-            const gate = new Promise(resolve => { releaseBlock = resolve; });
-            const blockedPromise = new Promise(resolve => { resolveBlocked = resolve; });
+            let recording = true;
+            const moveTransactions = [];
             store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
                 const names = Array.isArray(storeNames) ? storeNames : [storeNames];
-                // Materialization folds the chunk write sets into one transaction touching nodes, opJournal and meta; pause there to inspect the committed opJournal rows.
-                if (blockMaterialization && mode === 'readwrite' && names.includes('nodes') && names.includes('opJournal') && names.includes('meta')) {
-                    blockMaterialization = false;
-                    resolveBlocked();
-                    await gate;
+                if (!recording || mode !== 'readwrite') return originalRunTransaction(storeNames, mode, scopeFn, options);
+                const entry = {
+                    names: [...names],
+                    durability: options?.durability ?? 'default',
+                    committed: false,
+                    putsByStore: {},
+                    deletesByStore: {}
+                };
+                const wrappedScope = tx => {
+                    const counted = {
+                        raw: tx.raw,
+                        get: (storeName, key) => tx.get(storeName, key),
+                        getAll: (storeName, query) => tx.getAll(storeName, query),
+                        getByIndex: (storeName, indexName, key) => tx.getByIndex(storeName, indexName, key),
+                        getAllByIndex: (storeName, indexName, key) => tx.getAllByIndex(storeName, indexName, key),
+                        put(storeName, value) {
+                            entry.putsByStore[storeName] = (entry.putsByStore[storeName] || 0) + 1;
+                            return tx.put(storeName, value);
+                        },
+                        add(storeName, value) {
+                            entry.putsByStore[storeName] = (entry.putsByStore[storeName] || 0) + 1;
+                            return tx.add(storeName, value);
+                        },
+                        delete(storeName, key) {
+                            entry.deletesByStore[storeName] = (entry.deletesByStore[storeName] || 0) + 1;
+                            return tx.delete(storeName, key);
+                        },
+                        clear(storeName) {
+                            entry.clears = (entry.clears || []).concat(storeName);
+                            return tx.clear(storeName);
+                        }
+                    };
+                    return scopeFn(counted);
+                };
+                try {
+                    const result = await originalRunTransaction(storeNames, mode, wrappedScope, options);
+                    entry.committed = true;
+                    return result;
+                } finally {
+                    moveTransactions.push(entry);
                 }
-                return originalRunTransaction(storeNames, mode, scopeFn, options);
             };
-            blockMaterialization = true;
-            const movePromise = repo.moveNodes([groupId], sessionTwoId, { endOfContainer: true });
-            await blockedPromise;
-            const journalRows = await store.readAll('opJournal');
-            const journalWritesLengths = journalRows.map(row => row.writes.length);
-            const maxJournalWrites = journalWritesLengths.length > 0 ? Math.max(...journalWritesLengths) : 0;
-            const firstRowHasGroupMove = journalRows.length > 0
-                && journalRows[0].writes.some(write => write.store === 'nodes' && write.key === groupId);
-            releaseBlock();
-            store.runTransaction = originalRunTransaction;
-            const moveReceipt = await movePromise;
+            const moveReceipt = await repo.moveNodes([groupId], sessionTwoId, { endOfContainer: true });
             await moveReceipt.materialized;
+            recording = false;
+            store.runTransaction = originalRunTransaction;
 
             const storedNodes = await store.readAll('nodes');
             const childNodes = storedNodes.filter(node => node.containerId === groupId);
@@ -829,13 +850,12 @@ def run_large_group_move_flow(page, database_name):
             const groupNode = storedNodes.find(node => node.logicalId === groupId) || null;
             const sessionOne = await repo.getSession(sessionOneId);
             const sessionTwo = await repo.getSession(sessionTwoId);
-            await pipeline.close();
+            const schema = Array.from(store.db.objectStoreNames).sort();
             store.close();
             return {
-                journalRowCount: journalRows.length,
-                journalWritesLengths,
-                maxJournalWrites,
-                firstRowHasGroupMove,
+                moveTransactionCount: moveTransactions.length,
+                moveTransactions,
+                schema,
                 childCount,
                 childNodesSeen: childNodes.length,
                 allChildrenMoved,
@@ -854,9 +874,13 @@ def run_large_group_move_flow(page, database_name):
 
 
 def verify_large_group_move_flow(result):
-    assert result["journalRowCount"] >= 2, result
-    assert result["maxJournalWrites"] <= 100, result
-    assert result["firstRowHasGroupMove"] is True, result
+    assert result["moveTransactionCount"] == 1, result["moveTransactions"]
+    transaction = result["moveTransactions"][0]
+    assert transaction["committed"] is True, transaction
+    assert transaction["durability"] == "strict", transaction
+    assert "nodes" in transaction["names"] and "sessions" in transaction["names"] and "exportOutbox" in transaction["names"], transaction
+    assert "opJournal" not in result["schema"], result["schema"]
+    assert transaction["putsByStore"].get("nodes", 0) >= 2 * (result["childCount"] + 1), transaction["putsByStore"]
     assert result["childNodesSeen"] == 150, result
     assert result["allChildrenMoved"] is True, result
     assert result["childOutboxRowCount"] == 0, result
@@ -958,7 +982,7 @@ def main():
                 verify_external_import_failure_flow(external_failure_result)
                 new_page_errors = [entry for entry in page_logs[log_start:] if entry.get("type") == "pageerror"]
                 assert not new_page_errors, f"Unexpected pageerror during external import failure recovery: {new_page_errors}"
-                evidence["flows"]["externalImportJournalFailureRecovery"] = {
+                evidence["flows"]["externalImportFailureRollback"] = {
                     "durationMs": round((time.monotonic() - flow_started) * 1000, 2),
                     "result": external_failure_result,
                 }
@@ -1008,7 +1032,7 @@ def main():
     evidence["durationMs"] = round((time.monotonic() - started) * 1000, 2)
     evidence["status"] = "passed"
     artifact_path = write_evidence(artifacts_dir, evidence)
-    print("PASS: real Chromium LogicalRepository concurrent labels, strict journal worker termination replay, large-container bounded queries, external-import failure recovery, import outbox replacement, and chunked large group move")
+    print("PASS: real Chromium LogicalRepository concurrent labels, action-time worker termination recovery, large-container bounded queries, failed direct write rollback/retry, import outbox replacement, and atomic large group move")
     print(f"Evidence: {artifact_path}")
     print(f"Profile: {profile_dir} (cleaned={profile_cleaned}, kept={args.keep_profile})")
 

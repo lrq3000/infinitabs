@@ -777,7 +777,6 @@ test('DELETE_LOGICAL_TAB captures MRU recovery snapshot before repository.delete
     assert.equal(events[2].kind, 'durable');
     assert.equal(durableSettledBeforeDelete, true);
     assert.ok(chrome.removedTabIds.includes(native.id));
-    await runtime.repository.materializePending();
     assert.equal(await runtime.repository.getNode(logicalId), null);
     assert.equal(sumBookmarkCalls(chrome), 0);
 });
@@ -2071,19 +2070,18 @@ test('RESOLVE_BOOKMARK_CONFLICT folder/group conflict keeps surviving child logi
     assert.equal(captures, 0);
 });
 
-test('RESOLVE_BOOKMARK_CONFLICT warns when pre-capture materializePending fails and continues resolution', async () => {
+test('RESOLVE_BOOKMARK_CONFLICT session-folder delete-logical uses action-time committed live links without catch-up', async () => {
     const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { enabled: false } } });
-    const { runtime, logs } = createRuntime({ chrome });
+    const { runtime } = createRuntime({ chrome });
     await runtime.init({ isInstallation: true });
     runtime.liveSync.stop();
-    const sessionReceipt = await runtime.repository.createSession({ name: 'Warn Materialize' });
-    await sessionReceipt.materialized;
+    assert.equal(typeof runtime.repository.materializePending, 'undefined', 'repository exposes no deferred materialization barrier');
+    const sessionReceipt = await runtime.repository.createSession({ name: 'Committed Delete' });
     const sessionId = sessionReceipt.value.sessionId;
-    const tab = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: 'https://warn.test/', title: 'Warn Tab' });
-    await tab.materialized;
+    const tab = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: 'https://committed-delete.test/', title: 'Committed Tab' });
     chrome.addWindow({ id: 1 });
     chrome.addTab({ id: 931, windowId: 1, url: tab.value.url, title: tab.value.title, active: true });
-    const link = await runtime.repository.attachLive({
+    await runtime.repository.attachLive({
         nativeTabId: 931,
         windowId: 1,
         nativeGroupId: -1,
@@ -2091,38 +2089,26 @@ test('RESOLVE_BOOKMARK_CONFLICT warns when pre-capture materializePending fails 
         lastKnownUrl: tab.value.url,
         lastKnownTitle: tab.value.title
     }, tab.value.logicalId);
-    await link.materialized;
     await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false, scheduleShadow: false });
     await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
         tx.put('shadowConflicts', {
-            conflictId: 'session-warn',
+            conflictId: 'session-committed',
             type: 'session-folder',
             logicalId: sessionId,
-            bookmarkId: 'bm-warn',
+            bookmarkId: 'bm-committed',
             status: 'pending',
             createdAt: 1
         });
     });
     let captures = 0;
     runtime.mru.captureLogicalDeletion = async () => { captures += 1; };
-    const originalMaterialize = runtime.repository.materializePending.bind(runtime.repository);
-    let materializeCalls = 0;
-    runtime.repository.materializePending = async (...args) => {
-        materializeCalls += 1;
-        if (materializeCalls === 1) throw new Error('capture materialize boom');
-        return originalMaterialize(...args);
-    };
     const response = await runtime.handleMessage({
         type: 'RESOLVE_BOOKMARK_CONFLICT',
-        conflictId: 'session-warn',
+        conflictId: 'session-committed',
         choice: 'delete-logical',
         confirmed: true
     });
     assert.equal(response.ok, true);
-    assert.ok(materializeCalls >= 2, 'coordinator retries materialization after capture warning');
-    assert.ok(logs.some(([level, message, error]) => level === 'warn'
-        && /materialize/i.test(String(message))
-        && error?.message === 'capture materialize boom'));
     assert.equal(captures, 1);
     assert.ok(chrome.removedTabIds.includes(931));
     assert.equal(await runtime.repository.getSession(sessionId), null);

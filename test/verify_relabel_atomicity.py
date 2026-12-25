@@ -1,14 +1,13 @@
-"""Real Chromium verification for atomic multi-chunk relabel materialization and crash replay.
+"""Real Chromium verification for atomic direct relabel writes and worker crash recovery.
 
 The script serves the working tree over loopback HTTP, opens isolated IndexedDB database names in a disposable
-persistent Chromium profile under %TEMP%\\opencode, and imports the production LogicalStore, MutationPipeline,
-and LogicalRepository modules directly. It proves with the real byContainerLabel unique index that:
+persistent Chromium profile under %TEMP%\\opencode, and imports the production LogicalStore and LogicalRepository
+modules directly. It proves with the real byContainerLabel unique index that:
 
-1. A multi-chunk relabel plan (122 shifted nodes across 2 repository chunks) with pipeline maxBatchSize=1 and
-   strictByDefault journals and materializes in exactly one transaction each without a ConstraintError.
-2. A worker killed after the grouped strict journal commit but before materialization leaves grouped journal
-   rows that a fresh pipeline (maxBatchSize=1) replays in one atomic transaction with exact order, revisions,
-   outbox state, and drained journal.
+1. A multi-node relabel write set commits all changed nodes, session counters and the new outbox row in exactly one
+   strict direct transaction without a ConstraintError or churn of existing seeded outbox rows.
+2. A worker terminated immediately after the action resolves leaves the complete relabel already committed; a fresh
+   repository instance reloads exact order, revisions and outbox state without any replay writes.
 """
 
 import argparse
@@ -147,7 +146,6 @@ export function summarizeFastFixture(nodes, outboxRows, journalRows) {
 
 WORKER_SCRIPT = r"""
 import { LogicalStore } from '/src/core/logical-store.js';
-import { MutationPipeline } from '/src/core/mutation-pipeline.js';
 import { LogicalRepository } from '/src/core/logical-repository.js';
 import * as fixture from '/verify-relabel-atomicity-fixture.js';
 
@@ -156,28 +154,13 @@ import * as fixture from '/verify-relabel-atomicity-fixture.js';
     const store = new LogicalStore({ databaseName });
     await store.open();
     await fixture.seedFastFixture(store);
-    const pipeline = new MutationPipeline({ store, maxBatchSize: 1, strictByDefault: true });
     const repo = new LogicalRepository({
         store,
-        pipeline,
         createUuid: () => fixture.FAST_NEW_ID,
         clock: () => 9000
     });
     await repo.init();
-
-    const originalRunTransaction = store.runTransaction.bind(store);
-    let blocked = false;
-    store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
-        const names = Array.isArray(storeNames) ? storeNames : [storeNames];
-        // Materialization folds node writes with journal deletion and meta watermark; the strict journal transaction only touches opJournal/meta.
-        if (!blocked && mode === 'readwrite' && names.includes('nodes') && names.includes('opJournal')) {
-            blocked = true;
-            postMessage({ type: 'materialization-blocked' });
-            await new Promise(() => {});
-        }
-        return originalRunTransaction(storeNames, mode, scopeFn, options);
-    };
-    const createPromise = repo.createTab({
+    const receipt = await repo.createTab({
         sessionId: fixture.FAST_SESSION_ID,
         containerId: fixture.FAST_SESSION_ID,
         url: 'https://fast-new.test/',
@@ -185,10 +168,10 @@ import * as fixture from '/verify-relabel-atomicity-fixture.js';
         anchorLogicalId: fixture.fastNode(fixture.FAST_ANCHOR_INDEX).logicalId,
         relation: 'after'
     });
-    createPromise.then(
-        receipt => postMessage({ type: 'create-resolved', seq: receipt.seq }),
-        error => postMessage({ type: 'error', message: String((error && error.stack) || error) })
-    );
+    // The action promise resolves only after the complete direct transaction committed.
+    postMessage({ type: 'action-committed', seq: receipt.seq, logicalId: receipt.value.logicalId });
+    // Stay alive after the action commit; parent terminates this worker immediately.
+    await new Promise(() => {});
 })().catch(error => {
     postMessage({ type: 'error', message: String((error && error.stack) || error) });
 });
@@ -268,16 +251,13 @@ def run_relabel_atomicity_flow(page, database_name):
     return page.evaluate(
         """async ({ databaseName }) => {
             const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
             const { LogicalRepository } = await import('/src/core/logical-repository.js');
             const fixture = await import('/verify-relabel-atomicity-fixture.js');
             const store = new LogicalStore({ databaseName });
             await store.open();
             await fixture.seedFastFixture(store);
-            const pipeline = new MutationPipeline({ store, maxBatchSize: 1, strictByDefault: true });
             const repo = new LogicalRepository({
                 store,
-                pipeline,
                 createUuid: () => fixture.FAST_NEW_ID,
                 clock: () => 5000
             });
@@ -287,23 +267,61 @@ def run_relabel_atomicity_flow(page, database_name):
             const originalRunTransaction = store.runTransaction.bind(store);
             store.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
                 const names = Array.isArray(storeNames) ? storeNames : [storeNames];
-                let committed = false;
+                const entry = {
+                    names: [...names],
+                    mode,
+                    committed: false,
+                    durability: options?.durability ?? 'default',
+                    putsByStore: {},
+                    deletesByStore: {}
+                };
+                if (mode !== 'readwrite') {
+                    try {
+                        const result = await originalRunTransaction(storeNames, mode, scopeFn, options);
+                        entry.committed = true;
+                        return result;
+                    } finally {
+                        txLog.push(entry);
+                    }
+                }
+                const wrappedScope = tx => {
+                    const counted = {
+                        raw: tx.raw,
+                        get: (storeName, key) => tx.get(storeName, key),
+                        getAll: (storeName, query) => tx.getAll(storeName, query),
+                        getByIndex: (storeName, indexName, key) => tx.getByIndex(storeName, indexName, key),
+                        getAllByIndex: (storeName, indexName, key) => tx.getAllByIndex(storeName, indexName, key),
+                        put(storeName, value) {
+                            entry.putsByStore[storeName] = (entry.putsByStore[storeName] || 0) + 1;
+                            return tx.put(storeName, value);
+                        },
+                        add(storeName, value) {
+                            entry.putsByStore[storeName] = (entry.putsByStore[storeName] || 0) + 1;
+                            return tx.add(storeName, value);
+                        },
+                        delete(storeName, key) {
+                            entry.deletesByStore[storeName] = (entry.deletesByStore[storeName] || 0) + 1;
+                            return tx.delete(storeName, key);
+                        },
+                        clear(storeName) {
+                            entry.clears = (entry.clears || []).concat(storeName);
+                            return tx.clear(storeName);
+                        }
+                    };
+                    return scopeFn(counted);
+                };
                 try {
-                    const result = await originalRunTransaction(storeNames, mode, scopeFn, options);
-                    committed = true;
+                    const result = await originalRunTransaction(storeNames, mode, wrappedScope, options);
+                    entry.committed = true;
                     return result;
                 } finally {
-                    txLog.push({
-                        names: [...names],
-                        mode,
-                        committed,
-                        durability: options.durability ?? 'default'
-                    });
+                    txLog.push(entry);
                 }
             };
 
             let errorMessage = null;
             let receiptSeq = null;
+            let receiptRevision = null;
             try {
                 const receipt = await repo.createTab({
                     sessionId: fixture.FAST_SESSION_ID,
@@ -314,33 +332,27 @@ def run_relabel_atomicity_flow(page, database_name):
                     relation: 'after'
                 });
                 receiptSeq = receipt.seq;
+                receiptRevision = receipt.value.revision;
                 await receipt.materialized;
             } catch (error) {
                 errorMessage = String((error && error.stack) || error);
             }
             const nodes = await store.readAll('nodes');
             const outboxRows = await store.readAll('exportOutbox');
-            const journalRows = await store.readAll('opJournal');
             const session = await repo.getSession(fixture.FAST_SESSION_ID);
-            const summary = fixture.summarizeFastFixture(nodes, outboxRows, journalRows);
-            const journalTransactions = txLog.filter(entry => entry.mode === 'readwrite'
-                && entry.names.includes('opJournal') && !entry.names.includes('nodes'));
-            const materializationTransactions = txLog.filter(entry => entry.mode === 'readwrite'
-                && entry.names.includes('nodes') && entry.names.includes('opJournal'));
+            const summary = fixture.summarizeFastFixture(nodes, outboxRows, []);
+            const directWriteTransactions = txLog.filter(entry => entry.mode === 'readwrite');
             const result = {
                 errorMessage,
                 receiptSeq,
+                receiptRevision,
                 strictDurabilitySupported: store.strictDurabilitySupported,
-                journalTransactionCount: journalTransactions.length,
-                journalTransactions,
-                materializationTransactionCount: materializationTransactions.length,
-                materializationTransactionsCommitted: materializationTransactions.length > 0
-                    && materializationTransactions.every(entry => entry.committed),
+                schema: Array.from(store.db.objectStoreNames).sort(),
+                directWriteTransactions,
                 sessionRootItemCount: session ? session.rootItemCount : null,
                 sessionLogicalTabCount: session ? session.logicalTabCount : null,
                 ...summary
             };
-            await pipeline.close();
             store.close();
             return result;
         }""",
@@ -351,11 +363,17 @@ def run_relabel_atomicity_flow(page, database_name):
 def verify_relabel_atomicity_flow(result):
     assert result["errorMessage"] is None, result
     assert result["receiptSeq"] == 1, result
-    assert result["journalTransactionCount"] == 1, result
-    assert result["journalTransactions"][0]["committed"] is True, result
-    assert result["journalTransactions"][0]["durability"] == "strict", result
-    assert result["materializationTransactionCount"] == 1, result
-    assert result["materializationTransactionsCommitted"] is True, result
+    assert result["receiptRevision"] == 1, result
+    assert "opJournal" not in result["schema"], result["schema"]
+    assert len(result["directWriteTransactions"]) == 1, result["directWriteTransactions"]
+    transaction = result["directWriteTransactions"][0]
+    assert transaction["committed"] is True, transaction
+    assert transaction["durability"] == "strict", transaction
+    assert "nodes" in transaction["names"] and "sessions" in transaction["names"] and "exportOutbox" in transaction["names"], transaction
+    puts = transaction["putsByStore"]
+    assert puts.get("nodes", 0) >= 200 and puts.get("nodes", 0) <= 600, puts
+    assert puts.get("exportOutbox", 0) == 1, puts
+    assert puts.get("sessions", 0) == 1, puts
     assert result["orderedIds"] == result["expectedIds"], result
     assert result["orderedCount"] == 701, result
     assert result["labelsPositiveSafe"] is True, result
@@ -382,7 +400,6 @@ def run_worker_crash_replay_flow(page, database_name, base_url):
     return page.evaluate(
         """async ({ databaseName, baseUrl }) => {
             const { LogicalStore } = await import('/src/core/logical-store.js');
-            const { MutationPipeline } = await import('/src/core/mutation-pipeline.js');
             const { LogicalRepository } = await import('/src/core/logical-repository.js');
             const fixture = await import('/verify-relabel-atomicity-fixture.js');
             const worker = new Worker(`${baseUrl}/verify-relabel-atomicity-worker.js?db=${encodeURIComponent(databaseName)}`, { type: 'module' });
@@ -396,10 +413,10 @@ def run_worker_crash_replay_flow(page, database_name, base_url):
                 errorMessage = `worker error: ${event.message || 'unknown'}`;
             };
             const started = Date.now();
-            while (!messages.some(message => message.type === 'materialization-blocked')
+            while (!messages.some(message => message.type === 'action-committed')
                 && errorMessage === null) {
                 if (Date.now() - started > 15000) {
-                    throw new Error(`Timed out waiting for worker materialization block: ${JSON.stringify(messages)} ${errorMessage || ''}`);
+                    throw new Error(`Timed out waiting for worker action commit: ${JSON.stringify(messages)} ${errorMessage || ''}`);
                 }
                 await new Promise(resolve => setTimeout(resolve, 10));
             }
@@ -407,13 +424,14 @@ def run_worker_crash_replay_flow(page, database_name, base_url):
             const anchorId = fixture.fastNode(fixture.FAST_ANCHOR_INDEX).logicalId;
             const inspectStore = new LogicalStore({ databaseName });
             await inspectStore.open();
-            const journalRowsBeforeKill = await inspectStore.readAll('opJournal');
-            const anchorBeforeKill = await inspectStore.read('nodes', anchorId);
-            const newBeforeKill = await inspectStore.read('nodes', fixture.FAST_NEW_ID);
-            const nodesBeforeKill = await inspectStore.readAll('nodes');
+            const schemaBeforeKill = Array.from(inspectStore.db.objectStoreNames).sort();
+            const anchorAfterCommit = await inspectStore.read('nodes', anchorId);
+            const newAfterCommit = await inspectStore.read('nodes', fixture.FAST_NEW_ID);
+            const nodesAfterCommit = await inspectStore.readAll('nodes');
+            const outboxAfterCommit = await inspectStore.readAll('exportOutbox');
             inspectStore.close();
 
-            // Simulate a killed worker after the durable grouped journal commit but before materialization commits.
+            // Kill the worker immediately after the action resolved; primary records must already be fully committed.
             worker.terminate();
             await new Promise(resolve => setTimeout(resolve, 100));
 
@@ -423,45 +441,40 @@ def run_worker_crash_replay_flow(page, database_name, base_url):
             const originalRunTransaction = freshStore.runTransaction.bind(freshStore);
             freshStore.runTransaction = async (storeNames, mode, scopeFn, options = {}) => {
                 const names = Array.isArray(storeNames) ? storeNames : [storeNames];
-                let committed = false;
                 try {
                     const result = await originalRunTransaction(storeNames, mode, scopeFn, options);
-                    committed = true;
+                    txLog.push({ names: [...names], mode, committed: true });
                     return result;
-                } finally {
-                    txLog.push({ names: [...names], mode, committed });
+                } catch (error) {
+                    txLog.push({ names: [...names], mode, committed: false });
+                    throw error;
                 }
             };
-            const freshPipeline = new MutationPipeline({ store: freshStore, maxBatchSize: 1 });
-            await freshPipeline.init();
             const freshRepo = new LogicalRepository({
                 store: freshStore,
-                pipeline: freshPipeline,
                 createUuid: () => 'unused-replay-id',
                 clock: () => 123
             });
             await freshRepo.init();
-            const nodesAfter = await freshStore.readAll('nodes');
-            const outboxAfter = await freshStore.readAll('exportOutbox');
-            const journalAfter = await freshStore.readAll('opJournal');
+            const nodesAfterReopen = await freshStore.readAll('nodes');
+            const outboxAfterReopen = await freshStore.readAll('exportOutbox');
+            const schemaAfterReopen = Array.from(freshStore.db.objectStoreNames).sort();
             const session = await freshRepo.getSession(fixture.FAST_SESSION_ID);
-            const summary = fixture.summarizeFastFixture(nodesAfter, outboxAfter, journalAfter);
-            const replayMaterializationTransactions = txLog.filter(entry => entry.mode === 'readwrite'
-                && entry.names.includes('nodes') && entry.names.includes('opJournal'));
+            const summary = fixture.summarizeFastFixture(nodesAfterReopen, outboxAfterReopen, []);
+            const committedSummary = fixture.summarizeFastFixture(nodesAfterCommit, outboxAfterCommit, []);
             const result = {
                 messages,
-                journalRowsBeforeKill,
-                anchorBeforeKill,
-                newBeforeKill,
-                nodesBeforeKillCount: nodesBeforeKill.length,
-                replayMaterializationTransactionCount: replayMaterializationTransactions.length,
-                replayMaterializationTransactionsCommitted: replayMaterializationTransactions.length > 0
-                    && replayMaterializationTransactions.every(entry => entry.committed),
+                schemaBeforeKill,
+                schemaAfterReopen,
+                anchorAfterCommit,
+                newAfterCommit,
+                nodesAfterCommitCount: nodesAfterCommit.length,
+                committedSummary,
+                freshWriteTransactionCount: txLog.filter(entry => entry.mode === 'readwrite').length,
                 sessionRootItemCount: session ? session.rootItemCount : null,
                 sessionLogicalTabCount: session ? session.logicalTabCount : null,
                 ...summary
             };
-            await freshPipeline.close();
             freshStore.close();
             return result;
         }""",
@@ -471,23 +484,21 @@ def run_worker_crash_replay_flow(page, database_name, base_url):
 
 def verify_worker_crash_replay_flow(result):
     message_types = [message.get("type") for message in result["messages"]]
-    assert "materialization-blocked" in message_types, message_types
+    assert "action-committed" in message_types, message_types
     assert "error" not in message_types, result["messages"]
-    journal_rows = result["journalRowsBeforeKill"]
-    assert len(journal_rows) == 2, result
-    assert [row["seq"] for row in journal_rows] == [1, 2], result
-    group_ids = [row.get("batchGroup") for row in journal_rows]
-    assert all(isinstance(group_id, str) and group_id for group_id in group_ids), result
-    assert group_ids[0] == group_ids[1], result
-    for row in journal_rows:
-        assert row["kind"] == "write-set", result
-        assert len(row["writes"]) <= 100, result
-    assert result["nodesBeforeKillCount"] == 700, result
-    assert result["anchorBeforeKill"]["label"] == 301, result
-    assert result["anchorBeforeKill"]["revision"] == 7, result
-    assert result["newBeforeKill"] is None, result
-    assert result["replayMaterializationTransactionCount"] == 1, result
-    assert result["replayMaterializationTransactionsCommitted"] is True, result
+    assert "opJournal" not in result["schemaBeforeKill"], result["schemaBeforeKill"]
+    assert "opJournal" not in result["schemaAfterReopen"], result["schemaAfterReopen"]
+    assert result["nodesAfterCommitCount"] == 701, result
+    committed = result["committedSummary"]
+    assert committed["orderedIds"] == committed["expectedIds"], committed
+    assert committed["labelsPositiveSafe"] is True, committed
+    assert committed["labelsUnique"] is True, committed
+    assert committed["labelsStrictlyIncreasing"] is True, committed
+    assert committed["existingRevisionsPreserved"] is True, committed
+    assert committed["newNode"] is not None and committed["newNode"]["revision"] == 1, committed
+    assert committed["seededOutboxRowsUnchanged"] is True, committed
+    assert committed["outboxRowCount"] == committed["seededOutboxCount"] + 1, committed
+    assert result["freshWriteTransactionCount"] == 0, "fresh repository init must read committed state without replay writes"
     assert result["orderedIds"] == result["expectedIds"], result
     assert result["orderedCount"] == 701, result
     assert result["labelsPositiveSafe"] is True, result
@@ -601,7 +612,7 @@ def main():
     evidence["durationMs"] = round((time.monotonic() - started) * 1000, 2)
     evidence["status"] = "passed"
     artifact_path = write_evidence(artifacts_dir, evidence)
-    print("PASS: real Chromium IndexedDB unique-index atomic multi-chunk relabel and worker crash grouped replay")
+    print("PASS: real Chromium IndexedDB unique-index atomic direct relabel and worker crash recovery")
     print(f"Evidence: {artifact_path}")
     print(f"Profile: {profile_dir} (cleaned={profile_cleaned}, kept={args.keep_profile})")
 
