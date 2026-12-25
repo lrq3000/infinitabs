@@ -1,8 +1,9 @@
 {
-  "schemaVersion": 1,
-  "title": "InfiniTabs logical IndexedDB core operation-count benchmark evidence (in-memory driver; real Chromium fault-injection evidence is separate)",
-  "generatedAt": "2026-12-23T22:50:55.458Z",
-  "repositoryVersion": "0.7.3",
+  "schemaVersion": 2,
+  "title": "InfiniTabs logical IndexedDB core operation-count benchmark evidence (in-memory driver; direct write-through architecture)",
+  "generatedAt": "2026-12-25T04:20:00Z",
+  "repositoryVersion": "0.27.1",
+  "functionalCommit": "fd4eba15b62a4a327593a04600457b8dd55baa45",
   "environment": {
     "nodeVersion": "v24.22.2",
     "platform": "win32",
@@ -10,7 +11,7 @@
     "cpusModel": "12th Gen Intel(R) Core(TM) i7-12700H",
     "cpuCount": 20,
     "totalMemBytes": 68388900864,
-    "freeMemBytes": 34633351168,
+    "freeMemBytes": 35725197312,
     "resourceUsageUnitNote": "KiB (1024-byte units) on this Windows Node v24.22.2 host; verified empirically with a 20 x 10 MiB Buffer.alloc probe (maxRSS increased by ~194,724 KiB, not bytes)",
     "resourceUsageUnitCalibration": {
       "method": "On this host, allocate 20 x 10 MiB Buffers and compare process.resourceUsage().maxRSS delta; observed delta ~194,724 KiB, matching KiB rather than bytes.",
@@ -18,970 +19,886 @@
     }
   },
   "methodology": {
-    "driver": "Test-only ScalableMemoryDriver (test/helpers/benchmark-store-probe.mjs) mirroring LogicalStore schema/key/index/transaction semantics, wrapped by CountingStoreProbe; real src/core LogicalRepository and MutationPipeline production modules are imported unmodified.",
-    "counters": {
-      "counters": "CountingStoreProbe wraps a test-only ScalableMemoryDriver with real LogicalStore schema/key semantics and records read/write/query/transaction counts. See test/helpers/benchmark-store-probe.mjs for each counter definition.",
-      "twoPhaseNodeWrites": "MutationPipeline materialization writes each changed node twice per batch: a temporary unique negative label then the final positive label. Raw domainWrites.nodesPuts counts both; domainWrites.nodesFinalPositiveLabelPuts counts final changed-node writes.",
-      "cursorProxy": "queryContainerPage itemsReturned counts returned page records. The production LogicalStore cursor visits at most limit+1 rows per non-empty page (one lookahead), so this is a lower-bound proxy, not an exact real-IDB cursor-row count.",
-      "relabelQueries": "The relabelMaintenance scenario uses a dedicated fixture container seeded with multiple anchors (seed count = floor(operations/25), min 2) and round-robin midpoint insertions, keeping each relabel block inside the repository bounded RELABEL_BLOCK working set. Its expanded page probes (up to the hardcoded 1000 cap) are reported as queriesExceeding200ItemCap observations and are NOT asserted as ordinary full-container scans. A single fixed anchor can eventually force a whole-container relabel whose node writes exceed one pipeline batch; that pre-existing chunking edge is documented in the report, not hidden by this scenario.",
-      "timing": "All duration fields are informational only; no wall-clock threshold is an invariant.",
-      "memory": "In-memory driver benchmark; peak RSS includes seeded fixture data and does not include Chromium/OS file cache or IndexedDB B-tree disk overhead.",
-      "bookmarkApis": "Shadow export is not wired in this benchmark (disabled-shadow condition). A BookmarkApiCallCounter wrapping a throwing stub API remains at zero calls."
-    },
-    "memoryUnitVerification": "On this Windows Node v24.22.2 host, process.resourceUsage().maxRSS is reported in KiB (1024-byte units), verified empirically by allocating 20 x 10 MiB Buffers: raw maxRSS moved from 57,244 to 251,968 (delta 194,724 KiB ~= 190.2 MiB), not bytes. process.memoryUsage().rss/heapUsed are bytes. maxRSS is process-lifetime peak RSS; peakSampledRssBytes is the max process.memoryUsage().rss sampled after fixture seeding and after each scenario.",
-    "wallClock": "All durationMs values are informational only and are never invariant thresholds.",
-    "ciPolicy": "CI runs only N=20,000 and N=80,000 with operations=1500 via node --test test/core/large-scale-benchmark.test.mjs (observed ~1.7s). The N=1,000,000 operation=10000 run is a manual bounded-heap run and is not part of CI.",
-    "fifoBatch": "Journal group-commit batch size is 64. materializationTransactions == ceil(operations/64), and maxJournalRowsPerTransaction == 64.",
-    "relabelPattern": "Relabel scenario seeds max(2, floor(operations/25)) anchors and performs round-robin midpoint insertions (25 per anchor) so relabel blocks stay within RELABEL_BLOCK working-set bounds. A concentrated single-anchor stress variant reaches a whole-container relabel after ~9,727 inserts and produces >6,400 node writes across more than one pipeline batch; that pre-existing repository chunking edge triggers ConstraintError and is documented as a limitation, not exercised by the CI/manual matrix here."
-  },
-  "ratioSummary": {
-    "nAndOperations": {
-      "ci20000": {
-        "n": 20000,
-        "operations": 1500
-      },
-      "ci80000": {
-        "n": 80000,
-        "operations": 1500
-      },
-      "manual1m": {
-        "n": 1000000,
-        "operations": 10000
-      }
-    },
-    "metadataAverageItemsReadOrVisitedPerOp": {
-      "n20000": 0.9993333333333333,
-      "n80000": 1,
-      "n1m": 1,
-      "growth80000_over_20000": 1.0007,
-      "growth1m_over_80000": 1,
-      "growth1m_over_20000": 1.0007
-    },
-    "metadataAverageStoreCallsPerOp": {
-      "n20000": 4.999333333333333,
-      "n80000": 5,
-      "n1m": 5,
-      "growth80000_over_20000": 1.0001,
-      "growth1m_over_20000": 1.0001
-    },
-    "ordinaryQueryItemsPerOp": {
-      "create": {
-        "n20000": 2,
-        "n80000": 2,
-        "n1m": 2
-      },
-      "move": {
-        "n20000": 4,
-        "n80000": 4,
-        "n1m": 4
-      },
-      "combined": {
-        "n20000": 3,
-        "n80000": 3,
-        "n1m": 3
-      },
-      "maxQueryLimit": {
-        "n20000": 2,
-        "n80000": 2,
-        "n1m": 2
-      },
-      "fullContainerScans": {
-        "n20000": 0,
-        "n80000": 0,
-        "n1m": 0
-      }
-    },
-    "journalGroupCommit": {
-      "operations": {
-        "n20000": 1500,
-        "n80000": 1500,
-        "n1m": 10000
-      },
-      "journalTransactions": {
-        "n20000": 24,
-        "n80000": 24,
-        "n1m": 157
-      },
-      "journalTransactionsPerOperation": {
-        "n20000": 0.016,
-        "n80000": 0.016,
-        "n1m": 0.0157
-      },
-      "maxJournalRowsPerTransaction": {
-        "n20000": 64,
-        "n80000": 64,
-        "n1m": 64
-      },
-      "amortizationFactorAtBatch64": 64
-    },
-    "outboxCoalescing": {
-      "distinctLogicalTabs": {
-        "n20000": 20,
-        "n80000": 20,
-        "n1m": 20
-      },
-      "outboxRowsPersisted": {
-        "n20000": 20,
-        "n80000": 20,
-        "n1m": 20
-      },
-      "outboxUpsertsIssued": {
-        "n20000": 480,
-        "n80000": 480,
-        "n1m": 3136
-      },
-      "outboxUpsertsPerOperation": {
-        "n20000": 0.32,
-        "n80000": 0.32,
-        "n1m": 0.3136
-      },
-      "duplicateOutboxKeyTransactions": {
-        "n20000": 0,
-        "n80000": 0,
-        "n1m": 0
-      }
-    }
+    "counters": "CountingStoreProbe wraps a test-only ScalableMemoryDriver with real LogicalStore schema/key semantics and records read/write/query/transaction counts. See test/helpers/benchmark-store-probe.mjs for each counter definition.",
+    "twoPhaseNodeWrites": "The direct atomic writer puts each changed node twice inside one transaction: a temporary unique negative label then the final positive label. Raw domainWrites.nodesPuts counts both; domainWrites.nodesFinalPositiveLabelPuts counts final changed-node writes.",
+    "cursorProxy": "queryContainerPage itemsReturned counts returned page records. The production LogicalStore cursor visits at most limit+1 rows per non-empty page (one lookahead), so this is a lower-bound proxy, not an exact real-IDB cursor-row count.",
+    "relabelQueries": "The relabelMaintenance scenario uses a dedicated fixture container seeded with multiple anchors (seed count = floor(operations/25), min 2) and round-robin midpoint insertions, keeping each relabel block inside the repository bounded RELABEL_BLOCK working set. Its expanded page probes (up to the hardcoded 1000 cap) are reported as queriesExceeding200ItemCap observations and are NOT asserted as ordinary full-container scans. A single fixed anchor can eventually force a whole-container relabel whose two-phase node writes still commit atomically in one direct transaction; this scenario observes that edge rather than hiding it.",
+    "timing": "All duration fields are informational only; no wall-clock threshold is an invariant.",
+    "memory": "In-memory driver benchmark; peak RSS includes seeded fixture data and does not include Chromium/OS file cache or IndexedDB B-tree disk overhead.",
+    "bookmarkApis": "Shadow export is not wired in this benchmark (disabled-shadow condition). A BookmarkApiCallCounter wrapping a throwing stub API remains at zero calls.",
+    "deferredJournal": "Schema v2 has no opJournal store. journalTransactions and materializationTransactions are legacy zero-value canaries; action-time directWriteTransactions counts committed domain write transactions.",
+    "candidateNote": "Benchmark runs executed on 68706c0; fd4eba1 only buffers LiveTabSync metadata events and does not modify benchmarked repository/atomic-write modules."
   },
   "ciScaleRuns": [
     {
-      "role": "CI smoke baseline N=20000",
+      "label": "N=20000 CI smoke baseline",
       "command": "node test/benchmark_logical_store.mjs --n 20000 --live 20 --operations 1500 --json",
-      "parameters": {
-        "n": 20000,
-        "live": 20,
-        "operations": 1500,
-        "seed": 20261223,
-        "pipelineMaxBatchSize": 64,
-        "outboxCoalescingDistinctTabs": 20,
-        "mainSessionId": "bench-session-main",
-        "relabelSessionId": "bench-session-relabel",
-        "relabelSeedNodeCount": 60,
-        "relabelInsertsPerAnchorTarget": 25,
-        "maxBoundedQueryLimit": 200
-      },
       "allInvariantsPassed": true,
       "failedInvariants": [],
-      "durationMsInformational": 711.81,
-      "scenarioDurationsMsInformational": {
-        "focusLiveTab": 4.87,
-        "metadataUpdate": 182.46,
-        "ordinaryCreateAndMove": 201.82,
-        "relabelMaintenance": 245.71,
-        "journalGroupCommit": 15.46,
-        "outboxCoalescing": 32.09
-      },
+      "durationMsInformational": 555.81,
       "memory": {
-        "peakSampledRssBytes": 268349440,
-        "peakSampledRssMiB": 255.92,
-        "peakResourceUsageMaxRSSRaw": 262140,
-        "peakResourceUsageMaxRSSUnit": "KiB (1024-byte units) on this Windows Node v24.22.2 host; verified empirically with a 20 x 10 MiB Buffer.alloc probe (maxRSS increased by ~194,724 KiB, not bytes)",
-        "peakResourceUsageMaxRSSInterpretedBytes": 268431360,
         "beforeScenarioMemory": {
-          "rssBytes": 268349440,
-          "heapTotalBytes": 205541376,
-          "heapUsedBytes": 88940152,
-          "externalBytes": 2066503,
+          "rssBytes": 250925056,
+          "heapTotalBytes": 191107072,
+          "heapUsedBytes": 83374424,
+          "externalBytes": 2257805,
           "arrayBuffersBytes": 137487
         },
         "afterMemory": {
-          "rssBytes": 268337152,
-          "heapTotalBytes": 205541376,
-          "heapUsedBytes": 88902520,
-          "externalBytes": 2066503,
-          "arrayBuffersBytes": 137487
-        }
-      },
-      "bookmarkApiCalls": 0,
-      "focusLiveTab": {
-        "counts": {
-          "operations": 1500,
-          "liveTabs": 20,
-          "missingLookups": 0,
-          "nativeActivateCalls": 1500,
-          "bookmarkApiCalls": 0,
-          "averageStoreCallsPerOp": 0.013333333333333334,
-          "averageItemsReadPerOp": 0.013333333333333334,
-          "cacheStats": {
-            "nodeCacheSize": 20,
-            "containerSummaryCount": 0,
-            "liveNativeCount": 20,
-            "liveLogicalCount": 20,
-            "sessionCount": 2,
-            "cacheSize": 512
+          "timestamp": "2026-12-25T03:07:53.430Z",
+          "memoryUsage": {
+            "rssBytes": 250925056,
+            "heapTotalBytes": 191107072,
+            "heapUsedBytes": 83336840,
+            "externalBytes": 2257805,
+            "arrayBuffersBytes": 137487
+          },
+          "resourceUsage": {
+            "maxRSSRaw": 246004,
+            "maxRSSUnit": "KiB (1024-byte units) on this Windows Node v24.22.2 host; verified empirically with a 20 x 10 MiB Buffer.alloc probe (maxRSS increased by ~194,724 KiB, not bytes)",
+            "maxRSSInterpretedBytes": 251908096
           }
         },
-        "counters": {
-          "calls": 20,
-          "itemsReadOrVisited": 20,
-          "queryContainerPageCalls": 0,
-          "fullContainerScans": 0
-        }
-      },
-      "metadataUpdate": {
-        "operations": 1500,
-        "strideUsed": 7813,
-        "queryContainerPageCalls": 0,
-        "queryContainerPageItems": 0,
-        "averageQueryItemsPerOp": 0,
-        "fullContainerScans": 0,
-        "averageStoreCallsPerOp": 4.999333333333333,
-        "averageItemsReadOrVisitedPerOp": 0.9993333333333333,
-        "averageReadCallsPerOp": 2.9993333333333334,
-        "nodesPuts": 3000,
-        "changedNodeWrites": 1500,
-        "outboxUpserts": 1500,
-        "journalTransactions": 1500,
-        "materializationTransactions": 1500
-      },
-      "ordinaryCreateAndMove": {
-        "creates": {
-          "operations": 750,
-          "createdNodes": 750,
-          "queryContainerPageCalls": 750,
-          "queryContainerPageItems": 1500,
-          "averageQueryItemsPerOp": 2,
-          "averageStoreCallsPerOp": 8,
-          "maxQueryLimit": 2,
-          "fullContainerScans": 0,
-          "outboxUpserts": 750,
-          "outboxUpsertRowsPerCreate": 1,
-          "nodesPuts": 1500,
-          "changedNodeWrites": 750,
-          "relabeledOrUnexpectedNodeWrites": 0,
-          "outboxKeysOutsideCreated": 0,
-          "journalTransactions": 750,
-          "materializationTransactions": 750
+        "peakSampledRssBytes": 250925056,
+        "peakResourceUsage": {
+          "maxRSSRaw": 246004,
+          "maxRSSUnit": "KiB (1024-byte units) on this Windows Node v24.22.2 host; verified empirically with a 20 x 10 MiB Buffer.alloc probe (maxRSS increased by ~194,724 KiB, not bytes)",
+          "maxRSSInterpretedBytes": 251908096
         },
-        "moves": {
-          "operations": 750,
-          "movedNodes": 750,
-          "moveNoopReceipts": 0,
-          "queryContainerPageCalls": 2250,
-          "queryContainerPageItems": 3000,
-          "averageQueryCallsPerOp": 3,
-          "averageQueryItemsPerOp": 4,
-          "averageStoreCallsPerOp": 7.997333333333334,
-          "maxQueryLimit": 2,
-          "fullContainerScans": 0,
-          "nodesPuts": 1500,
-          "changedNodeWrites": 750,
-          "changedNodeWritesPerMove": 1,
-          "outboxUpserts": 750,
-          "outboxUpsertsPerMove": 1,
-          "outboxPutKeysDistinct": 750,
-          "outboxDeletes": 0,
-          "outboxKeysOutsideMovedSet": 0,
-          "relabeledOrUnexpectedNodeWrites": 0,
-          "applyExternalContainerOrderCalls": 0,
-          "journalTransactions": 750,
-          "materializationTransactions": 750
+        "methodology": "process.memoryUsage() reports instantaneous bytes (rss, heapUsed, heapTotal, external, arrayBuffers), sampled after fixture seeding and after each scenario. process.resourceUsage().maxRSS is process-lifetime peak RSS in KiB on this Windows Node v24.22.2 host (verified empirically; see environment.resourceUsageUnitCalibration). Sandboxed heaps may reserve virtual memory; compare peakSampledRssBytes and maxRSSInterpretedBytes accordingly. This is an in-memory driver benchmark, not a real Chromium IndexedDB process."
+      },
+      "scenarios": {
+        "focusLiveTab": {
+          "passed": true,
+          "counts": {
+            "operations": 1500,
+            "liveTabs": 20,
+            "missingLookups": 0,
+            "nativeActivateCalls": 1500,
+            "bookmarkApiCalls": 0,
+            "directWriteTransactions": 0,
+            "averageStoreCallsPerOp": 0.013333333333333334,
+            "averageItemsReadPerOp": 0.013333333333333334,
+            "cacheStats": {
+              "nodeCacheSize": 20,
+              "containerSummaryCount": 0,
+              "liveNativeCount": 20,
+              "liveLogicalCount": 20,
+              "sessionCount": 2,
+              "cacheSize": 512
+            }
+          }
         },
-        "combined": {
-          "operations": 1500,
-          "queryContainerPageCalls": 3000,
-          "queryContainerPageItems": 4500,
-          "averageQueryItemsPerOp": 3,
-          "maxQueryLimit": 2,
-          "fullContainerScans": 0,
-          "totalOutboxUpserts": 1500
-        }
-      },
-      "relabelMaintenance": {
-        "operations": 1500,
-        "seedAnchorCount": 60,
-        "relabelEventsTotal": 1829,
-        "relabelEventsPerOp": 1.2193333333333334,
-        "uniqueRelabeledExistingIds": 1279,
-        "relabeledSeedNodeCount": 60,
-        "relabeledSeedSample": [
-          "relabel-seed-0",
-          "relabel-seed-1",
-          "relabel-seed-2",
-          "relabel-seed-3",
-          "relabel-seed-4",
-          "relabel-seed-5",
-          "relabel-seed-6",
-          "relabel-seed-7",
-          "relabel-seed-8",
-          "relabel-seed-9",
-          "relabel-seed-10",
-          "relabel-seed-11"
-        ],
-        "changedNodeWrites": 3329,
-        "relabeledExistingNodeWrites": 1829,
-        "totalNodePutsIncludingTwoPhaseTemp": 6658,
-        "outboxUpserts": 1500,
-        "outboxUpsertsPerOp": 1,
-        "outboxDeletes": 0,
-        "outboxPutKeysDistinct": 1500,
-        "outboxWriteKeysOutsideCreated": 0,
-        "seededOutboxRowsUnchanged": true,
-        "seededNodesRevisionUnchanged": true,
-        "allRelabelEventsRevisionUnchanged": true,
-        "outboxRowsBeforeScenario": 3002,
-        "finalOutboxRowCount": 4502,
-        "outboxRowDeltaDuringScenario": 1500,
-        "expectedOutboxRowDelta": 1500,
-        "queryContainerPageCalls": 1560,
-        "queryContainerPageItems": 4913,
-        "averageQueryItemsPerOp": 3.275333333333333,
-        "maxQueryLimit": 33,
-        "queriesExceeding200ItemCap": 0,
-        "queriesExceeding200ItemCapProxy": 0,
-        "queryBoundNote": "Relabel maintenance operates on the dedicated relabel fixture container (seeded anchors + inserted tabs, not the N-node main container). MutationPipeline/LogicalRepository #fetchNearestLeft/Right intentionally expands relabel probes up to its hardcoded 1000-record page cap; calls above the 200-item ordinary-page proxy are reported here as observation, not ordinary-operation scans.",
-        "journalTransactions": 1500,
-        "materializationTransactions": 1500
-      },
-      "journalGroupCommit": {
-        "operations": 1500,
-        "maxBatchSize": 64,
-        "enqueueWritesSynchronous": true,
-        "enqueueSyncMsInformational": 5.671,
-        "durableBarrierMsInformational": 15.054,
-        "materializedBarrierMsInformational": 15.062,
-        "durableSettled": 1500,
-        "materializedSettled": 1500,
-        "journalTransactions": 24,
-        "expectedJournalTransactions": 24,
-        "journalTransactionsPerOperation": 0.016,
-        "journalRowsWritten": 1500,
-        "maxJournalRowsPerTransaction": 64,
-        "materializationTransactions": 24,
-        "materializationJournalRowsDeleted": 1500,
-        "journalRowsPendingAfter": 0,
-        "health": {
-          "initialized": true,
-          "closed": false,
-          "pendingCount": 0,
-          "lastAllocatedSeq": 1500,
-          "lastMaterializedSeq": 1500,
-          "strictDurabilitySupported": true,
-          "strictDurabilityRequests": 0,
-          "terminalError": null,
-          "initError": null
+        "metadataUpdate": {
+          "passed": true,
+          "metrics": {
+            "operations": 1500,
+            "strideUsed": 7813,
+            "queryContainerPageCalls": 0,
+            "queryContainerPageItems": 0,
+            "averageQueryItemsPerOp": 0,
+            "fullContainerScans": 0,
+            "averageStoreCallsPerOp": 3.9993333333333334,
+            "averageItemsReadOrVisitedPerOp": 0.9993333333333333,
+            "averageReadCallsPerOp": 2.9993333333333334,
+            "nodesPuts": 3000,
+            "changedNodeWrites": 1500,
+            "outboxUpserts": 1500,
+            "directWriteTransactions": 1500,
+            "journalTransactions": 0,
+            "materializationTransactions": 0
+          }
         },
-        "pendingCountAfter": 0
-      },
-      "outboxCoalescing": {
-        "operations": 1500,
-        "distinctLogicalTabs": 20,
-        "outboxRowsPersisted": 20,
-        "outboxRowsRead": 20,
-        "outboxUpsertsIssued": 480,
-        "outboxUpsertsPerOperation": 0.32,
-        "maxOutboxPutsPerTransaction": 20,
-        "duplicateOutboxKeyTransactions": 0,
-        "upperBoundCoalescedUpserts": 480,
-        "finalRevisionMismatches": 0,
-        "dirtyFlagMismatches": 0,
-        "journalTransactions": 24,
-        "materializationTransactions": 24,
-        "journalRowsPendingAfter": 0,
-        "pendingCountAfter": 0,
-        "health": {
-          "initialized": true,
-          "closed": false,
-          "pendingCount": 0,
-          "lastAllocatedSeq": 1500,
-          "lastMaterializedSeq": 1500,
-          "strictDurabilitySupported": true,
-          "strictDurabilityRequests": 0,
-          "terminalError": null,
-          "initError": null
+        "ordinaryCreateAndMove": {
+          "passed": true,
+          "creates": {
+            "metrics": {
+              "operations": 750,
+              "createdNodes": 750,
+              "queryContainerPageCalls": 750,
+              "queryContainerPageItems": 1500,
+              "averageQueryItemsPerOp": 2,
+              "averageStoreCallsPerOp": 7,
+              "maxQueryLimit": 2,
+              "fullContainerScans": 0,
+              "outboxUpserts": 750,
+              "outboxUpsertRowsPerCreate": 1,
+              "nodesPuts": 1500,
+              "changedNodeWrites": 750,
+              "relabeledOrUnexpectedNodeWrites": 0,
+              "outboxKeysOutsideCreated": 0,
+              "directWriteTransactions": 750,
+              "journalTransactions": 0,
+              "materializationTransactions": 0
+            },
+            "counters": {
+              "calls": 5250,
+              "callBreakdown": {
+                "open": 0,
+                "close": 0,
+                "read": 3000,
+                "readAll": 0,
+                "getByIndex": 750,
+                "getAllByIndex": 0,
+                "queryContainerPage": 750,
+                "runTransaction": 750,
+                "total": 5250,
+                "dataPlaneCalls": 4500
+              },
+              "itemsReadOrVisited": 2250,
+              "itemsBreakdown": {
+                "read": 750,
+                "readAll": 0,
+                "getByIndex": 0,
+                "getAllByIndex": 0,
+                "queryContainerPage": 1500,
+                "total": 2250
+              },
+              "cursorRowsVisitedProxy": 1500,
+              "fullContainerScans": 0,
+              "outboxRowsRead": 0,
+              "outboxReadCalls": 750,
+              "journalTransactions": 0,
+              "materializationTransactions": 0,
+              "directWriteTransactions": 750,
+              "callBreakdownByStore": {
+                "read": {
+                  "exportOutbox": 750,
+                  "nodes": 1500,
+                  "sessions": 750
+                },
+                "readAll": {},
+                "getByIndex": {
+                  "shadowLinks.byLogicalId": 750
+                },
+                "queryContainerPage": {
+                  "bench-session-main": 1500
+                }
+              },
+              "queryContainerPage": {
+                "calls": 750,
+                "itemsReturned": 1500,
+                "averageItemsPerCall": 2,
+                "averageLimitPerCall": 2,
+                "maxLimit": 2,
+                "maxItems": 2,
+                "callsExceedingLimitCap": 0,
+                "fullContainerScans": 0
+              },
+              "transactions": {
+                "attempts": 750,
+                "readonlyAttempts": 0,
+                "readwriteAttempts": 750,
+                "failed": 0,
+                "journalTransactions": 0,
+                "strictJournalTransactions": 0,
+                "journalRowsWritten": 0,
+                "maxJournalRowsPerTransaction": 0,
+                "materializationTransactions": 0,
+                "materializationJournalRowsDeleted": 0,
+                "materializationTransactionsWithOutbox": 0,
+                "directWriteTransactions": 750,
+                "otherReadwriteTransactions": 0,
+                "maxOutboxPutsPerTransaction": 1,
+                "duplicateOutboxKeyTransactions": 0
+              },
+              "domainWrites": {
+                "nodesPuts": 1500,
+                "nodesFinalPositiveLabelPuts": 750,
+                "nodesTemporaryNegativeLabelPuts": 750,
+                "nodesDeletes": 0,
+                "exportOutboxUpserts": 750,
+                "exportOutboxDeletes": 0,
+                "liveLinksPuts": 0,
+                "sessionsPuts": 750,
+                "metaPuts": 750,
+                "exportOutboxPutKeysDistinct": 750
+              },
+              "writeOperations": {
+                "total": 3750,
+                "putByStore": {
+                  "exportOutbox": 750,
+                  "meta": 750,
+                  "nodes": 1500,
+                  "sessions": 750
+                },
+                "deleteByStore": {},
+                "clearByStore": {}
+              }
+            }
+          },
+          "moves": {
+            "metrics": {
+              "operations": 750,
+              "movedNodes": 750,
+              "moveNoopReceipts": 0,
+              "queryContainerPageCalls": 2250,
+              "queryContainerPageItems": 3000,
+              "averageQueryCallsPerOp": 3,
+              "averageQueryItemsPerOp": 4,
+              "averageStoreCallsPerOp": 6.997333333333334,
+              "maxQueryLimit": 2,
+              "fullContainerScans": 0,
+              "nodesPuts": 1500,
+              "changedNodeWrites": 750,
+              "changedNodeWritesPerMove": 1,
+              "outboxUpserts": 750,
+              "outboxUpsertsPerMove": 1,
+              "outboxPutKeysDistinct": 750,
+              "outboxDeletes": 0,
+              "outboxKeysOutsideMovedSet": 0,
+              "relabeledOrUnexpectedNodeWrites": 0,
+              "applyExternalContainerOrderCalls": 0,
+              "directWriteTransactions": 750,
+              "journalTransactions": 0,
+              "materializationTransactions": 0
+            },
+            "counters": {
+              "calls": 5248,
+              "callBreakdown": {
+                "open": 0,
+                "close": 0,
+                "read": 1498,
+                "readAll": 0,
+                "getByIndex": 750,
+                "getAllByIndex": 0,
+                "queryContainerPage": 2250,
+                "runTransaction": 750,
+                "total": 5248,
+                "dataPlaneCalls": 4498
+              },
+              "itemsReadOrVisited": 3806,
+              "itemsBreakdown": {
+                "read": 806,
+                "readAll": 0,
+                "getByIndex": 0,
+                "getAllByIndex": 0,
+                "queryContainerPage": 3000,
+                "total": 3806
+              },
+              "cursorRowsVisitedProxy": 3000,
+              "fullContainerScans": 0,
+              "outboxRowsRead": 58,
+              "outboxReadCalls": 750,
+              "journalTransactions": 0,
+              "materializationTransactions": 0,
+              "directWriteTransactions": 750,
+              "callBreakdownByStore": {
+                "read": {
+                  "exportOutbox": 750,
+                  "nodes": 748
+                },
+                "readAll": {},
+                "getByIndex": {
+                  "shadowLinks.byLogicalId": 750
+                },
+                "queryContainerPage": {
+                  "bench-session-main": 3000
+                }
+              },
+              "queryContainerPage": {
+                "calls": 2250,
+                "itemsReturned": 3000,
+                "averageItemsPerCall": 1.3333333333333333,
+                "averageLimitPerCall": 1.6666666666666667,
+                "maxLimit": 2,
+                "maxItems": 2,
+                "callsExceedingLimitCap": 0,
+                "fullContainerScans": 0
+              },
+              "transactions": {
+                "attempts": 750,
+                "readonlyAttempts": 0,
+                "readwriteAttempts": 750,
+                "failed": 0,
+                "journalTransactions": 0,
+                "strictJournalTransactions": 0,
+                "journalRowsWritten": 0,
+                "maxJournalRowsPerTransaction": 0,
+                "materializationTransactions": 0,
+                "materializationJournalRowsDeleted": 0,
+                "materializationTransactionsWithOutbox": 0,
+                "directWriteTransactions": 750,
+                "otherReadwriteTransactions": 0,
+                "maxOutboxPutsPerTransaction": 1,
+                "duplicateOutboxKeyTransactions": 0
+              },
+              "domainWrites": {
+                "nodesPuts": 1500,
+                "nodesFinalPositiveLabelPuts": 750,
+                "nodesTemporaryNegativeLabelPuts": 750,
+                "nodesDeletes": 0,
+                "exportOutboxUpserts": 750,
+                "exportOutboxDeletes": 0,
+                "liveLinksPuts": 0,
+                "sessionsPuts": 0,
+                "metaPuts": 750,
+                "exportOutboxPutKeysDistinct": 750
+              },
+              "writeOperations": {
+                "total": 3000,
+                "putByStore": {
+                  "exportOutbox": 750,
+                  "meta": 750,
+                  "nodes": 1500
+                },
+                "deleteByStore": {},
+                "clearByStore": {}
+              }
+            }
+          },
+          "combined": {
+            "operations": 1500,
+            "queryContainerPageCalls": 3000,
+            "queryContainerPageItems": 4500,
+            "averageQueryItemsPerOp": 3,
+            "maxQueryLimit": 2,
+            "fullContainerScans": 0,
+            "totalOutboxUpserts": 1500
+          }
+        },
+        "relabelMaintenance": {
+          "passed": true,
+          "metrics": {
+            "operations": 1500,
+            "seedAnchorCount": 60,
+            "relabelEventsTotal": 1829,
+            "relabelEventsPerOp": 1.2193333333333334,
+            "uniqueRelabeledExistingIds": 1279,
+            "relabeledSeedNodeCount": 60,
+            "relabeledSeedSample": [
+              "relabel-seed-0",
+              "relabel-seed-1",
+              "relabel-seed-2",
+              "relabel-seed-3",
+              "relabel-seed-4",
+              "relabel-seed-5",
+              "relabel-seed-6",
+              "relabel-seed-7",
+              "relabel-seed-8",
+              "relabel-seed-9",
+              "relabel-seed-10",
+              "relabel-seed-11"
+            ],
+            "changedNodeWrites": 3329,
+            "relabeledExistingNodeWrites": 1829,
+            "totalNodePutsIncludingTwoPhaseTemp": 6658,
+            "outboxUpserts": 1500,
+            "outboxUpsertsPerOp": 1,
+            "outboxDeletes": 0,
+            "outboxPutKeysDistinct": 1500,
+            "outboxWriteKeysOutsideCreated": 0,
+            "seededOutboxRowsUnchanged": true,
+            "seededNodesRevisionUnchanged": true,
+            "allRelabelEventsRevisionUnchanged": true,
+            "outboxRowsBeforeScenario": 3002,
+            "finalOutboxRowCount": 4502,
+            "outboxRowDeltaDuringScenario": 1500,
+            "expectedOutboxRowDelta": 1500,
+            "queryContainerPageCalls": 1560,
+            "queryContainerPageItems": 4913,
+            "averageQueryItemsPerOp": 3.275333333333333,
+            "maxQueryLimit": 33,
+            "queriesExceeding200ItemCap": 0,
+            "queriesExceeding200ItemCapProxy": 0,
+            "queryBoundNote": "Relabel maintenance operates on the dedicated relabel fixture container (seeded anchors + inserted tabs, not the N-node main container). LogicalRepository #fetchNearestLeft/Right intentionally expands relabel probes up to its hardcoded 1000-record page cap; calls above the 200-item ordinary-page proxy are reported here as observation, not ordinary-operation scans.",
+            "directWriteTransactions": 1500,
+            "journalTransactions": 0,
+            "materializationTransactions": 0
+          }
+        },
+        "directActionCommit": {
+          "passed": true,
+          "metrics": {
+            "operations": 1500,
+            "directWriteTransactions": 1500,
+            "journalTransactions": 0,
+            "materializationTransactions": 0,
+            "durableSettled": 1500,
+            "materializedSettled": 1500,
+            "receiptShapeValid": true,
+            "strictlyIncreasingSeq": true,
+            "immediateReadableCount": 1500,
+            "nodePuts": 3000,
+            "nodeFinalPositiveLabelPuts": 1500,
+            "nodeTemporaryNegativeLabelPuts": 1500,
+            "outboxUpserts": 1500,
+            "maxOutboxPutsPerTransaction": 1,
+            "duplicateOutboxKeyTransactions": 0,
+            "outboxRowsPersisted": 1,
+            "averageStoreCallsPerOp": 3.0006666666666666,
+            "averageItemsReadPerOp": 1
+          }
+        },
+        "outboxCoalescing": {
+          "passed": true,
+          "metrics": {
+            "operations": 1500,
+            "distinctLogicalTabs": 20,
+            "outboxRowsPersisted": 20,
+            "outboxRowsRead": 1500,
+            "outboxUpsertsIssued": 1500,
+            "outboxUpsertsPerOperation": 1,
+            "maxOutboxPutsPerTransaction": 1,
+            "duplicateOutboxKeyTransactions": 0,
+            "directWriteTransactions": 1500,
+            "journalTransactions": 0,
+            "materializationTransactions": 0,
+            "finalRevisionMismatches": 0,
+            "dirtyFlagMismatches": 0
+          }
         }
-      },
-      "invariants": {
-        "focusLiveTab_zeroBookmarkCalls": true,
-        "focusLiveTab_zeroContainerPageScans": true,
-        "focusLiveTab_zeroFullContainerIterations": true,
-        "focusLiveTab_allLiveLookupsResolved": true,
-        "focusLiveTab_noJournalOrMaterializationTransactions": true,
-        "focusLiveTab_readsBoundedByLiveTabs": true,
-        "metadataUpdate_zeroQueryContainerPageScans": true,
-        "metadataUpdate_zeroFullContainerScans": true,
-        "metadataUpdate_readsBoundedPerOp": true,
-        "metadataUpdate_writesOneNodeAndOutboxPerOp": true,
-        "ordinaryCreateAndMove_zeroFullContainerScans": true,
-        "ordinaryCreateAndMove_queryItemsBoundedPerOp": true,
-        "ordinaryCreateAndMove_createOutboxOneRowPerCreated": true,
-        "ordinaryCreateAndMove_moveOutboxOneRowPerMoved": true,
-        "ordinaryCreateAndMove_noRelabelOrExternalOrderDuringMoves": true,
-        "relabelMaintenance_relabelActuallyOccurred": true,
-        "relabelMaintenance_zeroOutboxDirtyOrRevisionChangesFromRelabel": true,
-        "relabelMaintenance_queryLimitHardCappedAt1000": true,
-        "journalGroupCommit_enqueueWritesSynchronous": true,
-        "journalGroupCommit_groupCommitsAmortized": true,
-        "journalGroupCommit_cleanJournalAndWatermarks": true,
-        "outboxCoalescing_rowsBoundedByDistinctDirtyTabs": true,
-        "outboxCoalescing_noDuplicateOutboxWritesPerTransaction": true,
-        "outboxCoalescing_cleanJournalAndNoFullScans": true,
-        "benchmark_zeroBookmarkApiCalls": true
       }
     },
     {
-      "role": "CI smoke 4x N=80000",
+      "label": "N=80000 4x-scale CI smoke",
       "command": "node test/benchmark_logical_store.mjs --n 80000 --live 20 --operations 1500 --json",
-      "parameters": {
-        "n": 80000,
-        "live": 20,
-        "operations": 1500,
-        "seed": 20261223,
-        "pipelineMaxBatchSize": 64,
-        "outboxCoalescingDistinctTabs": 20,
-        "mainSessionId": "bench-session-main",
-        "relabelSessionId": "bench-session-relabel",
-        "relabelSeedNodeCount": 60,
-        "relabelInsertsPerAnchorTarget": 25,
-        "maxBoundedQueryLimit": 200
-      },
       "allInvariantsPassed": true,
       "failedInvariants": [],
-      "durationMsInformational": 719.47,
-      "scenarioDurationsMsInformational": {
-        "focusLiveTab": 8.21,
-        "metadataUpdate": 167.44,
-        "ordinaryCreateAndMove": 177.4,
-        "relabelMaintenance": 224.88,
-        "journalGroupCommit": 14.32,
-        "outboxCoalescing": 28.05
-      },
+      "durationMsInformational": 613.2,
       "memory": {
-        "peakSampledRssBytes": 306294784,
-        "peakSampledRssMiB": 292.11,
-        "peakResourceUsageMaxRSSRaw": 299036,
-        "peakResourceUsageMaxRSSUnit": "KiB (1024-byte units) on this Windows Node v24.22.2 host; verified empirically with a 20 x 10 MiB Buffer.alloc probe (maxRSS increased by ~194,724 KiB, not bytes)",
-        "peakResourceUsageMaxRSSInterpretedBytes": 306212864,
         "beforeScenarioMemory": {
-          "rssBytes": 306348032,
-          "heapTotalBytes": 241061888,
-          "heapUsedBytes": 157730144,
-          "externalBytes": 2066503,
+          "rssBytes": 278450176,
+          "heapTotalBytes": 217452544,
+          "heapUsedBytes": 125192128,
+          "externalBytes": 2257805,
           "arrayBuffersBytes": 137487
         },
         "afterMemory": {
-          "rssBytes": 306208768,
-          "heapTotalBytes": 241061888,
-          "heapUsedBytes": 157693784,
-          "externalBytes": 2066503,
-          "arrayBuffersBytes": 137487
-        }
-      },
-      "bookmarkApiCalls": 0,
-      "focusLiveTab": {
-        "counts": {
-          "operations": 1500,
-          "liveTabs": 20,
-          "missingLookups": 0,
-          "nativeActivateCalls": 1500,
-          "bookmarkApiCalls": 0,
-          "averageStoreCallsPerOp": 0.013333333333333334,
-          "averageItemsReadPerOp": 0.013333333333333334,
-          "cacheStats": {
-            "nodeCacheSize": 20,
-            "containerSummaryCount": 0,
-            "liveNativeCount": 20,
-            "liveLogicalCount": 20,
-            "sessionCount": 2,
-            "cacheSize": 512
+          "timestamp": "2026-12-25T03:07:54.154Z",
+          "memoryUsage": {
+            "rssBytes": 278433792,
+            "heapTotalBytes": 217452544,
+            "heapUsedBytes": 125154256,
+            "externalBytes": 2257805,
+            "arrayBuffersBytes": 137487
+          },
+          "resourceUsage": {
+            "maxRSSRaw": 273048,
+            "maxRSSUnit": "KiB (1024-byte units) on this Windows Node v24.22.2 host; verified empirically with a 20 x 10 MiB Buffer.alloc probe (maxRSS increased by ~194,724 KiB, not bytes)",
+            "maxRSSInterpretedBytes": 279601152
           }
         },
-        "counters": {
-          "calls": 20,
-          "itemsReadOrVisited": 20,
-          "queryContainerPageCalls": 0,
-          "fullContainerScans": 0
-        }
-      },
-      "metadataUpdate": {
-        "operations": 1500,
-        "strideUsed": 7813,
-        "queryContainerPageCalls": 0,
-        "queryContainerPageItems": 0,
-        "averageQueryItemsPerOp": 0,
-        "fullContainerScans": 0,
-        "averageStoreCallsPerOp": 5,
-        "averageItemsReadOrVisitedPerOp": 1,
-        "averageReadCallsPerOp": 3,
-        "nodesPuts": 3000,
-        "changedNodeWrites": 1500,
-        "outboxUpserts": 1500,
-        "journalTransactions": 1500,
-        "materializationTransactions": 1500
-      },
-      "ordinaryCreateAndMove": {
-        "creates": {
-          "operations": 750,
-          "createdNodes": 750,
-          "queryContainerPageCalls": 750,
-          "queryContainerPageItems": 1500,
-          "averageQueryItemsPerOp": 2,
-          "averageStoreCallsPerOp": 8,
-          "maxQueryLimit": 2,
-          "fullContainerScans": 0,
-          "outboxUpserts": 750,
-          "outboxUpsertRowsPerCreate": 1,
-          "nodesPuts": 1500,
-          "changedNodeWrites": 750,
-          "relabeledOrUnexpectedNodeWrites": 0,
-          "outboxKeysOutsideCreated": 0,
-          "journalTransactions": 750,
-          "materializationTransactions": 750
+        "peakSampledRssBytes": 278450176,
+        "peakResourceUsage": {
+          "maxRSSRaw": 273048,
+          "maxRSSUnit": "KiB (1024-byte units) on this Windows Node v24.22.2 host; verified empirically with a 20 x 10 MiB Buffer.alloc probe (maxRSS increased by ~194,724 KiB, not bytes)",
+          "maxRSSInterpretedBytes": 279601152
         },
-        "moves": {
-          "operations": 750,
-          "movedNodes": 750,
-          "moveNoopReceipts": 0,
-          "queryContainerPageCalls": 2250,
-          "queryContainerPageItems": 3000,
-          "averageQueryCallsPerOp": 3,
-          "averageQueryItemsPerOp": 4,
-          "averageStoreCallsPerOp": 7.998666666666667,
-          "maxQueryLimit": 2,
-          "fullContainerScans": 0,
-          "nodesPuts": 1500,
-          "changedNodeWrites": 750,
-          "changedNodeWritesPerMove": 1,
-          "outboxUpserts": 750,
-          "outboxUpsertsPerMove": 1,
-          "outboxPutKeysDistinct": 750,
-          "outboxDeletes": 0,
-          "outboxKeysOutsideMovedSet": 0,
-          "relabeledOrUnexpectedNodeWrites": 0,
-          "applyExternalContainerOrderCalls": 0,
-          "journalTransactions": 750,
-          "materializationTransactions": 750
+        "methodology": "process.memoryUsage() reports instantaneous bytes (rss, heapUsed, heapTotal, external, arrayBuffers), sampled after fixture seeding and after each scenario. process.resourceUsage().maxRSS is process-lifetime peak RSS in KiB on this Windows Node v24.22.2 host (verified empirically; see environment.resourceUsageUnitCalibration). Sandboxed heaps may reserve virtual memory; compare peakSampledRssBytes and maxRSSInterpretedBytes accordingly. This is an in-memory driver benchmark, not a real Chromium IndexedDB process."
+      },
+      "scenarios": {
+        "focusLiveTab": {
+          "passed": true,
+          "counts": {
+            "operations": 1500,
+            "liveTabs": 20,
+            "missingLookups": 0,
+            "nativeActivateCalls": 1500,
+            "bookmarkApiCalls": 0,
+            "directWriteTransactions": 0,
+            "averageStoreCallsPerOp": 0.013333333333333334,
+            "averageItemsReadPerOp": 0.013333333333333334,
+            "cacheStats": {
+              "nodeCacheSize": 20,
+              "containerSummaryCount": 0,
+              "liveNativeCount": 20,
+              "liveLogicalCount": 20,
+              "sessionCount": 2,
+              "cacheSize": 512
+            }
+          }
         },
-        "combined": {
-          "operations": 1500,
-          "queryContainerPageCalls": 3000,
-          "queryContainerPageItems": 4500,
-          "averageQueryItemsPerOp": 3,
-          "maxQueryLimit": 2,
-          "fullContainerScans": 0,
-          "totalOutboxUpserts": 1500
-        }
-      },
-      "relabelMaintenance": {
-        "operations": 1500,
-        "seedAnchorCount": 60,
-        "relabelEventsTotal": 1829,
-        "relabelEventsPerOp": 1.2193333333333334,
-        "uniqueRelabeledExistingIds": 1279,
-        "relabeledSeedNodeCount": 60,
-        "relabeledSeedSample": [
-          "relabel-seed-0",
-          "relabel-seed-1",
-          "relabel-seed-2",
-          "relabel-seed-3",
-          "relabel-seed-4",
-          "relabel-seed-5",
-          "relabel-seed-6",
-          "relabel-seed-7",
-          "relabel-seed-8",
-          "relabel-seed-9",
-          "relabel-seed-10",
-          "relabel-seed-11"
-        ],
-        "changedNodeWrites": 3329,
-        "relabeledExistingNodeWrites": 1829,
-        "totalNodePutsIncludingTwoPhaseTemp": 6658,
-        "outboxUpserts": 1500,
-        "outboxUpsertsPerOp": 1,
-        "outboxDeletes": 0,
-        "outboxPutKeysDistinct": 1500,
-        "outboxWriteKeysOutsideCreated": 0,
-        "seededOutboxRowsUnchanged": true,
-        "seededNodesRevisionUnchanged": true,
-        "allRelabelEventsRevisionUnchanged": true,
-        "outboxRowsBeforeScenario": 3046,
-        "finalOutboxRowCount": 4546,
-        "outboxRowDeltaDuringScenario": 1500,
-        "expectedOutboxRowDelta": 1500,
-        "queryContainerPageCalls": 1560,
-        "queryContainerPageItems": 4913,
-        "averageQueryItemsPerOp": 3.275333333333333,
-        "maxQueryLimit": 33,
-        "queriesExceeding200ItemCap": 0,
-        "queriesExceeding200ItemCapProxy": 0,
-        "queryBoundNote": "Relabel maintenance operates on the dedicated relabel fixture container (seeded anchors + inserted tabs, not the N-node main container). MutationPipeline/LogicalRepository #fetchNearestLeft/Right intentionally expands relabel probes up to its hardcoded 1000-record page cap; calls above the 200-item ordinary-page proxy are reported here as observation, not ordinary-operation scans.",
-        "journalTransactions": 1500,
-        "materializationTransactions": 1500
-      },
-      "journalGroupCommit": {
-        "operations": 1500,
-        "maxBatchSize": 64,
-        "enqueueWritesSynchronous": true,
-        "enqueueSyncMsInformational": 5.401,
-        "durableBarrierMsInformational": 13.948,
-        "materializedBarrierMsInformational": 13.955,
-        "durableSettled": 1500,
-        "materializedSettled": 1500,
-        "journalTransactions": 24,
-        "expectedJournalTransactions": 24,
-        "journalTransactionsPerOperation": 0.016,
-        "journalRowsWritten": 1500,
-        "maxJournalRowsPerTransaction": 64,
-        "materializationTransactions": 24,
-        "materializationJournalRowsDeleted": 1500,
-        "journalRowsPendingAfter": 0,
-        "health": {
-          "initialized": true,
-          "closed": false,
-          "pendingCount": 0,
-          "lastAllocatedSeq": 1500,
-          "lastMaterializedSeq": 1500,
-          "strictDurabilitySupported": true,
-          "strictDurabilityRequests": 0,
-          "terminalError": null,
-          "initError": null
+        "metadataUpdate": {
+          "passed": true,
+          "metrics": {
+            "operations": 1500,
+            "strideUsed": 7813,
+            "queryContainerPageCalls": 0,
+            "queryContainerPageItems": 0,
+            "averageQueryItemsPerOp": 0,
+            "fullContainerScans": 0,
+            "averageStoreCallsPerOp": 4,
+            "averageItemsReadOrVisitedPerOp": 1,
+            "averageReadCallsPerOp": 3,
+            "nodesPuts": 3000,
+            "changedNodeWrites": 1500,
+            "outboxUpserts": 1500,
+            "directWriteTransactions": 1500,
+            "journalTransactions": 0,
+            "materializationTransactions": 0
+          }
         },
-        "pendingCountAfter": 0
-      },
-      "outboxCoalescing": {
-        "operations": 1500,
-        "distinctLogicalTabs": 20,
-        "outboxRowsPersisted": 20,
-        "outboxRowsRead": 20,
-        "outboxUpsertsIssued": 480,
-        "outboxUpsertsPerOperation": 0.32,
-        "maxOutboxPutsPerTransaction": 20,
-        "duplicateOutboxKeyTransactions": 0,
-        "upperBoundCoalescedUpserts": 480,
-        "finalRevisionMismatches": 0,
-        "dirtyFlagMismatches": 0,
-        "journalTransactions": 24,
-        "materializationTransactions": 24,
-        "journalRowsPendingAfter": 0,
-        "pendingCountAfter": 0,
-        "health": {
-          "initialized": true,
-          "closed": false,
-          "pendingCount": 0,
-          "lastAllocatedSeq": 1500,
-          "lastMaterializedSeq": 1500,
-          "strictDurabilitySupported": true,
-          "strictDurabilityRequests": 0,
-          "terminalError": null,
-          "initError": null
+        "ordinaryCreateAndMove": {
+          "passed": true,
+          "creates": {
+            "metrics": {
+              "operations": 750,
+              "createdNodes": 750,
+              "queryContainerPageCalls": 750,
+              "queryContainerPageItems": 1500,
+              "averageQueryItemsPerOp": 2,
+              "averageStoreCallsPerOp": 7,
+              "maxQueryLimit": 2,
+              "fullContainerScans": 0,
+              "outboxUpserts": 750,
+              "outboxUpsertRowsPerCreate": 1,
+              "nodesPuts": 1500,
+              "changedNodeWrites": 750,
+              "relabeledOrUnexpectedNodeWrites": 0,
+              "outboxKeysOutsideCreated": 0,
+              "directWriteTransactions": 750,
+              "journalTransactions": 0,
+              "materializationTransactions": 0
+            },
+            "counters": {
+              "calls": 5250,
+              "callBreakdown": {
+                "open": 0,
+                "close": 0,
+                "read": 3000,
+                "readAll": 0,
+                "getByIndex": 750,
+                "getAllByIndex": 0,
+                "queryContainerPage": 750,
+                "runTransaction": 750,
+                "total": 5250,
+                "dataPlaneCalls": 4500
+              },
+              "itemsReadOrVisited": 2250,
+              "itemsBreakdown": {
+                "read": 750,
+                "readAll": 0,
+                "getByIndex": 0,
+                "getAllByIndex": 0,
+                "queryContainerPage": 1500,
+                "total": 2250
+              },
+              "cursorRowsVisitedProxy": 1500,
+              "fullContainerScans": 0,
+              "outboxRowsRead": 0,
+              "outboxReadCalls": 750,
+              "journalTransactions": 0,
+              "materializationTransactions": 0,
+              "directWriteTransactions": 750,
+              "callBreakdownByStore": {
+                "read": {
+                  "exportOutbox": 750,
+                  "nodes": 1500,
+                  "sessions": 750
+                },
+                "readAll": {},
+                "getByIndex": {
+                  "shadowLinks.byLogicalId": 750
+                },
+                "queryContainerPage": {
+                  "bench-session-main": 1500
+                }
+              },
+              "queryContainerPage": {
+                "calls": 750,
+                "itemsReturned": 1500,
+                "averageItemsPerCall": 2,
+                "averageLimitPerCall": 2,
+                "maxLimit": 2,
+                "maxItems": 2,
+                "callsExceedingLimitCap": 0,
+                "fullContainerScans": 0
+              },
+              "transactions": {
+                "attempts": 750,
+                "readonlyAttempts": 0,
+                "readwriteAttempts": 750,
+                "failed": 0,
+                "journalTransactions": 0,
+                "strictJournalTransactions": 0,
+                "journalRowsWritten": 0,
+                "maxJournalRowsPerTransaction": 0,
+                "materializationTransactions": 0,
+                "materializationJournalRowsDeleted": 0,
+                "materializationTransactionsWithOutbox": 0,
+                "directWriteTransactions": 750,
+                "otherReadwriteTransactions": 0,
+                "maxOutboxPutsPerTransaction": 1,
+                "duplicateOutboxKeyTransactions": 0
+              },
+              "domainWrites": {
+                "nodesPuts": 1500,
+                "nodesFinalPositiveLabelPuts": 750,
+                "nodesTemporaryNegativeLabelPuts": 750,
+                "nodesDeletes": 0,
+                "exportOutboxUpserts": 750,
+                "exportOutboxDeletes": 0,
+                "liveLinksPuts": 0,
+                "sessionsPuts": 750,
+                "metaPuts": 750,
+                "exportOutboxPutKeysDistinct": 750
+              },
+              "writeOperations": {
+                "total": 3750,
+                "putByStore": {
+                  "exportOutbox": 750,
+                  "meta": 750,
+                  "nodes": 1500,
+                  "sessions": 750
+                },
+                "deleteByStore": {},
+                "clearByStore": {}
+              }
+            }
+          },
+          "moves": {
+            "metrics": {
+              "operations": 750,
+              "movedNodes": 750,
+              "moveNoopReceipts": 0,
+              "queryContainerPageCalls": 2250,
+              "queryContainerPageItems": 3000,
+              "averageQueryCallsPerOp": 3,
+              "averageQueryItemsPerOp": 4,
+              "averageStoreCallsPerOp": 6.998666666666667,
+              "maxQueryLimit": 2,
+              "fullContainerScans": 0,
+              "nodesPuts": 1500,
+              "changedNodeWrites": 750,
+              "changedNodeWritesPerMove": 1,
+              "outboxUpserts": 750,
+              "outboxUpsertsPerMove": 1,
+              "outboxPutKeysDistinct": 750,
+              "outboxDeletes": 0,
+              "outboxKeysOutsideMovedSet": 0,
+              "relabeledOrUnexpectedNodeWrites": 0,
+              "applyExternalContainerOrderCalls": 0,
+              "directWriteTransactions": 750,
+              "journalTransactions": 0,
+              "materializationTransactions": 0
+            },
+            "counters": {
+              "calls": 5249,
+              "callBreakdown": {
+                "open": 0,
+                "close": 0,
+                "read": 1499,
+                "readAll": 0,
+                "getByIndex": 750,
+                "getAllByIndex": 0,
+                "queryContainerPage": 2250,
+                "runTransaction": 750,
+                "total": 5249,
+                "dataPlaneCalls": 4499
+              },
+              "itemsReadOrVisited": 3763,
+              "itemsBreakdown": {
+                "read": 763,
+                "readAll": 0,
+                "getByIndex": 0,
+                "getAllByIndex": 0,
+                "queryContainerPage": 3000,
+                "total": 3763
+              },
+              "cursorRowsVisitedProxy": 3000,
+              "fullContainerScans": 0,
+              "outboxRowsRead": 14,
+              "outboxReadCalls": 750,
+              "journalTransactions": 0,
+              "materializationTransactions": 0,
+              "directWriteTransactions": 750,
+              "callBreakdownByStore": {
+                "read": {
+                  "exportOutbox": 750,
+                  "nodes": 749
+                },
+                "readAll": {},
+                "getByIndex": {
+                  "shadowLinks.byLogicalId": 750
+                },
+                "queryContainerPage": {
+                  "bench-session-main": 3000
+                }
+              },
+              "queryContainerPage": {
+                "calls": 2250,
+                "itemsReturned": 3000,
+                "averageItemsPerCall": 1.3333333333333333,
+                "averageLimitPerCall": 1.6666666666666667,
+                "maxLimit": 2,
+                "maxItems": 2,
+                "callsExceedingLimitCap": 0,
+                "fullContainerScans": 0
+              },
+              "transactions": {
+                "attempts": 750,
+                "readonlyAttempts": 0,
+                "readwriteAttempts": 750,
+                "failed": 0,
+                "journalTransactions": 0,
+                "strictJournalTransactions": 0,
+                "journalRowsWritten": 0,
+                "maxJournalRowsPerTransaction": 0,
+                "materializationTransactions": 0,
+                "materializationJournalRowsDeleted": 0,
+                "materializationTransactionsWithOutbox": 0,
+                "directWriteTransactions": 750,
+                "otherReadwriteTransactions": 0,
+                "maxOutboxPutsPerTransaction": 1,
+                "duplicateOutboxKeyTransactions": 0
+              },
+              "domainWrites": {
+                "nodesPuts": 1500,
+                "nodesFinalPositiveLabelPuts": 750,
+                "nodesTemporaryNegativeLabelPuts": 750,
+                "nodesDeletes": 0,
+                "exportOutboxUpserts": 750,
+                "exportOutboxDeletes": 0,
+                "liveLinksPuts": 0,
+                "sessionsPuts": 0,
+                "metaPuts": 750,
+                "exportOutboxPutKeysDistinct": 750
+              },
+              "writeOperations": {
+                "total": 3000,
+                "putByStore": {
+                  "exportOutbox": 750,
+                  "meta": 750,
+                  "nodes": 1500
+                },
+                "deleteByStore": {},
+                "clearByStore": {}
+              }
+            }
+          },
+          "combined": {
+            "operations": 1500,
+            "queryContainerPageCalls": 3000,
+            "queryContainerPageItems": 4500,
+            "averageQueryItemsPerOp": 3,
+            "maxQueryLimit": 2,
+            "fullContainerScans": 0,
+            "totalOutboxUpserts": 1500
+          }
+        },
+        "relabelMaintenance": {
+          "passed": true,
+          "metrics": {
+            "operations": 1500,
+            "seedAnchorCount": 60,
+            "relabelEventsTotal": 1829,
+            "relabelEventsPerOp": 1.2193333333333334,
+            "uniqueRelabeledExistingIds": 1279,
+            "relabeledSeedNodeCount": 60,
+            "relabeledSeedSample": [
+              "relabel-seed-0",
+              "relabel-seed-1",
+              "relabel-seed-2",
+              "relabel-seed-3",
+              "relabel-seed-4",
+              "relabel-seed-5",
+              "relabel-seed-6",
+              "relabel-seed-7",
+              "relabel-seed-8",
+              "relabel-seed-9",
+              "relabel-seed-10",
+              "relabel-seed-11"
+            ],
+            "changedNodeWrites": 3329,
+            "relabeledExistingNodeWrites": 1829,
+            "totalNodePutsIncludingTwoPhaseTemp": 6658,
+            "outboxUpserts": 1500,
+            "outboxUpsertsPerOp": 1,
+            "outboxDeletes": 0,
+            "outboxPutKeysDistinct": 1500,
+            "outboxWriteKeysOutsideCreated": 0,
+            "seededOutboxRowsUnchanged": true,
+            "seededNodesRevisionUnchanged": true,
+            "allRelabelEventsRevisionUnchanged": true,
+            "outboxRowsBeforeScenario": 3046,
+            "finalOutboxRowCount": 4546,
+            "outboxRowDeltaDuringScenario": 1500,
+            "expectedOutboxRowDelta": 1500,
+            "queryContainerPageCalls": 1560,
+            "queryContainerPageItems": 4913,
+            "averageQueryItemsPerOp": 3.275333333333333,
+            "maxQueryLimit": 33,
+            "queriesExceeding200ItemCap": 0,
+            "queriesExceeding200ItemCapProxy": 0,
+            "queryBoundNote": "Relabel maintenance operates on the dedicated relabel fixture container (seeded anchors + inserted tabs, not the N-node main container). LogicalRepository #fetchNearestLeft/Right intentionally expands relabel probes up to its hardcoded 1000-record page cap; calls above the 200-item ordinary-page proxy are reported here as observation, not ordinary-operation scans.",
+            "directWriteTransactions": 1500,
+            "journalTransactions": 0,
+            "materializationTransactions": 0
+          }
+        },
+        "directActionCommit": {
+          "passed": true,
+          "metrics": {
+            "operations": 1500,
+            "directWriteTransactions": 1500,
+            "journalTransactions": 0,
+            "materializationTransactions": 0,
+            "durableSettled": 1500,
+            "materializedSettled": 1500,
+            "receiptShapeValid": true,
+            "strictlyIncreasingSeq": true,
+            "immediateReadableCount": 1500,
+            "nodePuts": 3000,
+            "nodeFinalPositiveLabelPuts": 1500,
+            "nodeTemporaryNegativeLabelPuts": 1500,
+            "outboxUpserts": 1500,
+            "maxOutboxPutsPerTransaction": 1,
+            "duplicateOutboxKeyTransactions": 0,
+            "outboxRowsPersisted": 1,
+            "averageStoreCallsPerOp": 3.0006666666666666,
+            "averageItemsReadPerOp": 1
+          }
+        },
+        "outboxCoalescing": {
+          "passed": true,
+          "metrics": {
+            "operations": 1500,
+            "distinctLogicalTabs": 20,
+            "outboxRowsPersisted": 20,
+            "outboxRowsRead": 1500,
+            "outboxUpsertsIssued": 1500,
+            "outboxUpsertsPerOperation": 1,
+            "maxOutboxPutsPerTransaction": 1,
+            "duplicateOutboxKeyTransactions": 0,
+            "directWriteTransactions": 1500,
+            "journalTransactions": 0,
+            "materializationTransactions": 0,
+            "finalRevisionMismatches": 0,
+            "dirtyFlagMismatches": 0
+          }
         }
-      },
-      "invariants": {
-        "focusLiveTab_zeroBookmarkCalls": true,
-        "focusLiveTab_zeroContainerPageScans": true,
-        "focusLiveTab_zeroFullContainerIterations": true,
-        "focusLiveTab_allLiveLookupsResolved": true,
-        "focusLiveTab_noJournalOrMaterializationTransactions": true,
-        "focusLiveTab_readsBoundedByLiveTabs": true,
-        "metadataUpdate_zeroQueryContainerPageScans": true,
-        "metadataUpdate_zeroFullContainerScans": true,
-        "metadataUpdate_readsBoundedPerOp": true,
-        "metadataUpdate_writesOneNodeAndOutboxPerOp": true,
-        "ordinaryCreateAndMove_zeroFullContainerScans": true,
-        "ordinaryCreateAndMove_queryItemsBoundedPerOp": true,
-        "ordinaryCreateAndMove_createOutboxOneRowPerCreated": true,
-        "ordinaryCreateAndMove_moveOutboxOneRowPerMoved": true,
-        "ordinaryCreateAndMove_noRelabelOrExternalOrderDuringMoves": true,
-        "relabelMaintenance_relabelActuallyOccurred": true,
-        "relabelMaintenance_zeroOutboxDirtyOrRevisionChangesFromRelabel": true,
-        "relabelMaintenance_queryLimitHardCappedAt1000": true,
-        "journalGroupCommit_enqueueWritesSynchronous": true,
-        "journalGroupCommit_groupCommitsAmortized": true,
-        "journalGroupCommit_cleanJournalAndWatermarks": true,
-        "outboxCoalescing_rowsBoundedByDistinctDirtyTabs": true,
-        "outboxCoalescing_noDuplicateOutboxWritesPerTransaction": true,
-        "outboxCoalescing_cleanJournalAndNoFullScans": true,
-        "benchmark_zeroBookmarkApiCalls": true
       }
     }
   ],
-  "manualOneMillionRun": {
-    "status": "completed",
-    "command": "node --max-old-space-size=8192 test/benchmark_logical_store.mjs --n 1000000 --live 20 --operations 10000 --json",
-    "cwd": "C:/git/infinitabs/.worktrees/wave4-benchmark",
-    "nodeExitStatus": 0,
-    "wallElapsedSecondsIncludingNodeStartup": 4.487,
-    "run": {
-      "role": "Manual bounded-heap N=1000000 run (not CI)",
-      "command": "node --max-old-space-size=8192 test/benchmark_logical_store.mjs --n 1000000 --live 20 --operations 10000 --json",
-      "parameters": {
-        "n": 1000000,
-        "live": 20,
-        "operations": 10000,
-        "seed": 20261223,
-        "pipelineMaxBatchSize": 64,
-        "outboxCoalescingDistinctTabs": 20,
-        "mainSessionId": "bench-session-main",
-        "relabelSessionId": "bench-session-relabel",
-        "relabelSeedNodeCount": 400,
-        "relabelInsertsPerAnchorTarget": 25,
-        "maxBoundedQueryLimit": 200
-      },
-      "allInvariantsPassed": true,
-      "failedInvariants": [],
-      "durationMsInformational": 4346.5,
-      "scenarioDurationsMsInformational": {
-        "focusLiveTab": 32.61,
-        "metadataUpdate": 727.19,
-        "ordinaryCreateAndMove": 927.17,
-        "relabelMaintenance": 1450.4,
-        "journalGroupCommit": 105.56,
-        "outboxCoalescing": 188.43
-      },
-      "memory": {
-        "peakSampledRssBytes": 1085657088,
-        "peakSampledRssMiB": 1035.36,
-        "peakResourceUsageMaxRSSRaw": 1060140,
-        "peakResourceUsageMaxRSSUnit": "KiB (1024-byte units) on this Windows Node v24.22.2 host; verified empirically with a 20 x 10 MiB Buffer.alloc probe (maxRSS increased by ~194,724 KiB, not bytes)",
-        "peakResourceUsageMaxRSSInterpretedBytes": 1085583360,
-        "beforeScenarioMemory": {
-          "rssBytes": 1085657088,
-          "heapTotalBytes": 1004040192,
-          "heapUsedBytes": 891286672,
-          "externalBytes": 2066503,
-          "arrayBuffersBytes": 137487
-        },
-        "afterMemory": {
-          "rssBytes": 1085583360,
-          "heapTotalBytes": 1004040192,
-          "heapUsedBytes": 891249040,
-          "externalBytes": 2066503,
-          "arrayBuffersBytes": 137487
-        }
-      },
-      "bookmarkApiCalls": 0,
-      "focusLiveTab": {
-        "counts": {
-          "operations": 10000,
-          "liveTabs": 20,
-          "missingLookups": 0,
-          "nativeActivateCalls": 10000,
-          "bookmarkApiCalls": 0,
-          "averageStoreCallsPerOp": 0.002,
-          "averageItemsReadPerOp": 0.002,
-          "cacheStats": {
-            "nodeCacheSize": 20,
-            "containerSummaryCount": 0,
-            "liveNativeCount": 20,
-            "liveLogicalCount": 20,
-            "sessionCount": 2,
-            "cacheSize": 512
-          }
-        },
-        "counters": {
-          "calls": 20,
-          "itemsReadOrVisited": 20,
-          "queryContainerPageCalls": 0,
-          "fullContainerScans": 0
-        }
-      },
-      "metadataUpdate": {
-        "operations": 10000,
-        "strideUsed": 7813,
-        "queryContainerPageCalls": 0,
-        "queryContainerPageItems": 0,
-        "averageQueryItemsPerOp": 0,
-        "fullContainerScans": 0,
-        "averageStoreCallsPerOp": 5,
-        "averageItemsReadOrVisitedPerOp": 1,
-        "averageReadCallsPerOp": 3,
-        "nodesPuts": 20000,
-        "changedNodeWrites": 10000,
-        "outboxUpserts": 10000,
-        "journalTransactions": 10000,
-        "materializationTransactions": 10000
-      },
-      "ordinaryCreateAndMove": {
-        "creates": {
-          "operations": 5000,
-          "createdNodes": 5000,
-          "queryContainerPageCalls": 5000,
-          "queryContainerPageItems": 10000,
-          "averageQueryItemsPerOp": 2,
-          "averageStoreCallsPerOp": 8,
-          "maxQueryLimit": 2,
-          "fullContainerScans": 0,
-          "outboxUpserts": 5000,
-          "outboxUpsertRowsPerCreate": 1,
-          "nodesPuts": 10000,
-          "changedNodeWrites": 5000,
-          "relabeledOrUnexpectedNodeWrites": 0,
-          "outboxKeysOutsideCreated": 0,
-          "journalTransactions": 5000,
-          "materializationTransactions": 5000
-        },
-        "moves": {
-          "operations": 5000,
-          "movedNodes": 5000,
-          "moveNoopReceipts": 0,
-          "queryContainerPageCalls": 15000,
-          "queryContainerPageItems": 20000,
-          "averageQueryCallsPerOp": 3,
-          "averageQueryItemsPerOp": 4,
-          "averageStoreCallsPerOp": 8,
-          "maxQueryLimit": 2,
-          "fullContainerScans": 0,
-          "nodesPuts": 10000,
-          "changedNodeWrites": 5000,
-          "changedNodeWritesPerMove": 1,
-          "outboxUpserts": 5000,
-          "outboxUpsertsPerMove": 1,
-          "outboxPutKeysDistinct": 5000,
-          "outboxDeletes": 0,
-          "outboxKeysOutsideMovedSet": 0,
-          "relabeledOrUnexpectedNodeWrites": 0,
-          "applyExternalContainerOrderCalls": 0,
-          "journalTransactions": 5000,
-          "materializationTransactions": 5000
-        },
-        "combined": {
-          "operations": 10000,
-          "queryContainerPageCalls": 20000,
-          "queryContainerPageItems": 30000,
-          "averageQueryItemsPerOp": 3,
-          "maxQueryLimit": 2,
-          "fullContainerScans": 0,
-          "totalOutboxUpserts": 10000
-        }
-      },
-      "relabelMaintenance": {
-        "operations": 10000,
-        "seedAnchorCount": 400,
-        "relabelEventsTotal": 12389,
-        "relabelEventsPerOp": 1.2389,
-        "uniqueRelabeledExistingIds": 8589,
-        "relabeledSeedNodeCount": 400,
-        "relabeledSeedSample": [
-          "relabel-seed-0",
-          "relabel-seed-1",
-          "relabel-seed-2",
-          "relabel-seed-3",
-          "relabel-seed-4",
-          "relabel-seed-5",
-          "relabel-seed-6",
-          "relabel-seed-7",
-          "relabel-seed-8",
-          "relabel-seed-9",
-          "relabel-seed-10",
-          "relabel-seed-11"
-        ],
-        "changedNodeWrites": 22389,
-        "relabeledExistingNodeWrites": 12389,
-        "totalNodePutsIncludingTwoPhaseTemp": 44778,
-        "outboxUpserts": 10000,
-        "outboxUpsertsPerOp": 1,
-        "outboxDeletes": 0,
-        "outboxPutKeysDistinct": 10000,
-        "outboxWriteKeysOutsideCreated": 0,
-        "seededOutboxRowsUnchanged": true,
-        "seededNodesRevisionUnchanged": true,
-        "allRelabelEventsRevisionUnchanged": true,
-        "outboxRowsBeforeScenario": 20366,
-        "finalOutboxRowCount": 30366,
-        "outboxRowDeltaDuringScenario": 10000,
-        "expectedOutboxRowDelta": 10000,
-        "queryContainerPageCalls": 10400,
-        "queryContainerPageItems": 32963,
-        "averageQueryItemsPerOp": 3.2963,
-        "maxQueryLimit": 33,
-        "queriesExceeding200ItemCap": 0,
-        "queriesExceeding200ItemCapProxy": 0,
-        "queryBoundNote": "Relabel maintenance operates on the dedicated relabel fixture container (seeded anchors + inserted tabs, not the N-node main container). MutationPipeline/LogicalRepository #fetchNearestLeft/Right intentionally expands relabel probes up to its hardcoded 1000-record page cap; calls above the 200-item ordinary-page proxy are reported here as observation, not ordinary-operation scans.",
-        "journalTransactions": 10000,
-        "materializationTransactions": 10000
-      },
-      "journalGroupCommit": {
-        "operations": 10000,
-        "maxBatchSize": 64,
-        "enqueueWritesSynchronous": true,
-        "enqueueSyncMsInformational": 37.754,
-        "durableBarrierMsInformational": 105.173,
-        "materializedBarrierMsInformational": 105.179,
-        "durableSettled": 10000,
-        "materializedSettled": 10000,
-        "journalTransactions": 157,
-        "expectedJournalTransactions": 157,
-        "journalTransactionsPerOperation": 0.0157,
-        "journalRowsWritten": 10000,
-        "maxJournalRowsPerTransaction": 64,
-        "materializationTransactions": 157,
-        "materializationJournalRowsDeleted": 10000,
-        "journalRowsPendingAfter": 0,
-        "health": {
-          "initialized": true,
-          "closed": false,
-          "pendingCount": 0,
-          "lastAllocatedSeq": 10000,
-          "lastMaterializedSeq": 10000,
-          "strictDurabilitySupported": true,
-          "strictDurabilityRequests": 0,
-          "terminalError": null,
-          "initError": null
-        },
-        "pendingCountAfter": 0
-      },
-      "outboxCoalescing": {
-        "operations": 10000,
-        "distinctLogicalTabs": 20,
-        "outboxRowsPersisted": 20,
-        "outboxRowsRead": 20,
-        "outboxUpsertsIssued": 3136,
-        "outboxUpsertsPerOperation": 0.3136,
-        "maxOutboxPutsPerTransaction": 20,
-        "duplicateOutboxKeyTransactions": 0,
-        "upperBoundCoalescedUpserts": 3140,
-        "finalRevisionMismatches": 0,
-        "dirtyFlagMismatches": 0,
-        "journalTransactions": 157,
-        "materializationTransactions": 157,
-        "journalRowsPendingAfter": 0,
-        "pendingCountAfter": 0,
-        "health": {
-          "initialized": true,
-          "closed": false,
-          "pendingCount": 0,
-          "lastAllocatedSeq": 10000,
-          "lastMaterializedSeq": 10000,
-          "strictDurabilitySupported": true,
-          "strictDurabilityRequests": 0,
-          "terminalError": null,
-          "initError": null
-        }
-      },
-      "invariants": {
-        "focusLiveTab_zeroBookmarkCalls": true,
-        "focusLiveTab_zeroContainerPageScans": true,
-        "focusLiveTab_zeroFullContainerIterations": true,
-        "focusLiveTab_allLiveLookupsResolved": true,
-        "focusLiveTab_noJournalOrMaterializationTransactions": true,
-        "focusLiveTab_readsBoundedByLiveTabs": true,
-        "metadataUpdate_zeroQueryContainerPageScans": true,
-        "metadataUpdate_zeroFullContainerScans": true,
-        "metadataUpdate_readsBoundedPerOp": true,
-        "metadataUpdate_writesOneNodeAndOutboxPerOp": true,
-        "ordinaryCreateAndMove_zeroFullContainerScans": true,
-        "ordinaryCreateAndMove_queryItemsBoundedPerOp": true,
-        "ordinaryCreateAndMove_createOutboxOneRowPerCreated": true,
-        "ordinaryCreateAndMove_moveOutboxOneRowPerMoved": true,
-        "ordinaryCreateAndMove_noRelabelOrExternalOrderDuringMoves": true,
-        "relabelMaintenance_relabelActuallyOccurred": true,
-        "relabelMaintenance_zeroOutboxDirtyOrRevisionChangesFromRelabel": true,
-        "relabelMaintenance_queryLimitHardCappedAt1000": true,
-        "journalGroupCommit_enqueueWritesSynchronous": true,
-        "journalGroupCommit_groupCommitsAmortized": true,
-        "journalGroupCommit_cleanJournalAndWatermarks": true,
-        "outboxCoalescing_rowsBoundedByDistinctDirtyTabs": true,
-        "outboxCoalescing_noDuplicateOutboxWritesPerTransaction": true,
-        "outboxCoalescing_cleanJournalAndNoFullScans": true,
-        "benchmark_zeroBookmarkApiCalls": true
-      }
-    }
+  "crossScaleSummary": {
+    "metadataAverageStoreCallsPerOp": {
+      "N20000": 3.9993333333333334,
+      "N80000": 4
+    },
+    "metadataDirectWriteTransactions": {
+      "N20000": 1500,
+      "N80000": 1500,
+      "expectedPerRun": 1500
+    },
+    "directActionTransactions": {
+      "N20000": 1500,
+      "N80000": 1500
+    },
+    "outboxRowsPersisted": {
+      "N20000": 1,
+      "N80000": 1
+    },
+    "journalOrMaterializationTransactions": 0
   },
-  "additionalHardwareAndLimiters": {
-    "machine": "12th Gen Intel Core i7-12700H, 20 logical CPUs, 68,388,900,864 bytes total RAM (~63.7 GiB), Windows x64, Node v24.22.2.",
-    "hostConcurrency": "Other orchestration workers ran concurrently on the host during these runs; wall-clock durations are informational and machine-load dependent.",
-    "untestedScenarios": [
-      "Real Chromium IndexedDB B-tree page/disk latency and browser process memory at 1M rows are not represented by this in-memory ScalableMemoryDriver benchmark (real Chromium fault injection covers only correctness at small scale).",
-      "A concentrated single-anchor relabel stress beyond ~9,727 midpoint insertions hits a pre-existing repository chunking/relabel ConstraintError when a whole-container relabel exceeds one 64-chunk pipeline materialization batch (>6,400 node writes). Production src was read-only for this lane; this boundary is reported as a limitation/finding rather than fixed."
-    ]
-  }
+  "manualOneMillionRun": {
+    "status": "deferred-not-rerun-on-direct-write-candidate",
+    "note": "The historical pipeline-era 1,000,000-row result is superseded and was not rerun here. The committed suite covers CI-scale 20,000/80,000 operation-count invariants; rerun a manual bounded-heap 1,000,000 benchmark and a real Chromium 1,000,000-row IndexedDB scale measurement before claiming that scale."
+  },
+  "additionalBoundaries": [
+    "This evidence measures algorithmic operation counts through an in-memory driver around the real direct-write LogicalRepository, not Chromium B-tree, disk or bookmark serialization throughput.",
+    "Real Chromium 1,000,000-node IndexedDB latency/memory and large-bookmark export serialization profiling remain deferred; real Chromium fault/migration/action-time evidence is recorded separately in test/verification/indexeddb-core.md."
+  ],
+  "featureCommit": "68706c00778aa87879bd9d8e39149637d29654c3",
+  "benchmarkRunCommit": "68706c00778aa87879bd9d8e39149637d29654c3"
 }
