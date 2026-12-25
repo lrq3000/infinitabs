@@ -578,6 +578,7 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
         ]);
         await sessionService.bindWindowToSession(switchWin, sessionA.sessionId);
         await waitFor(async () => (await repository.getLiveLinksForWindow(switchWin)).length === 3, 'session A tabs imported');
+        const sourceTabIds = (await chrome.tabs.query({ windowId: switchWin })).map(tab => tab.id);
 
         // Observe bridge classification without stubbing production logic: wrap tabs.create only to capture the tab handed to onCreated.
         const bridgeObservations = [];
@@ -591,9 +592,11 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
         };
         // Observe tab counts on every real removal to prove the window never drops to zero native tabs.
         const removeSamples = [];
+        const removeCalls = [];
         const originalRemove = chrome.tabs.remove.bind(chrome.tabs);
         chrome.tabs.remove = async (tabIds, ...rest) => {
-            const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+            const ids = Array.isArray(tabIds) ? [...tabIds] : [tabIds];
+            removeCalls.push(ids);
             for (const tabId of ids) {
                 let before = null;
                 let windowId = null;
@@ -625,6 +628,7 @@ FLOW_SCRIPT = r"""async ({ baseUrl, databaseName }) => {
         check('switch mounted session B lastActive logical tab', switchResult.mountedLogicalId === b2.logicalId
             && finalTabs.some(tab => tab.url === `${baseUrl}/b-two?title=B%20Two`),
             { switchResult, expectedLogicalId: b2.logicalId, finalTabs: finalTabs.map(tab => ({ id: tab.id, url: tab.url, pendingUrl: tab.pendingUrl, status: tab.status })) });
+        check('switch closed all source native tabs in one remove call', removeCalls.some(ids => ids.length === sourceTabIds.length && sourceTabIds.every(tabId => ids.includes(tabId))), { removeCalls, sourceTabIds });
         check('switch left window with a surviving native tab and observed target removals', finalTabs.length >= 1
             && removeSamples.some(sample => sample.windowId === switchWin && Number.isSafeInteger(sample.before) && sample.before >= 2)
             && removeSamples.every(sample => sample.windowId !== null && Number.isSafeInteger(sample.before) && sample.before >= 2), { removeSamples, finalTabs: finalTabs.length });

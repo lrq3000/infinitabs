@@ -656,3 +656,25 @@ test('restoreSession allowTakeover defers conflicting container deletion until s
     const workContainer = containersAfter.find(container => container.containerId === work.sessionId);
     assert.equal(workContainer.bookmarkContainerId, otherFolder.id);
 });
+
+test('discoverRoot finds legacy InfiniTabs roots under Other Bookmarks and prefers a current-title root in the Bookmarks bar', async () => {
+    const simulator = new ChromeBookmarkSimulator();
+    const gateway = new BookmarkGateway({ chrome: { bookmarks: simulator } });
+    const store = new MemoryLogicalDriver();
+    const importer = new BookmarkImporter({ gateway, domain: {}, shadowStore: store });
+    const otherRoot = await simulator.create({ parentId: '2', title: 'InfiniTabs Sessions' });
+    const discoveredInOther = await importer.discoverRoot();
+    assert.equal(discoveredInOther.rootId, otherRoot.id, 'legacy Chrome default parent Other Bookmarks must be discovered');
+    assert.ok(discoveredInOther.candidates.some(candidate => candidate.id === otherRoot.id && candidate.parentId === '2'));
+    const barRoot = await simulator.create({ parentId: '1', title: 'InfiniTabs Sessions' });
+    const discoveredBoth = await importer.discoverRoot();
+    assert.equal(discoveredBoth.rootId, barRoot.id, 'current root under Bookmarks bar remains preferred when duplicates exist');
+    assert.equal(discoveredBoth.candidates.filter(candidate => candidate.title === 'InfiniTabs Sessions').length, 2);
+
+    const legacySimulator = new ChromeBookmarkSimulator();
+    const legacyGateway = new BookmarkGateway({ chrome: { bookmarks: legacySimulator } });
+    const legacyImporter = new BookmarkImporter({ gateway: legacyGateway, domain: {}, shadowStore: new MemoryLogicalDriver() });
+    const legacyOtherRoot = await legacySimulator.create({ parentId: '2', title: 'LazyTabs Sessions' });
+    const discoveredLegacy = await legacyImporter.discoverRoot();
+    assert.equal(discoveredLegacy.rootId, legacyOtherRoot.id, 'legacy LazyTabs root under Other Bookmarks must be discovered');
+});

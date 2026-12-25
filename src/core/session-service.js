@@ -284,11 +284,7 @@ export class SessionService {
             if (!Number.isFinite(linkWindowId) || linkWindowId !== numericWindowId) return null;
             return candidate;
         };
-        const resolveAll = async () => {
-            const resolved = [];
-            for (const tab of candidateTabs) resolved.push(await resolveLogicalId(tab.id));
-            return resolved;
-        };
+        const resolveAll = async () => Promise.all(candidateTabs.map(tab => resolveLogicalId(tab.id)));
         let resolvedIds = await resolveAll();
         if (resolvedIds.some(logicalId => !logicalId)) {
             if (this.liveSync && typeof this.liveSync.syncWindowToSession === 'function') {
@@ -300,21 +296,21 @@ export class SessionService {
             resolvedIds = await resolveAll();
         }
         // Resolve every logical record before mutating anything so an unmapped tab fails the whole save with native tabs still open.
-        const updates = [];
-        for (let index = 0; index < candidateTabs.length; index += 1) {
-            const tab = candidateTabs[index];
+        const updates = await Promise.all(candidateTabs.map(async (tab, index) => {
             const logicalId = resolvedIds[index];
             if (!logicalId) throw new Error(SAVE_BEFORE_UNLOAD_ERROR);
             const node = await this.repository.getNode(logicalId);
             if (!node) throw new Error(SAVE_BEFORE_UNLOAD_ERROR);
             const url = tab.pendingUrl || tab.url || node.url || '';
             const title = typeof tab.title === 'string' && tab.title.length > 0 ? tab.title : (node.title ?? '');
-            updates.push({ logicalId, url, title });
-        }
-        for (const update of updates) {
+            return { logicalId, url, title };
+        }));
+        // Start every metadata write together so MutationPipeline can group-commit/materialize the burst instead of
+        // paying one serial journal+materialization round trip per source tab before a session switch.
+        await Promise.all(updates.map(async update => {
             const receipt = await this.repository.updateTabMetadata(update.logicalId, { url: update.url, title: update.title });
             if (receipt && typeof receipt === 'object' && receipt.materialized) await receipt.materialized;
-        }
+        }));
     }
 
     /**

@@ -3,6 +3,7 @@
 
 import { parseGroupTitle as defaultParseGroupTitle } from '../utils.js';
 import { computeBookmarkOrderHash } from './bookmark-shadow.js';
+import { discoverBookmarkRootFolders } from './bookmark-gateway.js';
 
 // Spacing between consecutive item labels in a container, matching the LABEL_GAP exported by order-labels.js on the sibling integration branch. Kept as a local constant here because order-labels.js is not merged into this planner branch yet; integration should reuse the shared symbol. Large spacing leaves midpoint room between labels for cheap future insertions without renumbering siblings.
 export const IMPORT_LABEL_GAP = 1048576;
@@ -350,12 +351,27 @@ export class BookmarkImporter {
     }
 
     /**
-     * Locates the InfiniTabs Sessions bookmark root (falling back to legacy LazyTabs Sessions title only when no exact
-     * current title exists) among top-level bookmark-bar folders and returns all candidate duplicates without merging them.
+     * Lists direct session subfolders under one bookmark root without reading every session subtree. Used by legacy
+     * migration to enumerate all saved session folders, including ones not referenced by window/workspace storage.
+     */
+    async listSessionFolders({ rootBookmarkId } = {}) {
+        if (typeof rootBookmarkId !== 'string' || rootBookmarkId.length === 0) {
+            throw new TypeError('listSessionFolders requires a rootBookmarkId');
+        }
+        const children = await this._gateway.getChildren(rootBookmarkId);
+        return (Array.isArray(children) ? children : [])
+            .filter(child => child && child.url == null)
+            .map(child => ({ id: child.id, title: child.title ?? '', parentId: child.parentId ?? rootBookmarkId }));
+    }
+
+    /**
+     * Locates InfiniTabs Sessions bookmark roots under Chromium's top-level bookmark folders (including Other
+     * Bookmarks, where legacy versions created the root by default), falling back to legacy LazyTabs Sessions title
+     * only when no exact current title exists. Returns all candidates without merging duplicates.
      */
     async discoverRoot({ rootTitle = 'InfiniTabs Sessions', oldTitle = 'LazyTabs Sessions', rootBookmarkId = null } = {}) {
         if (rootBookmarkId !== null && rootBookmarkId !== undefined) {
-            // Explicit rootBookmarkId: verify that exact folder via gateway.get without scanning the bookmark bar subtree.
+            // Explicit rootBookmarkId: verify that exact folder via gateway.get without scanning top-level folders.
             let node = null;
             try {
                 node = await this._gateway.get(rootBookmarkId);
@@ -368,15 +384,7 @@ export class BookmarkImporter {
                 candidates: [{ id: node.id, title: node.title, parentId: node.parentId ?? null }]
             };
         }
-        const barSubtree = await this._gateway.getSubTree('1');
-        const children = Array.isArray(barSubtree?.children) ? barSubtree.children : [];
-        const candidates = children
-            .filter(child => child.url == null && (child.title === rootTitle || child.title === oldTitle))
-            .map(child => ({ id: child.id, title: child.title, parentId: barSubtree.id ?? '1' }));
-        const exact = candidates.find(candidate => candidate.title === rootTitle);
-        if (exact) return { rootId: exact.id, candidates };
-        const legacy = candidates.find(candidate => candidate.title === oldTitle);
-        return { rootId: legacy?.id ?? null, candidates };
+        return discoverBookmarkRootFolders(this._gateway, { rootTitle, oldTitle });
     }
 
     async _deriveContainerOrderHashes(plan) {

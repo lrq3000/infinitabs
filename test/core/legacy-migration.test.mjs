@@ -180,7 +180,8 @@ test('migrates legacy windowToSession bookmark folder IDs into UUID sessions wit
     assert.deepEqual(checkpoint, {
         completedLegacyFolderIds: [seeded.work.id, seeded.personal.id],
         done: true,
-        sessionMap: { [seeded.work.id]: workSessionId, [seeded.personal.id]: personalSessionId }
+        sessionMap: { [seeded.work.id]: workSessionId, [seeded.personal.id]: personalSessionId },
+        bookmarkRootScanDone: true
     });
 
     // Source bookmark folder tree untouched: identical tree snapshot and zero bookmark write calls.
@@ -404,7 +405,8 @@ test('resumes after an interruption midway through the second legacy session wit
     assert.deepEqual(harness.storage.data['legacyMigration.v1'], {
         completedLegacyFolderIds: [seeded.work.id, seeded.personal.id],
         done: true,
-        sessionMap: { [seeded.work.id]: windowMap['101'], [seeded.personal.id]: windowMap['102'] }
+        sessionMap: { [seeded.work.id]: windowMap['101'], [seeded.personal.id]: windowMap['102'] },
+        bookmarkRootScanDone: true
     });
     assert.equal(harness.instrumentation.writes().length, 0);
 });
@@ -506,7 +508,7 @@ test('stale legacy bookmark folder produces a warning, unbinds safely, and lets 
 
     assert.equal(result.ran, true);
     assert.equal(result.migratedBindings, 1);
-    assert.equal(result.migratedSessions, 1);
+    assert.equal(result.migratedSessions, 2);
     assert.equal(result.warnings.length, 1);
     assert.match(result.warnings[0], /99999/);
     assert.equal(harness.logs.some(line => line.includes('99999')), true);
@@ -514,7 +516,7 @@ test('stale legacy bookmark folder produces a warning, unbinds safely, and lets 
     const windowMap = harness.storage.data.windowToSession;
     assert.equal(Object.prototype.hasOwnProperty.call(windowMap, '101'), false, 'stale binding is removed');
     assert.ok(await harness.repo.getSession(windowMap['102']));
-    assert.equal((await harness.repo.listSessions()).length, 1);
+    assert.equal((await harness.repo.listSessions()).length, 2);
     assert.equal(harness.storage.data['legacyMigration.v1'].done, true);
     assert.equal(harness.instrumentation.writes().length, 0);
 });
@@ -582,7 +584,7 @@ test('workspaceHistory, favoriteWorkspaces, and lastKnownWorkspace session IDs a
 
     assert.equal(result.ran, true);
     assert.equal(result.migratedBindings, 1);
-    assert.equal(result.migratedSessions, 1);
+    assert.equal(result.migratedSessions, 2);
     // Changed records: workspaceHistory[0], workspaceHistory[1], favoriteWorkspaces[0], lastKnownWorkspace => 4.
     assert.equal(result.migratedWorkspaces, 4);
     assert.equal(result.warnings.length, 1);
@@ -708,8 +710,98 @@ test('missing importer leaves legacy bindings untouched with a warning and a ret
     });
     assert.equal(second.ran, true);
     assert.equal(second.migratedBindings, 1);
-    assert.equal(second.migratedSessions, 1);
+    assert.equal(second.migratedSessions, 2);
     assert.notEqual(harness.storage.data.windowToSession['101'], seeded.work.id);
     assert.equal(harness.storage.data['legacyMigration.v1'].done, true);
+    assert.equal(harness.instrumentation.writes().length, 0);
+});
+
+test('imports every saved bookmark session folder under a legacy Other Bookmarks root, including unreferenced sessions', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const root = await simulator.create({ parentId: '2', title: 'InfiniTabs Sessions' });
+    const work = await simulator.create({ parentId: root.id, title: 'Work Session' });
+    await simulator.create({ parentId: work.id, title: 'Work tab', url: 'https://work.example/' });
+    const personal = await simulator.create({ parentId: root.id, title: 'Personal' });
+    await simulator.create({ parentId: personal.id, title: 'Personal tab', url: 'https://personal.example/' });
+    const harness = await createHarness({
+        simulator,
+        storageData: { windowToSession: { '101': work.id } }
+    });
+    harness.instrumentation.calls.length = 0;
+    const result = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: harness.importer,
+        logger: harness.logger
+    });
+    assert.equal(result.ran, true);
+    assert.equal(result.migratedBindings, 1);
+    assert.equal(result.migratedSessions, 2);
+    assert.deepEqual(result.warnings, []);
+    const sessions = await harness.repo.listSessions();
+    assert.deepEqual(sessions.map(session => session.name).sort(), ['Personal', 'Work Session']);
+    const workSession = sessions.find(session => session.name === 'Work Session');
+    const personalSession = sessions.find(session => session.name === 'Personal');
+    assert.equal(harness.storage.data.windowToSession['101'], workSession.sessionId);
+    assert.ok(await harness.repo.getSession(personalSession.sessionId));
+    const personalNodes = await harness.driver.getAllByIndex('nodes', 'bySessionId', personalSession.sessionId);
+    assert.equal(personalNodes.some(node => node.url === 'https://personal.example/'), true);
+    assert.equal(harness.storage.data['legacyMigration.v1'].done, true);
+    assert.equal(harness.storage.data['legacyMigration.v1'].bookmarkRootScanDone, true);
+    assert.equal(harness.instrumentation.writes().length, 0);
+});
+
+test('one-time recovery scan imports previously skipped bookmark sessions for an existing v1 checkpoint and then stays zero-read', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const root = await simulator.create({ parentId: '2', title: 'InfiniTabs Sessions' });
+    const work = await simulator.create({ parentId: root.id, title: 'Work' });
+    await simulator.create({ parentId: work.id, title: 'Work tab', url: 'https://work-recovery.example/' });
+    const personal = await simulator.create({ parentId: root.id, title: 'Personal' });
+    await simulator.create({ parentId: personal.id, title: 'Personal tab', url: 'https://personal-recovery.example/' });
+    const harness = await createHarness({ simulator, storageData: {} });
+    const existing = await harness.repo.createSession({ name: 'Work' });
+    await existing.materialized;
+    const workSessionId = existing.value.sessionId;
+    harness.storage.data.windowToSession = { '101': workSessionId };
+    harness.storage.data['legacyMigration.v1'] = {
+        completedLegacyFolderIds: [work.id],
+        done: true,
+        sessionMap: { [work.id]: workSessionId }
+    };
+    harness.instrumentation.calls.length = 0;
+    const result = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: harness.importer,
+        logger: harness.logger
+    });
+    assert.equal(result.ran, true);
+    assert.equal(result.migratedBindings, 0);
+    assert.equal(result.migratedSessions, 2);
+    const sessions = await harness.repo.listSessions();
+    assert.deepEqual(sessions.map(session => session.name).sort(), ['Personal', 'Work']);
+    const personalSession = sessions.find(session => session.name === 'Personal');
+    const personalNodes = await harness.driver.getAllByIndex('nodes', 'bySessionId', personalSession.sessionId);
+    assert.equal(personalNodes.some(node => node.url === 'https://personal-recovery.example/'), true);
+    assert.equal(harness.storage.data.windowToSession['101'], workSessionId);
+    assert.equal(harness.storage.data['legacyMigration.v1'].done, true);
+    assert.equal(harness.storage.data['legacyMigration.v1'].bookmarkRootScanDone, true);
+    assert.equal(harness.instrumentation.writes().length, 0);
+
+    const forbiddenCalls = [];
+    const explodingImporter = {
+        discoverRoot: async () => { forbiddenCalls.push('discoverRoot'); throw new Error('completed migration must not rescan bookmarks'); },
+        importInitialFromBookmarks: async () => { forbiddenCalls.push('importInitialFromBookmarks'); throw new Error('completed migration must not import again'); }
+    };
+    harness.instrumentation.calls.length = 0;
+    const second = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: explodingImporter,
+        logger: harness.logger
+    });
+    assert.equal(second.ran, false);
+    assert.deepEqual(forbiddenCalls, []);
+    assert.equal(harness.instrumentation.calls.length, 0);
     assert.equal(harness.instrumentation.writes().length, 0);
 });

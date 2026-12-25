@@ -53,6 +53,7 @@ jobs:
           python test/verify_session_service.py --artifacts-dir evidence
           python test/verify_session_live_integration.py --artifacts-dir evidence
           python test/verify_indexeddb_live_flows.py --artifacts-dir evidence
+          python test/verify_legacy_migration.py --artifacts-dir evidence
           python test/verify_core_fault_injection.py --artifacts-dir evidence
       - name: Chromium sidebar, MRU and options regressions
         run: |
