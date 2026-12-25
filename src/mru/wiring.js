@@ -103,18 +103,23 @@ export async function captureLogicalDeletionWithStore({ recoveryStore, recencySt
     if (!recoveryStore) throw new TypeError('captureLogicalDeletionWithStore requires recoveryStore');
     const receipt = consent ?? recoveryStore.consentAtReceipt();
     const snapshots = Array.isArray(nodesOrSnapshots) ? nodesOrSnapshots : [nodesOrSnapshots];
+    // Apply the same consent/epoch short-circuit as the adapter: disabled or stale consent returns before any recency work.
+    const resolvedConsent = await recoveryStore.authorizeCapture(receipt);
+    if (!resolvedConsent) return;
     if (recencyStore?.ready) await recencyStore.ready();
-    const visits = new Map((recencyStore?.entries?.() || []).map(record => [record.logicalId, record]));
+    if (!recoveryStore.permits(resolvedConsent)) return;
     for (const snapshot of snapshots) {
+        if (!recoveryStore.permits(resolvedConsent)) return;
         if (!snapshot || typeof snapshot !== 'object' || snapshot.kind === 'group') continue;
         if (typeof snapshot.url !== 'string' || snapshot.url.length === 0) continue;
         const logicalId = typeof snapshot.logicalId === 'string' && snapshot.logicalId.length ? snapshot.logicalId : null;
+        const visitLastViewedAt = typeof recencyStore?.lastViewedAt === 'function' ? recencyStore.lastViewedAt(logicalId) : null;
         await recoveryStore.capture({
             title: snapshot.title ?? snapshot.name ?? '',
             url: snapshot.url,
             sourceSessionId: snapshot.sourceSessionId ?? snapshot.sessionId ?? null,
-            lastViewedAt: snapshot.lastViewedAt ?? visits.get(logicalId)?.lastViewedAt ?? clock(),
+            lastViewedAt: snapshot.lastViewedAt ?? visitLastViewedAt ?? clock(),
             logicalId
-        }, receipt);
+        }, resolvedConsent);
     }
 }

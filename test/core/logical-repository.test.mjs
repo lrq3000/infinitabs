@@ -557,6 +557,35 @@ test('live links maintain maps, persisted markers, transfer deltas and replaceme
     assert.equal(repo.liveByLogicalId.get(tabB.value.logicalId).has(22), true);
 });
 
+test('deleting a logical tab cleans only its live links through the logical-to-native ownership map', async () => {
+    const { repo, driver } = await createHarness({ createUuid: createUuidFactory('cleanup') });
+    const session = await createSessionAndFlush(repo, 'Cleanup');
+    const target = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://target', title: 'Target' });
+    await target.materialized;
+    const survivor = await repo.createTab({ sessionId: session.sessionId, containerId: session.sessionId, url: 'https://survivor', title: 'Survivor' });
+    await survivor.materialized;
+    for (const [nativeTabId, index] of [[101, 0], [102, 1]]) {
+        const attached = await repo.attachLive({ nativeTabId, windowId: 1, groupId: -1, url: 'https://target', title: 'Target', index }, target.value.logicalId);
+        await attached.materialized;
+    }
+    const attachedSurvivor = await repo.attachLive({ nativeTabId: 201, windowId: 1, groupId: -1, url: 'https://survivor', title: 'Survivor', index: 2 }, survivor.value.logicalId);
+    await attachedSurvivor.materialized;
+    const events = [];
+    repo.onDomainEvent(event => events.push(event));
+    const deletion = await repo.deleteNodes([target.value.logicalId]);
+    await deletion.materialized;
+    assert.equal(await driver.read('liveLinks', 101), undefined, 'first attached live link for the deleted logical tab is removed');
+    assert.equal(await driver.read('liveLinks', 102), undefined, 'second attached live link for the deleted logical tab is removed');
+    assert.equal((await driver.read('liveLinks', 201)).logicalId, survivor.value.logicalId, 'another logical tab live link remains');
+    assert.deepEqual(await repo.getLiveLinksForLogical(target.value.logicalId), []);
+    assert.deepEqual((await repo.getLiveLinksForLogical(survivor.value.logicalId)).map(link => link.nativeTabId), [201]);
+    assert.equal(repo.liveByLogicalId.has(target.value.logicalId), false);
+    assert.equal(repo.liveByNativeTabId.has(101), false);
+    assert.equal(repo.liveByNativeTabId.has(102), false);
+    assert.equal(repo.liveByNativeTabId.get(201), survivor.value.logicalId);
+    assert.ok(events.some(event => event.type === 'live-change' && event.logicalId === target.value.logicalId && event.liveTabIds.length === 0), 'deleting a live logical tab still emits the live-change event');
+});
+
 test('external-import methods preserve unrelated outbox flags, add no outbox rows and resolve after materialization', async () => {
     const { repo, driver } = await createHarness({ createUuid: createUuidFactory('e') });
     const session = await createSessionAndFlush(repo, 'External');

@@ -1392,12 +1392,11 @@ export class LogicalRepository {
     }
 
     async #removeLiveLinksForLogical(plan, logicalId) {
+        // Committed links are indexed by logicalId in #liveLogicalToNatives (updated in lockstep by the live record
+        // cache helpers), so only plan.liveChanges needs a small overlay for links attached earlier in this same plan.
         const nativeIds = new Set(this.#liveLogicalToNatives.get(logicalId) ?? []);
         for (const [nativeTabId, link] of plan.liveChanges) {
             if (link?.logicalId === logicalId) nativeIds.add(nativeTabId);
-        }
-        for (const [nativeTabId, link] of this.#liveRecordsByNative) {
-            if (link.logicalId === logicalId) nativeIds.add(nativeTabId);
         }
         if (nativeIds.size === 0) return;
         let changed = false;

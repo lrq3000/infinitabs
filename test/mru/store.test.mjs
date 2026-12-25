@@ -93,6 +93,23 @@ test('shadowLinks resolver resolves numeric and string bookmark IDs through the 
     assert.equal(resolved.get('missing'), null);
 });
 
+test('visitFor and lastViewedAt read one logical visit without enumerating the recency history', async () => {
+    const storage = new MemoryStorage();
+    const store = new RecencyStore({ storage, clock: () => 50 });
+    await store.ready();
+    await store.touch('logical-a');
+    await store.touch('logical-b');
+    const entries = store.entries.bind(store);
+    store.entries = () => { throw new Error('single-visit lookup must not enumerate entries'); };
+    assert.equal(store.visitFor('logical-a')?.lastViewedAt, 50);
+    assert.equal(store.lastViewedAt('logical-a'), 50);
+    assert.equal(store.visitFor('missing'), null);
+    assert.equal(store.lastViewedAt('missing'), null);
+    assert.equal(store.visitFor(null), null);
+    assert.equal(store.lastViewedAt(undefined), null);
+    assert.deepEqual(entries().map(entry => entry.logicalId), ['logical-b', 'logical-a']);
+});
+
 test('disabled recovery collects nothing, including after hydration', async () => {
     assert.equal(typeof RecoveryStore, 'function');
     const storage = new MemoryStorage();

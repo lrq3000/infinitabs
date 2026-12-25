@@ -852,6 +852,75 @@ test('MOVE_LOGICAL_TABS moves repository nodes and live native tabs, preserves g
     assert.equal(sumBookmarkCalls(chrome), 0);
 });
 
+test('MOVE_LOGICAL_TABS orders multiple moved live tabs from a group into root while preserving native placement and membership', async () => {
+    const chrome = new FakeChrome({ windows: [] });
+    const { runtime } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    const sessionReceipt = await runtime.repository.createSession({ name: 'MoveMultiple' });
+    await sessionReceipt.materialized;
+    const sessionId = sessionReceipt.value.sessionId;
+    chrome.addWindow({ id: 1 });
+    // Logical root order starts as A, B, Group(C, D), E, F; moving [C, D] after A yields A, C, D, B, Group, E, F.
+    const names = ['A', 'B', 'C', 'D', 'E', 'F'];
+    const nodes = {};
+    const tabs = {};
+    const nativeGroupId = 900;
+    chrome.groups.set(nativeGroupId, { id: nativeGroupId, windowId: 1, title: 'Source', color: 'blue' });
+    for (const [index, name] of names.entries()) {
+        const url = `https://multi-move.test/${name}`;
+        tabs[name] = chrome.addTab({
+            id: 600 + index,
+            windowId: 1,
+            url,
+            title: name,
+            active: name === 'A',
+            index,
+            groupId: ['C', 'D'].includes(name) ? nativeGroupId : -1
+        });
+    }
+    const receiptA = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: tabs.A.url, title: 'A' });
+    await receiptA.materialized;
+    nodes.A = receiptA.value;
+    const receiptB = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: tabs.B.url, title: 'B' });
+    await receiptB.materialized;
+    nodes.B = receiptB.value;
+    const groupReceipt = await runtime.repository.createGroup({ sessionId, containerId: sessionId, name: 'Source', color: 'blue' });
+    await groupReceipt.materialized;
+    nodes.group = groupReceipt.value;
+    await runtime.repository.upsertNativeGroupLink({ windowId: 1, nativeGroupId, sessionId, logicalGroupId: nodes.group.logicalId, updatedAt: Date.now() });
+    for (const name of ['C', 'D']) {
+        const receipt = await runtime.repository.createTab({ sessionId, containerId: nodes.group.logicalId, url: tabs[name].url, title: name });
+        await receipt.materialized;
+        nodes[name] = receipt.value;
+    }
+    for (const name of ['E', 'F']) {
+        const receipt = await runtime.repository.createTab({ sessionId, containerId: sessionId, url: tabs[name].url, title: name });
+        await receipt.materialized;
+        nodes[name] = receipt.value;
+    }
+    for (const name of names) {
+        await runtime.repository.attachLive({ nativeTabId: tabs[name].id, windowId: 1, nativeGroupId: tabs[name].groupId, lastKnownIndex: tabs[name].index, lastKnownUrl: tabs[name].url, lastKnownTitle: name }, nodes[name].logicalId);
+    }
+    await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false });
+    const response = await runtime.handleMessage({
+        type: 'MOVE_LOGICAL_TABS',
+        windowId: 1,
+        logicalIds: [nodes.C.logicalId, nodes.D.logicalId],
+        targetContainerId: sessionId,
+        anchorLogicalId: nodes.A.logicalId,
+        relation: 'after'
+    });
+    assert.equal(response.success, true);
+    const rootPage = await runtime.repository.getContainerPage(sessionId, { limit: 50 });
+    assert.deepEqual(rootPage.items.map(item => item.kind === 'group' ? 'group' : item.title), ['A', 'C', 'D', 'B', 'group', 'E', 'F']);
+    const groupPage = await runtime.repository.getContainerPage(nodes.group.logicalId, { limit: 50 });
+    assert.deepEqual(groupPage.items, []);
+    const nativeOrder = sortTabsByWindowIndex([...chrome._tabs.values()]).map(tab => tab.title);
+    assert.deepEqual(nativeOrder, ['A', 'C', 'D', 'B', 'E', 'F']);
+    for (const name of names) assert.equal((await chrome.tabs.get(tabs[name].id)).groupId, -1, `${name} must be ungrouped after leaving the group`);
+    assert.equal(sumBookmarkCalls(chrome), 0);
+});
+
 test('group action messages map to repository group methods and delete group descendants per B3 UX', async () => {
     const chrome = new FakeChrome({ windows: [] });
     const { runtime } = createRuntime({ chrome });

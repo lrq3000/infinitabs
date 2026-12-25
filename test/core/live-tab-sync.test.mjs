@@ -904,6 +904,60 @@ test('unmountLogicalIds batches multiple logical tabs into one detach transactio
     assert.equal((await harness.readNodes()).length, 3, 'logical records remain after batched unmount');
 });
 
+test('unmountLogicalIds batched close deduplicates duplicate and overlapping live tabs in stable close order', async () => {
+    const harness = await createSyncHarness();
+    const { mock, liveTabSync, repository } = harness;
+    liveTabSync.start();
+    const tabs = [
+        mock.seedTab({ windowId: 1, index: 0, id: 801, url: 'https://dedupe-a.test/', title: 'A' }),
+        mock.seedTab({ windowId: 1, index: 1, id: 802, url: 'https://dedupe-b.test/', title: 'B' }),
+        mock.seedTab({ windowId: 1, index: 2, id: 803, url: 'https://dedupe-c.test/', title: 'C' })
+    ];
+    for (const tab of tabs) mock.emitCreated(tab.id);
+    await waitFor(async () => (await harness.readLiveLinks()).length === 3, 'three live tabs before deduplicated batch unmount');
+    const [logicalA, logicalB] = tabs.map(tab => repository.liveByNativeTabId.get(tab.id));
+    const originalGetLinks = repository.getLiveLinksForLogical.bind(repository);
+    const originalDetachLinks = repository.detachLiveLinks.bind(repository);
+    const realOwners = new Map(tabs.slice(0, 2).map(tab => [tab.id, repository.liveByNativeTabId.get(tab.id)]));
+    repository.getLiveLinksForLogical = async logicalId => {
+        const real = await originalGetLinks(logicalId);
+        if (logicalId === logicalA && real[0]) {
+            // First candidate has a duplicate native tab plus an overlapping attachment owned by the second candidate.
+            return [real[0], { ...real[0] }, ...(await originalGetLinks(logicalB))];
+        }
+        if (logicalId === logicalB && real[0]) {
+            return [...(await originalGetLinks(logicalA)), ...real];
+        }
+        return real;
+    };
+    // Keep real detach semantics for the overlapping mock input: canonical ownership is resolved from committed live links.
+    repository.detachLiveLinks = async entries => {
+        const canonical = [...new Set(entries.map(entry => entry.nativeTabId))]
+            .map(nativeTabId => ({ nativeTabId, expectedLogicalId: realOwners.get(nativeTabId) }));
+        return originalDetachLinks(canonical);
+    };
+    const closeBatches = [];
+    const originalRemove = mock.tabs.remove;
+    mock.tabs.remove = async ids => {
+        closeBatches.push(Array.isArray(ids) ? [...ids] : [ids]);
+        return originalRemove.call(mock.tabs, ids);
+    };
+    let result;
+    try {
+        result = await liveTabSync.unmountLogicalIds([logicalA, logicalB]);
+    } finally {
+        repository.getLiveLinksForLogical = originalGetLinks;
+        repository.detachLiveLinks = originalDetachLinks;
+        mock.tabs.remove = originalRemove;
+    }
+    assert.deepEqual(closeBatches, [[tabs[0].id, tabs[1].id]], 'duplicate/overlapping native tabs must close once in first-seen candidate order');
+    assert.deepEqual(result, { unmountedIds: [logicalA, logicalB], failedIds: [] });
+    const remaining = await harness.readLiveLinks();
+    assert.deepEqual(remaining.map(link => link.nativeTabId), [tabs[2].id], 'only the unrelated live link remains');
+    const nodes = await harness.readNodes();
+    assert.equal(nodes.length, 3, 'all logical records remain after batched unmount');
+});
+
 test('failed unmount detach commits abort native close and leave every live link intact for both single and batched unmounts', async () => {
     for (const mode of ['single', 'batched']) {
         const harness = await createSyncHarness();
