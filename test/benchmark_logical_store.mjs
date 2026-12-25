@@ -1,8 +1,9 @@
 // Large-scale operation-count benchmark for the InfiniTabs logical IndexedDB core.
 //
 // Design goals:
-//   * Run the REAL src/core/logical-store.js-compatible LogicalRepository + MutationPipeline
-//     against a test-only scalable in-memory driver wrapped by CountingStoreProbe.
+//   * Run the REAL src/core/logical-store.js-compatible LogicalRepository (direct atomic
+//     write-through, no deferred journal pipeline) against a test-only scalable in-memory
+//     driver wrapped by CountingStoreProbe.
 //   * Prove algorithmic operation-count growth is independent of N (total logical items)
 //     instead of using wall-clock thresholds as the only scalability gate.
 //   * Keep wall-clock timings informational only; CI smoke runs use N=20,000 vs N=80,000,
@@ -29,7 +30,6 @@ import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 
 import { LogicalRepository } from '../src/core/logical-repository.js';
-import { MutationPipeline } from '../src/core/mutation-pipeline.js';
 import { LABEL_GAP } from '../src/core/order-labels.js';
 import {
     BookmarkApiCallCounter,
@@ -42,7 +42,6 @@ const MAIN_SESSION_ID = 'bench-session-main';
 const RELABEL_SESSION_ID = 'bench-session-relabel';
 const RELABEL_SEED_REVISION = 5;
 const RELABEL_INSERTS_PER_ANCHOR_TARGET = 25;
-const PIPELINE_MAX_BATCH_SIZE = 64;
 const DEFAULT_OPERATIONS = 2000;
 const CHUNK_LOAD_SIZE = 5000;
 
@@ -191,8 +190,8 @@ async function seedFixture(driver, { n, liveCount, operations }) {
     // anchor receives ~25 insertions (enough to exhaust a 2^20 gap) while each local
     // relabel block remains inside the repository's bounded RELABEL_BLOCK working set.
     // A single fixed anchor in a growing container can eventually trigger a whole-container
-    // fallback relabel whose >6,400 writes span more than one pipeline batch; that
-    // pre-existing chunking edge is documented in the benchmark report.
+    // fallback relabel whose two-phase node writes fit in one atomic direct transaction;
+    // that edge is documented in the benchmark report rather than hidden by this scenario.
     const relabelSeedCount = Math.max(2, Math.floor(operations / RELABEL_INSERTS_PER_ANCHOR_TARGET));
     const relabelSeedIds = Array.from({ length: relabelSeedCount }, (_, index) => `relabel-seed-${index}`);
     const session = {
@@ -285,7 +284,6 @@ async function seedFixture(driver, { n, liveCount, operations }) {
             lastKnownIndex: index,
             lastPersistedUrl: `https://bench.example/tab/${index}`,
             lastPersistedTitle: `Bench Tab ${index}`,
-            unmountPending: false,
             updatedAt: 1
         });
     }
@@ -385,10 +383,8 @@ class LogicalStoreBenchmark {
 
         const uuidFactory = new DeterministicUuidFactory(`bench-created-s${seed}`);
         const clock = new DeterministicClock();
-        const pipeline = new MutationPipeline({ store: probe, maxBatchSize: PIPELINE_MAX_BATCH_SIZE });
         const repo = new LogicalRepository({
             store: probe,
-            pipeline,
             cacheSize: 512,
             createUuid: () => uuidFactory.next(),
             clock: () => clock.now()
@@ -401,12 +397,10 @@ class LogicalStoreBenchmark {
         scenarios.metadataUpdate = await this.#runMetadataUpdateScenario(repo, probe, operations, n, seed);
         scenarios.ordinaryCreateAndMove = await this.#runOrdinaryCreateAndMoveScenario(repo, probe, operations, n, seed);
         scenarios.relabelMaintenance = await this.#runRelabelMaintenanceScenario(repo, probe, driver, operations, seed);
-        scenarios.journalGroupCommit = await this.#runJournalGroupCommitScenario(operations);
+        scenarios.directActionCommit = await this.#runDirectActionCommitScenario(operations);
         scenarios.outboxCoalescing = await this.#runOutboxCoalescingScenario(operations, live);
         this.#invariant('benchmark_zeroBookmarkApiCalls', bookmarkCounter.totalCalls === 0);
 
-        // Close repository/pipeline used by repository scenarios before final memory read.
-        await pipeline.close();
         probe.close();
 
         const failedInvariants = Object.entries(this.#invariants)
@@ -418,14 +412,13 @@ class LogicalStoreBenchmark {
         const durationMs = Math.round((performance.now() - this.#startedAt) * 100) / 100;
 
         return {
-            schemaVersion: 1,
+            schemaVersion: 2,
             benchmark: 'infinitabs-indexeddb-logical-store-operation-count',
             parameters: {
                 n,
                 live,
                 operations,
                 seed,
-                pipelineMaxBatchSize: PIPELINE_MAX_BATCH_SIZE,
                 outboxCoalescingDistinctTabs: Math.max(1, Math.min(live, 32, operations)),
                 mainSessionId: MAIN_SESSION_ID,
                 relabelSessionId: RELABEL_SESSION_ID,
@@ -449,12 +442,13 @@ class LogicalStoreBenchmark {
             },
             methodology: {
                 counters: 'CountingStoreProbe wraps a test-only ScalableMemoryDriver with real LogicalStore schema/key semantics and records read/write/query/transaction counts. See test/helpers/benchmark-store-probe.mjs for each counter definition.',
-                twoPhaseNodeWrites: 'MutationPipeline materialization writes each changed node twice per batch: a temporary unique negative label then the final positive label. Raw domainWrites.nodesPuts counts both; domainWrites.nodesFinalPositiveLabelPuts counts final changed-node writes.',
+                twoPhaseNodeWrites: 'The direct atomic writer puts each changed node twice inside one transaction: a temporary unique negative label then the final positive label. Raw domainWrites.nodesPuts counts both; domainWrites.nodesFinalPositiveLabelPuts counts final changed-node writes.',
                 cursorProxy: 'queryContainerPage itemsReturned counts returned page records. The production LogicalStore cursor visits at most limit+1 rows per non-empty page (one lookahead), so this is a lower-bound proxy, not an exact real-IDB cursor-row count.',
-                relabelQueries: 'The relabelMaintenance scenario uses a dedicated fixture container seeded with multiple anchors (seed count = floor(operations/25), min 2) and round-robin midpoint insertions, keeping each relabel block inside the repository bounded RELABEL_BLOCK working set. Its expanded page probes (up to the hardcoded 1000 cap) are reported as queriesExceeding200ItemCap observations and are NOT asserted as ordinary full-container scans. A single fixed anchor can eventually force a whole-container relabel whose node writes exceed one pipeline batch; that pre-existing chunking edge is documented in the report, not hidden by this scenario.',
+                relabelQueries: 'The relabelMaintenance scenario uses a dedicated fixture container seeded with multiple anchors (seed count = floor(operations/25), min 2) and round-robin midpoint insertions, keeping each relabel block inside the repository bounded RELABEL_BLOCK working set. Its expanded page probes (up to the hardcoded 1000 cap) are reported as queriesExceeding200ItemCap observations and are NOT asserted as ordinary full-container scans. A single fixed anchor can eventually force a whole-container relabel whose two-phase node writes still commit atomically in one direct transaction; this scenario observes that edge rather than hiding it.',
                 timing: 'All duration fields are informational only; no wall-clock threshold is an invariant.',
                 memory: 'In-memory driver benchmark; peak RSS includes seeded fixture data and does not include Chromium/OS file cache or IndexedDB B-tree disk overhead.',
-                bookmarkApis: 'Shadow export is not wired in this benchmark (disabled-shadow condition). A BookmarkApiCallCounter wrapping a throwing stub API remains at zero calls.'
+                bookmarkApis: 'Shadow export is not wired in this benchmark (disabled-shadow condition). A BookmarkApiCallCounter wrapping a throwing stub API remains at zero calls.',
+                deferredJournal: 'Schema v2 has no opJournal store. journalTransactions and materializationTransactions are legacy zero-value canaries; action-time directWriteTransactions counts committed domain write transactions.'
             },
             bookmarkApiCalls: bookmarkCounter.totalCalls,
             scenarios,
@@ -493,6 +487,7 @@ class LogicalStoreBenchmark {
             missingLookups,
             nativeActivateCalls,
             bookmarkApiCalls: bookmarkCalls,
+            directWriteTransactions: snapshot.directWriteTransactions,
             averageStoreCallsPerOp: snapshot.calls / operations,
             averageItemsReadPerOp: snapshot.itemsReadOrVisited / operations,
             cacheStats: repo.getCacheStats()
@@ -502,7 +497,8 @@ class LogicalStoreBenchmark {
         this.#invariant('focusLiveTab_zeroContainerPageScans', snapshot.queryContainerPage.calls === 0 && snapshot.fullContainerScans === 0);
         this.#invariant('focusLiveTab_zeroFullContainerIterations', snapshot.fullContainerScans === 0 && snapshot.domainWrites.nodesPuts === 0);
         this.#invariant('focusLiveTab_allLiveLookupsResolved', missingLookups === 0 && nativeActivateCalls === operations);
-        this.#invariant('focusLiveTab_noJournalOrMaterializationTransactions', snapshot.journalTransactions === 0 && snapshot.materializationTransactions === 0);
+        this.#invariant('focusLiveTab_noJournalOrMaterializationTransactions',
+            snapshot.journalTransactions === 0 && snapshot.materializationTransactions === 0 && snapshot.directWriteTransactions === 0);
         this.#invariant('focusLiveTab_readsBoundedByLiveTabs', snapshot.calls <= liveCount && snapshot.itemsReadOrVisited <= liveCount);
         return {
             passed: chapterInvariantsPass(this.#invariants, 'focusLiveTab_'),
@@ -541,6 +537,7 @@ class LogicalStoreBenchmark {
             nodesPuts: snapshot.domainWrites.nodesPuts,
             changedNodeWrites: snapshot.domainWrites.nodesFinalPositiveLabelPuts,
             outboxUpserts: snapshot.domainWrites.exportOutboxUpserts,
+            directWriteTransactions: snapshot.directWriteTransactions,
             journalTransactions: snapshot.journalTransactions,
             materializationTransactions: snapshot.materializationTransactions
         };
@@ -550,7 +547,10 @@ class LogicalStoreBenchmark {
         this.#invariant('metadataUpdate_readsBoundedPerOp', (snapshot.itemsReadOrVisited / operations) <= 4 && (snapshot.calls / operations) <= 8);
         this.#invariant('metadataUpdate_writesOneNodeAndOutboxPerOp',
             snapshot.domainWrites.nodesFinalPositiveLabelPuts === operations
-            && snapshot.domainWrites.exportOutboxUpserts === operations);
+            && snapshot.domainWrites.exportOutboxUpserts === operations
+            && snapshot.directWriteTransactions === operations
+            && snapshot.journalTransactions === 0
+            && snapshot.materializationTransactions === 0);
         return { passed: chapterInvariantsPass(this.#invariants, 'metadataUpdate_'), metrics, counters: snapshot };
     }
 
@@ -605,6 +605,7 @@ class LogicalStoreBenchmark {
             changedNodeWrites: createSnapshot.domainWrites.nodesFinalPositiveLabelPuts,
             relabeledOrUnexpectedNodeWrites: createWrites.nodePutIds.filter(id => !createdIds.has(id)).length,
             outboxKeysOutsideCreated: createWrites.outboxPutIds.filter(id => !createdIds.has(id)).length,
+            directWriteTransactions: createSnapshot.directWriteTransactions,
             journalTransactions: createSnapshot.journalTransactions,
             materializationTransactions: createSnapshot.materializationTransactions
         };
@@ -652,6 +653,7 @@ class LogicalStoreBenchmark {
             outboxKeysOutsideMovedSet: moveWrites.outboxPutIds.filter(id => !movedIds.has(id)).length,
             relabeledOrUnexpectedNodeWrites: moveWrites.nodePutIds.filter(id => !movedIds.has(id)).length,
             applyExternalContainerOrderCalls: externalOrderCalls,
+            directWriteTransactions: moveSnapshot.directWriteTransactions,
             journalTransactions: moveSnapshot.journalTransactions,
             materializationTransactions: moveSnapshot.materializationTransactions
         };
@@ -678,7 +680,9 @@ class LogicalStoreBenchmark {
             && combined.averageQueryItemsPerOp <= 8);
         this.#invariant('ordinaryCreateAndMove_createOutboxOneRowPerCreated',
             createMetrics.outboxUpserts === createCount && createMetrics.outboxKeysOutsideCreated === 0
-            && createMetrics.relabeledOrUnexpectedNodeWrites === 0);
+            && createMetrics.relabeledOrUnexpectedNodeWrites === 0
+            && createMetrics.directWriteTransactions === createCount
+            && createMetrics.journalTransactions === 0 && createMetrics.materializationTransactions === 0);
         this.#invariant('ordinaryCreateAndMove_moveOutboxOneRowPerMoved',
             moveMetrics.outboxUpserts === moveCount && moveMetrics.outboxPutKeysDistinct === moveCount
             && moveMetrics.outboxKeysOutsideMovedSet === 0 && moveMetrics.outboxUpsertsPerMove <= 1
@@ -688,7 +692,9 @@ class LogicalStoreBenchmark {
             && moveMetrics.changedNodeWrites === moveCount
             && moveMetrics.changedNodeWritesPerMove === 1
             && moveMetrics.applyExternalContainerOrderCalls === 0
-            && moveMetrics.moveNoopReceipts === 0);
+            && moveMetrics.moveNoopReceipts === 0
+            && moveMetrics.directWriteTransactions === moveCount
+            && moveMetrics.journalTransactions === 0 && moveMetrics.materializationTransactions === 0);
 
         return {
             passed: chapterInvariantsPass(this.#invariants, 'ordinaryCreateAndMove_'),
@@ -784,7 +790,8 @@ class LogicalStoreBenchmark {
             maxQueryLimit: snapshot.queryContainerPage.maxLimit,
             queriesExceeding200ItemCap: snapshot.queryContainerPage.callsExceedingLimitCap,
             queriesExceeding200ItemCapProxy: snapshot.fullContainerScans,
-            queryBoundNote: 'Relabel maintenance operates on the dedicated relabel fixture container (seeded anchors + inserted tabs, not the N-node main container). MutationPipeline/LogicalRepository #fetchNearestLeft/Right intentionally expands relabel probes up to its hardcoded 1000-record page cap; calls above the 200-item ordinary-page proxy are reported here as observation, not ordinary-operation scans.',
+            queryBoundNote: 'Relabel maintenance operates on the dedicated relabel fixture container (seeded anchors + inserted tabs, not the N-node main container). LogicalRepository #fetchNearestLeft/Right intentionally expands relabel probes up to its hardcoded 1000-record page cap; calls above the 200-item ordinary-page proxy are reported here as observation, not ordinary-operation scans.',
+            directWriteTransactions: snapshot.directWriteTransactions,
             journalTransactions: snapshot.journalTransactions,
             materializationTransactions: snapshot.materializationTransactions
         };
@@ -802,171 +809,179 @@ class LogicalStoreBenchmark {
             && metrics.relabeledExistingNodeWrites === metrics.relabelEventsTotal);
         this.#invariant('relabelMaintenance_queryLimitHardCappedAt1000',
             metrics.maxQueryLimit <= 1000);
+        this.#invariant('relabelMaintenance_directWriteThroughOnly',
+            metrics.directWriteTransactions === operations
+            && metrics.journalTransactions === 0
+            && metrics.materializationTransactions === 0);
         return { passed: chapterInvariantsPass(this.#invariants, 'relabelMaintenance_'), metrics, counters: snapshot };
     }
 
-    async #runJournalGroupCommitScenario(operations) {
+    async #runDirectActionCommitScenario(operations) {
         const startedAt = performance.now();
         const probe = new CountingStoreProbe(new ScalableMemoryDriver());
-        const pipeline = new MutationPipeline({ store: probe, maxBatchSize: PIPELINE_MAX_BATCH_SIZE });
-        await pipeline.ready;
+        const driver = probe.driver;
+        const sessionId = 'bench-direct-session';
+        const logicalId = 'direct-action-node';
+        driver.bulkLoad('sessions', [{
+            sessionId,
+            name: 'Direct Action Session',
+            createdAt: 1,
+            updatedAt: 1,
+            lastActiveLogicalId: null,
+            lastBoundWindowId: null,
+            logicalTabCount: 1,
+            rootItemCount: 1,
+            revision: 1
+        }]);
+        driver.bulkLoad('nodes', [{
+            logicalId,
+            sessionId,
+            kind: 'tab',
+            containerId: sessionId,
+            label: LABEL_GAP,
+            revision: 1,
+            url: 'https://bench.example/direct/seed',
+            title: 'Direct Action Seed',
+            createdAt: 1,
+            updatedAt: 1
+        }]);
+        const clock = new DeterministicClock();
+        const repo = new LogicalRepository({
+            store: probe,
+            cacheSize: 64,
+            createUuid: () => 'unused-direct-uuid',
+            clock: () => clock.now()
+        });
+        await repo.init();
         probe.reset();
-        const startMs = performance.now();
-        const receipts = [];
-        let enqueueSynchronous = true;
-        for (let index = 0; index < operations; index += 1) {
-            const receipt = pipeline.enqueueWrites([{
-                store: 'meta',
-                key: `bench-journal-${index}`,
-                op: 'put',
-                value: { key: `bench-journal-${index}`, value: index }
-            }]);
-            if (!receipt || typeof receipt.then === 'function'
-                || receipt.seq !== index + 1
-                || typeof receipt.durable?.then !== 'function'
-                || typeof receipt.materialized?.then !== 'function') {
-                enqueueSynchronous = false;
-            }
-            receipts.push(receipt);
-        }
-        const enqueueSyncMs = performance.now() - startMs;
+
+        let immediateReadable = 0;
+        let receiptShapeValid = true;
+        let strictlyIncreasingSeq = true;
         let durableSettled = 0;
         let materializedSettled = 0;
-        const durablePromise = Promise.all(receipts.map(receipt => receipt.durable.then(() => {
+        for (let index = 0; index < operations; index += 1) {
+            const expectedUrl = `https://bench.example/direct/${index}`;
+            const expectedTitle = `Direct Action ${index}`;
+            const receipt = await repo.updateTabMetadata(logicalId, { url: expectedUrl, title: expectedTitle });
+            if (!receipt
+                || typeof receipt.durable?.then !== 'function'
+                || typeof receipt.materialized?.then !== 'function') {
+                receiptShapeValid = false;
+            }
+            if (receipt?.seq !== index + 1) strictlyIncreasingSeq = false;
+            await receipt.durable;
             durableSettled += 1;
-        })));
-        const materializedPromise = Promise.all(receipts.map(receipt => receipt.materialized.then(() => {
+            await receipt.materialized;
             materializedSettled += 1;
-        })));
-        try {
-            await durablePromise;
-        } catch (error) {
-            // Attach handler to the second barrier before rethrowing so terminal failures
-            // cannot surface as unhandled rejections from this benchmark helper.
-            await materializedPromise.catch(() => {});
-            throw error;
+            // Read directly from the inner driver immediately after resolution: the action must already be committed.
+            const storedNode = await driver.read('nodes', logicalId);
+            if (storedNode?.url === expectedUrl && storedNode?.title === expectedTitle) immediateReadable += 1;
         }
-        const durableBarrierMs = performance.now() - startMs;
-        await materializedPromise;
-        const materializedBarrierMs = performance.now() - startMs;
+        const rows = await driver.readAll('exportOutbox');
         const snapshot = probe.snapshot();
-        const journalRowsPending = (await probe.driver.readAll('opJournal')).length;
-        const health = pipeline.getHealth();
-        const expectedTransactions = Math.ceil(operations / PIPELINE_MAX_BATCH_SIZE);
         const metrics = {
             operations,
-            maxBatchSize: PIPELINE_MAX_BATCH_SIZE,
-            enqueueWritesSynchronous: enqueueSynchronous,
-            enqueueSyncMsInformational: Math.round(enqueueSyncMs * 1000) / 1000,
-            durableBarrierMsInformational: Math.round(durableBarrierMs * 1000) / 1000,
-            materializedBarrierMsInformational: Math.round(materializedBarrierMs * 1000) / 1000,
+            directWriteTransactions: snapshot.directWriteTransactions,
+            journalTransactions: snapshot.journalTransactions,
+            materializationTransactions: snapshot.materializationTransactions,
             durableSettled,
             materializedSettled,
-            journalTransactions: snapshot.journalTransactions,
-            expectedJournalTransactions: expectedTransactions,
-            journalTransactionsPerOperation: snapshot.journalTransactions / operations,
-            journalRowsWritten: snapshot.transactions.journalRowsWritten,
-            maxJournalRowsPerTransaction: snapshot.transactions.maxJournalRowsPerTransaction,
-            materializationTransactions: snapshot.materializationTransactions,
-            materializationJournalRowsDeleted: snapshot.transactions.materializationJournalRowsDeleted,
-            journalRowsPendingAfter: journalRowsPending,
-            health,
-            pendingCountAfter: pipeline.getPendingCount()
+            receiptShapeValid,
+            strictlyIncreasingSeq,
+            immediateReadableCount: immediateReadable,
+            nodePuts: snapshot.domainWrites.nodesPuts,
+            nodeFinalPositiveLabelPuts: snapshot.domainWrites.nodesFinalPositiveLabelPuts,
+            nodeTemporaryNegativeLabelPuts: snapshot.domainWrites.nodesTemporaryNegativeLabelPuts,
+            outboxUpserts: snapshot.domainWrites.exportOutboxUpserts,
+            maxOutboxPutsPerTransaction: snapshot.transactions.maxOutboxPutsPerTransaction,
+            duplicateOutboxKeyTransactions: snapshot.transactions.duplicateOutboxKeyTransactions,
+            outboxRowsPersisted: rows.length,
+            averageStoreCallsPerOp: snapshot.calls / operations,
+            averageItemsReadPerOp: snapshot.itemsReadOrVisited / operations
         };
-        await pipeline.close();
-        this.#recordScenarioDuration('journalGroupCommit', startedAt);
-        this.#invariant('journalGroupCommit_enqueueWritesSynchronous',
-            enqueueSynchronous && metrics.durableSettled === operations && metrics.materializedSettled === operations);
-        this.#invariant('journalGroupCommit_groupCommitsAmortized',
-            metrics.journalTransactions === expectedTransactions
-            && (operations < 5 || metrics.journalTransactionsPerOperation <= 0.2)
-            && metrics.maxJournalRowsPerTransaction === Math.min(PIPELINE_MAX_BATCH_SIZE, operations)
-            && metrics.journalRowsWritten === operations
-            && metrics.materializationJournalRowsDeleted === operations
-            && metrics.journalTransactionsPerOperation < 1);
-        this.#invariant('journalGroupCommit_cleanJournalAndWatermarks',
-            journalRowsPending === 0 && metrics.pendingCountAfter === 0
-            && health.lastAllocatedSeq === operations && health.lastMaterializedSeq === operations
-            && health.initialized === true && health.terminalError === null);
-        return { passed: chapterInvariantsPass(this.#invariants, 'journalGroupCommit_'), metrics, counters: snapshot };
+        this.#recordScenarioDuration('directActionCommit', startedAt);
+        this.#invariant('directActionCommit_oneAtomicTransactionPerAction',
+            metrics.directWriteTransactions === operations
+            && metrics.journalTransactions === 0
+            && metrics.materializationTransactions === 0
+            && metrics.outboxUpserts === operations
+            && metrics.maxOutboxPutsPerTransaction === 1
+            && metrics.duplicateOutboxKeyTransactions === 0
+            && metrics.outboxRowsPersisted === 1);
+        this.#invariant('directActionCommit_committedBeforeResolution',
+            metrics.immediateReadableCount === operations
+            && metrics.receiptShapeValid
+            && metrics.strictlyIncreasingSeq
+            && metrics.durableSettled === operations
+            && metrics.materializedSettled === operations
+            && metrics.nodeFinalPositiveLabelPuts === operations
+            && metrics.nodePuts >= operations);
+        return { passed: chapterInvariantsPass(this.#invariants, 'directActionCommit_'), metrics, counters: snapshot };
     }
 
     async #runOutboxCoalescingScenario(operations, live) {
         const startedAt = performance.now();
         const probe = new CountingStoreProbe(new ScalableMemoryDriver());
-        const pipeline = new MutationPipeline({ store: probe, maxBatchSize: PIPELINE_MAX_BATCH_SIZE });
-        await pipeline.ready;
-        probe.reset();
+        const driver = probe.driver;
         const distinctCount = Math.max(1, Math.min(live, 32, operations));
-        const containerId = 'bench-outbox-session';
-        const receipts = [];
+        const sessionId = 'bench-outbox-session';
+        driver.bulkLoad('sessions', [{
+            sessionId,
+            name: 'Outbox Coalescing Session',
+            createdAt: 1,
+            updatedAt: 1,
+            lastActiveLogicalId: null,
+            lastBoundWindowId: null,
+            logicalTabCount: distinctCount,
+            rootItemCount: distinctCount,
+            revision: 1
+        }]);
+        driver.bulkLoad('nodes', Array.from({ length: distinctCount }, (_, slot) => ({
+            logicalId: `outbox-node-${slot}`,
+            sessionId,
+            kind: 'tab',
+            containerId: sessionId,
+            label: (slot + 1) * LABEL_GAP,
+            revision: 1,
+            url: `https://bench.example/outbox/${slot}/initial`,
+            title: `Outbox Tab ${slot} Initial`,
+            createdAt: 1,
+            updatedAt: 1
+        })));
+        const clock = new DeterministicClock();
+        const repo = new LogicalRepository({
+            store: probe,
+            cacheSize: 64,
+            createUuid: () => 'unused-outbox-uuid',
+            clock: () => clock.now()
+        });
+        await repo.init();
+        probe.reset();
+
+        const updateCountBySlot = new Array(distinctCount).fill(0);
         for (let index = 0; index < operations; index += 1) {
             const slot = index % distinctCount;
+            updateCountBySlot[slot] += 1;
             const logicalId = `outbox-node-${slot}`;
-            const revision = Math.floor(index / distinctCount) + 1;
-            const receipt = pipeline.enqueueWrites([
-                {
-                    store: 'nodes',
-                    key: logicalId,
-                    op: 'put',
-                    value: {
-                        logicalId,
-                        sessionId: containerId,
-                        kind: 'tab',
-                        containerId,
-                        label: (slot + 1) * LABEL_GAP,
-                        revision,
-                        url: `https://bench.example/outbox/${slot}/${index}`,
-                        title: `Outbox Tab ${slot} Edit ${index}`,
-                        createdAt: 1,
-                        updatedAt: 1 + index
-                    }
-                },
-                {
-                    store: 'exportOutbox',
-                    key: logicalId,
-                    op: 'put',
-                    value: {
-                        logicalId,
-                        seq: slot + 1,
-                        operation: 'upsert',
-                        nodeKind: 'tab',
-                        bookmarkId: null,
-                        dirtyContent: true,
-                        dirtyPosition: index % 2 === 0,
-                        dirtyGroupMeta: false,
-                        anchorLogicalId: null,
-                        positionRelation: null,
-                        tombstone: null,
-                        revision
-                    }
-                }
-            ]);
-            receipts.push(receipt);
+            const receipt = await repo.updateTabMetadata(logicalId, {
+                url: `https://bench.example/outbox/${slot}/${index}`,
+                title: `Outbox Tab ${slot} Edit ${index}`
+            });
+            await receipt.durable;
+            await receipt.materialized;
         }
-        const durablePromise = Promise.all(receipts.map(receipt => receipt.durable));
-        const materializedPromise = Promise.all(receipts.map(receipt => receipt.materialized));
-        // One barrier catching is enough to handle both; attach a no-op catcher to the
-        // other branch so a terminal failure cannot leak an unhandled rejection.
-        durablePromise.catch(() => {});
-        materializedPromise.catch(() => {});
-        await durablePromise;
-        await materializedPromise;
         const rows = await probe.readAll('exportOutbox');
         const snapshot = probe.snapshot();
-        const journalRowsPending = (await probe.driver.readAll('opJournal')).length;
-        const health = pipeline.getHealth();
         const rowsById = new Map(rows.map(row => [row.logicalId, row]));
         let finalRevisionMismatches = 0;
         let dirtyFlagMismatches = 0;
         for (let slot = 0; slot < distinctCount; slot += 1) {
             const logicalId = `outbox-node-${slot}`;
             const row = rowsById.get(logicalId);
-            const lastIndex = slot + Math.floor((operations - 1 - slot) / distinctCount) * distinctCount;
-            const expectedRevision = Math.floor(lastIndex / distinctCount) + 1;
-            const expectedDirtyPosition = lastIndex % 2 === 0;
+            const expectedRevision = 1 + updateCountBySlot[slot];
             if (!row || row.revision !== expectedRevision) finalRevisionMismatches += 1;
-            if (!row || row.dirtyContent !== true || row.dirtyPosition !== expectedDirtyPosition) dirtyFlagMismatches += 1;
+            if (!row || row.dirtyContent !== true || row.dirtyPosition !== false) dirtyFlagMismatches += 1;
         }
         const metrics = {
             operations,
@@ -977,30 +992,30 @@ class LogicalStoreBenchmark {
             outboxUpsertsPerOperation: snapshot.domainWrites.exportOutboxUpserts / operations,
             maxOutboxPutsPerTransaction: snapshot.transactions.maxOutboxPutsPerTransaction,
             duplicateOutboxKeyTransactions: snapshot.transactions.duplicateOutboxKeyTransactions,
-            upperBoundCoalescedUpserts: Math.ceil(operations / PIPELINE_MAX_BATCH_SIZE) * distinctCount,
-            finalRevisionMismatches,
-            dirtyFlagMismatches,
+            directWriteTransactions: snapshot.directWriteTransactions,
             journalTransactions: snapshot.journalTransactions,
             materializationTransactions: snapshot.materializationTransactions,
-            journalRowsPendingAfter: journalRowsPending,
-            pendingCountAfter: pipeline.getPendingCount(),
-            health
+            finalRevisionMismatches,
+            dirtyFlagMismatches
         };
-        await pipeline.close();
         this.#recordScenarioDuration('outboxCoalescing', startedAt);
         this.#invariant('outboxCoalescing_rowsBoundedByDistinctDirtyTabs',
-            rows.length === distinctCount && rows.length <= distinctCount
+            rows.length === distinctCount
+            && rows.length <= distinctCount
             && (operations <= distinctCount || rows.length < operations)
-            && metrics.outboxRowsRead === distinctCount
-            && finalRevisionMismatches === 0 && dirtyFlagMismatches === 0);
-        this.#invariant('outboxCoalescing_noDuplicateOutboxWritesPerTransaction',
-            metrics.duplicateOutboxKeyTransactions === 0
-            && metrics.maxOutboxPutsPerTransaction <= distinctCount
-            && metrics.outboxUpsertsIssued <= metrics.upperBoundCoalescedUpserts
-            && metrics.outboxUpsertsIssued <= operations);
-        this.#invariant('outboxCoalescing_cleanJournalAndNoFullScans',
-            journalRowsPending === 0 && metrics.pendingCountAfter === 0
-            && health.terminalError === null && snapshot.fullContainerScans === 0);
+            && metrics.outboxRowsRead === operations
+            && finalRevisionMismatches === 0
+            && dirtyFlagMismatches === 0);
+        this.#invariant('outboxCoalescing_directWriteCoalescedRows',
+            metrics.directWriteTransactions === operations
+            && metrics.outboxUpsertsIssued === operations
+            && metrics.outboxUpsertsIssued <= operations
+            && metrics.maxOutboxPutsPerTransaction === 1
+            && metrics.duplicateOutboxKeyTransactions === 0
+            && metrics.journalTransactions === 0
+            && metrics.materializationTransactions === 0);
+        this.#invariant('outboxCoalescing_noContainerScans',
+            snapshot.fullContainerScans === 0 && snapshot.queryContainerPage.calls === 0);
         return { passed: chapterInvariantsPass(this.#invariants, 'outboxCoalescing_'), metrics, counters: snapshot };
     }
 }

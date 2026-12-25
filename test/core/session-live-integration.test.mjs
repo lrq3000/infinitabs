@@ -1,16 +1,15 @@
 // Cross-module integration tests for the merged logical core:
-// real LogicalRepository over MemoryLogicalDriver + real MutationPipeline + real SessionService + real
-// SessionEventBridge + real LiveTabSync against one stateful native chrome.tabs/chrome.windows mock.
+// real direct-write LogicalRepository over MemoryLogicalDriver + real SessionService + real SessionEventBridge +
+// real LiveTabSync against one stateful native chrome.tabs/chrome.windows mock.
 // Unlike module-local tests that use a test double for neighboring modules, this suite exercises the real
-// cross-module seams: strict unmount checkpoints, unmountPending recovery, session switch bridging, and native
-// cross-session moves with live window-binding deltas. chrome.bookmarks is a throwing Proxy in every test because
-// the logical hot path must never touch bookmarks.
+// cross-module seams: action-time metadata commits, atomic detach-before-close unmounts, startup reconciliation,
+// session switch bridging, and native cross-session moves with live window-binding deltas. chrome.bookmarks is a
+// throwing Proxy in every test because the logical hot path must never touch bookmarks.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { LogicalRepository } from '../../src/core/logical-repository.js';
-import { MutationPipeline } from '../../src/core/mutation-pipeline.js';
 import { SessionService } from '../../src/core/session-service.js';
 import { SessionEventBridge } from '../../src/core/session-event-bridge.js';
 import { LiveTabSync } from '../../src/core/live-tab-sync.js';
@@ -463,11 +462,9 @@ const drainLiveQueues = async liveSync => {
 
 const createIntegrationHarness = async ({ chrome = null } = {}) => {
     const driver = new MemoryLogicalDriver();
-    const pipeline = new MutationPipeline({ store: driver, maxBatchSize: 64 });
     let counter = 0;
     const repository = new LogicalRepository({
         store: driver,
-        pipeline,
         cacheSize: 128,
         createUuid: () => `it-logical-${++counter}`,
         clock: () => 1700000000000 + (++counter)
@@ -509,7 +506,6 @@ const createIntegrationHarness = async ({ chrome = null } = {}) => {
     liveSync.start();
     return {
         driver,
-        pipeline,
         repository,
         chromeMock,
         chrome: chromeMock.api,
@@ -528,12 +524,10 @@ const createLogicalTab = async (repository, sessionId, url, title, containerId =
 };
 
 const readAllNodes = async repository => {
-    await repository.materializePending();
     return repository.store.readAll('nodes');
 };
 
 const readAllLiveLinks = async repository => {
-    await repository.materializePending();
     return repository.store.readAll('liveLinks');
 };
 
@@ -554,7 +548,6 @@ const setupSwitchScenario = async () => {
         { id: 1103, url: 'https://a-three.test/', title: 'A Three' }
     ]);
     await sessionService.bindWindowToSession(1, sessionA.sessionId);
-    await repository.materializePending();
     await drainLiveQueues(liveSync);
     const aNodes = (await readAllNodes(repository)).filter(node => node.sessionId === sessionA.sessionId);
     assert.equal(aNodes.length, 3, 'binding must import the three source tabs into session A');
@@ -562,155 +555,111 @@ const setupSwitchScenario = async () => {
 };
 
 // ---------------------------------------------------------------------------
-// A. Strict unmount checkpoint against real commitLiveMetadataCheckpoint
+// A. Action-time direct metadata and atomic unmount detach over real IndexedDB
 // ---------------------------------------------------------------------------
 
-test('A1: real commitLiveMetadataCheckpoint journals unmountPending before tabs.remove and unmount does not wait for materialization', async () => {
+test('A1: unmount commits live-link detach atomically before native close and performs zero metadata catch-up writes', async () => {
     const harness = await createIntegrationHarness();
-    const { driver, pipeline, repository, chromeMock, sessionService, liveSync } = harness;
-    const session = await sessionService.createSession({ name: 'Strict Unmount' });
-    chromeMock.addWindow(1, [{ id: 5001, url: 'https://strict-initial.test/', title: 'Strict initial', active: true }]);
+    const { driver, repository, chromeMock, sessionService, liveSync } = harness;
+    const session = await sessionService.createSession({ name: 'Direct Unmount' });
+    chromeMock.addWindow(1, [{ id: 5001, url: 'https://direct-initial.test/', title: 'Direct initial', active: true }]);
     await sessionService.bindWindowToSession(1, session.sessionId);
+    await drainLiveQueues(liveSync);
     const logicalId = repository.liveByNativeTabId.get(5001);
     assert.ok(logicalId, 'bound native tab must have a logical attachment');
-    assert.equal(repository.supportsStrictUnmountCheckpoint, true);
-    assert.equal(typeof repository.commitLiveMetadataCheckpoint, 'function');
-    // Native facts change without an onUpdated event so only the unmount pre-close re-read captures them.
-    chromeMock.setTabSilently(5001, { url: 'https://strict-final.test/page', title: 'Strict final' });
-    await repository.materializePending();
-    assert.equal(pipeline.getPendingCount(), 0, 'all earlier writes must be materialized before gating the checkpoint');
+    assert.equal(typeof repository.commitLiveMetadataCheckpoint, 'undefined');
+    assert.equal(typeof repository.clearUnmountPending, 'undefined');
+    assert.equal(repository.supportsStrictUnmountCheckpoint, undefined);
+    await assert.rejects(() => driver.readAll('opJournal'), /Unknown|store/i, 'active schema must not define an opJournal store');
+
+    // Metadata events commit directly to primary records at action time.
+    await chromeMock.api.tabs.update(5001, { url: 'https://direct-final.test/page', title: 'Direct final' });
+    await drainLiveQueues(liveSync);
+    await waitFor(async () => {
+        const node = await repository.getNode(logicalId);
+        return node?.url === 'https://direct-final.test/page' && node?.title === 'Direct final';
+    }, 'action-time metadata committed before unmount');
+    const nodeBeforeUnmount = await driver.read('nodes', logicalId);
+    const linkBeforeUnmount = await driver.read('liveLinks', 5001);
+    assert.equal(linkBeforeUnmount.lastPersistedUrl, 'https://direct-final.test/page');
+    assert.equal(linkBeforeUnmount.lastPersistedTitle, 'Direct final');
+    assert.equal(Object.prototype.hasOwnProperty.call(linkBeforeUnmount, 'unmountPending'), false);
+
+    // Silent native facts without an event must never be captured by a close-time checkpoint.
+    chromeMock.setTabSilently(5001, { url: 'https://unobserved-final.test/page', title: 'Unobserved final' });
 
     const order = [];
-    let materializedObserved = false;
-    let checkpointCalls = 0;
-    const originalCheckpoint = repository.commitLiveMetadataCheckpoint.bind(repository);
-    repository.commitLiveMetadataCheckpoint = async (links, metadata) => {
-        checkpointCalls += 1;
-        order.push('checkpoint-planned');
-        const receipt = await originalCheckpoint(links, metadata);
-        assert.equal(receipt.seq > 0, true);
-        // Attach observers to the real receipt promises without stubbing the checkpoint implementation.
-        const durable = receipt.durable.then(() => { order.push('journal-durable'); });
-        const materialized = receipt.materialized.then(() => {
-            materializedObserved = true;
-            order.push('materialized');
-        });
-        return { ...receipt, durable, materialized };
-    };
-    const originalDetach = repository.detachLive.bind(repository);
-    repository.detachLive = async (...args) => {
-        order.push('link-detached');
-        return originalDetach(...args);
-    };
-
-    let releaseMaterialization;
-    const materializationGate = new Promise(resolve => { releaseMaterialization = resolve; });
-    let gateArmed = true;
-    driver.beforeTransaction = async info => {
-        // Pause only the materialization transaction (the checkpoint write set touches liveLinks/nodes/exportOutbox);
-        // the strict journal write itself is an opJournal+meta transaction that must pass unblocked.
-        if (gateArmed && info.mode === 'readwrite' && info.storeNames.includes('liveLinks')) {
-            gateArmed = false;
-            await materializationGate;
-        }
-    };
-
-    let materializedAtRemove = null;
-    let journalWritesAtRemove = [];
-    let committedLinkAtRemove = null;
+    let rowAtRemove = 'not-observed';
     const originalRemove = chromeMock.api.tabs.remove;
     chromeMock.api.tabs.remove = async ids => {
         order.push('native-tabs-remove');
-        materializedAtRemove = materializedObserved;
-        journalWritesAtRemove = (await driver.readAll('opJournal')).flatMap(row => row.writes ?? []);
-        committedLinkAtRemove = await driver.read('liveLinks', 5001);
-        try {
-            return await originalRemove.call(chromeMock.api.tabs, ids);
-        } finally {
-            releaseMaterialization();
-        }
+        rowAtRemove = await driver.read('liveLinks', 5001);
+        return originalRemove.call(chromeMock.api.tabs, ids);
     };
-
+    const logStart = driver.transactionLog.length;
     let result;
-    let timeoutTimer = null;
     try {
-        result = await Promise.race([
-            liveSync.unmountLogicalIds([logicalId]),
-            new Promise((_, reject) => {
-                timeoutTimer = setTimeout(() => reject(new Error('unmount waited for materialized materialization')), 3000);
-            })
-        ]);
+        result = await liveSync.unmountLogicalIds([logicalId]);
     } finally {
-        if (timeoutTimer !== null) clearTimeout(timeoutTimer);
-        releaseMaterialization();
         chromeMock.api.tabs.remove = originalRemove;
     }
-
     assert.deepEqual(result, { unmountedIds: [logicalId], failedIds: [] });
-    assert.equal(checkpointCalls, 1, 'LiveTabSync must select the single real commitLiveMetadataCheckpoint path');
-    assert.equal(materializedAtRemove, false, 'tabs.remove must run while checkpoint materialization is still pending');
-    assert.equal(materializedObserved, true, 'materialization must resolve afterwards');
-    assert.ok(order.indexOf('checkpoint-planned') < order.indexOf('journal-durable'));
-    assert.ok(order.indexOf('journal-durable') < order.indexOf('native-tabs-remove'));
-    assert.ok(order.indexOf('native-tabs-remove') < order.indexOf('link-detached'));
-    assert.ok(order.indexOf('native-tabs-remove') < order.indexOf('materialized'));
-
-    // The durable strict journal row itself carries the latest node metadata and unmountPending:true on liveLinks,
-    // while the committed liveLinks row is still untouched because materialization is gated.
-    const linkWrite = journalWritesAtRemove.find(write => write.store === 'liveLinks' && write.key === 5001);
-    assert.equal(linkWrite?.op, 'put');
-    assert.equal(linkWrite?.value?.unmountPending, true, 'unmountPending:true must be part of the strict checkpoint write set');
-    assert.equal(linkWrite?.value?.logicalId, logicalId);
-    const nodeWrite = journalWritesAtRemove.find(write => write.store === 'nodes' && write.key === logicalId);
-    assert.equal(nodeWrite?.value?.url, 'https://strict-final.test/page');
-    assert.equal(nodeWrite?.value?.title, 'Strict final');
-    assert.notEqual(committedLinkAtRemove?.unmountPending, true, 'materialization must not have committed before tabs.remove');
+    assert.equal(rowAtRemove, undefined, 'detach transaction must be committed before chrome.tabs.remove');
+    assert.deepEqual(order, ['native-tabs-remove']);
+    const unmountTx = driver.transactionLog.slice(logStart).filter(info => info.committed && info.operations.length > 0);
+    assert.equal(unmountTx.length, 1, 'unmount commits exactly one detach transaction');
+    assert.equal(unmountTx[0].operations.every(operation => operation.store === 'liveLinks' && operation.op === 'delete'), true);
+    assert.equal(unmountTx.some(info => info.storeNames.includes('opJournal')), false);
 
     const nodes = await readAllNodes(repository);
-    const links = await readAllLiveLinks(repository);
     assert.equal(nodes.length, 1, 'logical node must remain after unmount');
-    assert.equal(nodes[0].url, 'https://strict-final.test/page');
-    assert.equal(nodes[0].title, 'Strict final');
-    assert.equal(links.length, 0, 'liveLink must be detached after native closure');
+    assert.equal(nodes[0].logicalId, logicalId);
+    assert.equal(nodes[0].url, 'https://direct-final.test/page');
+    assert.equal(nodes[0].title, 'Direct final');
+    assert.equal(nodes[0].revision, nodeBeforeUnmount.revision, 'unmount must not revise logical metadata');
+    assert.equal((await readAllLiveLinks(repository)).length, 0, 'liveLink must be detached before and after native closure');
     assert.equal(chromeMock.getTabs(1).length, 0);
 });
 
-test('A2: failed native close clears unmountPending immediately through real clearUnmountPending and preserves the surviving link', async () => {
+test('A2: failed native close repairs the live link through action-time attach without legacy marker writes', async () => {
     const harness = await createIntegrationHarness();
-    const { repository, chromeMock, sessionService, liveSync } = harness;
+    const { driver, repository, chromeMock, sessionService, liveSync } = harness;
     const session = await sessionService.createSession({ name: 'Failed Unmount' });
     chromeMock.addWindow(1, [{ id: 5002, url: 'https://fail-initial.test/', title: 'Fail initial', active: true }]);
     await sessionService.bindWindowToSession(1, session.sessionId);
+    await drainLiveQueues(liveSync);
     const logicalId = repository.liveByNativeTabId.get(5002);
     assert.ok(logicalId);
-    chromeMock.setTabSilently(5002, { url: 'https://fail-final.test/page', title: 'Fail final' });
-    await repository.materializePending();
-
-    const clearCalls = [];
-    const originalClear = repository.clearUnmountPending.bind(repository);
-    repository.clearUnmountPending = async nativeTabIds => {
-        clearCalls.push([...nativeTabIds]);
-        return originalClear(nativeTabIds);
-    };
+    await chromeMock.api.tabs.update(5002, { url: 'https://fail-final.test/page', title: 'Fail final' });
+    await drainLiveQueues(liveSync);
+    await waitFor(async () => (await repository.getNode(logicalId))?.title === 'Fail final', 'metadata committed before failed close');
+    const logStart = driver.transactionLog.length;
     chromeMock.failRemovesFor.add(5002);
 
-    const result = await liveSync.unmountLogicalIds([logicalId]);
+    let result;
+    try {
+        result = await liveSync.unmountLogicalIds([logicalId]);
+    } finally {
+        chromeMock.failRemovesFor.delete(5002);
+    }
 
     assert.deepEqual(result, { unmountedIds: [], failedIds: [logicalId] });
-    assert.ok(clearCalls.some(ids => ids.includes(5002)), 'failed-unmount repair must call real clearUnmountPending for the surviving native tab');
     const links = await readAllLiveLinks(repository);
-    assert.equal(links.length, 1, 'surviving native tab must keep its live link');
+    assert.equal(links.length, 1, 'surviving native tab must keep its repaired live link');
     assert.equal(links[0].nativeTabId, 5002);
     assert.equal(links[0].logicalId, logicalId);
-    assert.equal(links[0].unmountPending, false, 'surviving link must not stay marked unmountPending after close failure');
+    assert.equal(Object.prototype.hasOwnProperty.call(links[0], 'unmountPending'), false, 'live links never carry close-time markers');
+    const repairTx = driver.transactionLog.slice(logStart).filter(info => info.committed && info.operations.length > 0);
+    assert.ok(repairTx.some(info => info.operations.some(operation => operation.store === 'liveLinks' && operation.op === 'put')),
+        'failed close repair re-attaches the live link directly');
+    assert.equal(repairTx.some(info => info.storeNames.includes('opJournal')), false);
     const nodes = await readAllNodes(repository);
     assert.equal(nodes.length, 1);
     assert.equal(nodes[0].url, 'https://fail-final.test/page');
     assert.equal(nodes[0].title, 'Fail final');
     assert.equal(chromeMock.getTabs(1).length, 1);
 
-    // A later unrelated sync must attach the surviving tab without creating a duplicate logical node.
-    chromeMock.failRemovesFor.clear();
+    // A later unrelated sync must count the repaired tab attached without creating a duplicate logical node.
     const syncResult = await liveSync.syncWindowToSession(1, session.sessionId);
     assert.equal(syncResult.attached, 1);
     assert.equal(syncResult.created, 0);
@@ -719,18 +668,17 @@ test('A2: failed native close clears unmountPending immediately through real cle
     assert.equal(afterSyncNodes.length, 1);
     assert.equal(afterSyncLinks.length, 1);
     assert.equal(afterSyncLinks[0].logicalId, logicalId);
-    assert.equal(afterSyncLinks[0].unmountPending, false);
 });
 
 // ---------------------------------------------------------------------------
-// B. Startup unmountPending reconciliation with real repository
+// B. Startup reconciliation with real repository (direct writes, no marker columns)
 // ---------------------------------------------------------------------------
 
-test('B: startup syncWindowToSession clears unmountPending only for surviving open tabs and removes stale links without recreating nodes', async () => {
+test('B: startup syncWindowToSession reconciles surviving tabs by direct writes and removes closed-tab links without recreating nodes', async () => {
     const chromeMock = new IntegrationChrome();
     chromeMock.addWindow(1, [{ id: 6001, url: 'https://surviving.test/', title: 'Surviving', active: true }]);
     const harness = await createIntegrationHarness({ chrome: chromeMock });
-    const { repository, sessionService, liveSync } = harness;
+    const { driver, repository, sessionService, liveSync } = harness;
     const session = await sessionService.createSession({ name: 'Startup Recovery' });
     const survivingNode = await createLogicalTab(repository, session.sessionId, 'https://surviving.test/', 'Surviving');
     const missingNode = await createLogicalTab(repository, session.sessionId, 'https://missing.test/', 'Missing');
@@ -753,46 +701,43 @@ test('B: startup syncWindowToSession clears unmountPending only for surviving op
         title: 'Missing'
     }, missingNode.logicalId);
     await attachMissing.materialized;
-    // Mark both links as interrupted unmounts through the real repository write path.
-    const markSurviving = await repository.updateTabMetadata(survivingNode.logicalId, { url: 'https://surviving.test/', title: 'Surviving' }, { strict: true, unmountPending: true });
-    await markSurviving.materialized;
-    const markMissing = await repository.updateTabMetadata(missingNode.logicalId, { url: 'https://missing.test/', title: 'Missing' }, { strict: true, unmountPending: true });
-    await markMissing.materialized;
     const seededLinks = await readAllLiveLinks(repository);
     assert.equal(seededLinks.length, 2);
-    assert.ok(seededLinks.every(link => link.unmountPending === true), 'both seeded links must start unmountPending:true');
+    assert.ok(seededLinks.every(link => !Object.prototype.hasOwnProperty.call(link, 'unmountPending')),
+        'live links never persist close-time marker fields');
 
-    const clearCalls = [];
-    const originalClear = repository.clearUnmountPending.bind(repository);
-    repository.clearUnmountPending = async nativeTabIds => {
-        clearCalls.push([...nativeTabIds]);
-        return originalClear(nativeTabIds);
-    };
-
-    // Startup reconciliation: syncWindowToSession runs after listeners start. Native tab 6001 exists, 6002 does not.
+    // Surviving native tab changed silently while the worker was suspended; tab 6002 no longer exists.
+    chromeMock.setTabSilently(6001, { url: 'https://surviving-refreshed.test/', title: 'Surviving refreshed' });
+    const logStart = driver.transactionLog.length;
     const result = await liveSync.syncWindowToSession(1, session.sessionId);
 
     assert.equal(result.attached, 1);
     assert.equal(result.created, 0);
-    assert.ok(clearCalls.some(ids => ids.includes(6001)), 'surviving open tab must have unmountPending cleared');
-    assert.ok(clearCalls.every(ids => !ids.includes(6002)), 'missing tab must never be passed to clearUnmountPending');
+    assert.equal(result.skipped, 0);
     const links = await readAllLiveLinks(repository);
     assert.equal(links.length, 1, 'stale link for the non-existent native tab must be removed');
     assert.equal(links[0].nativeTabId, 6001);
     assert.equal(links[0].logicalId, survivingNode.logicalId);
-    assert.equal(links[0].unmountPending, false, 'surviving link must be attached and not marked pending');
+    assert.equal(links[0].lastKnownUrl, 'https://surviving-refreshed.test/');
+    assert.equal(links[0].lastKnownTitle, 'Surviving refreshed');
+    assert.equal(links[0].lastPersistedUrl, 'https://surviving-refreshed.test/');
+    assert.equal(Object.prototype.hasOwnProperty.call(links[0], 'unmountPending'), false);
     assert.equal(repository.liveByNativeTabId.get(6001), survivingNode.logicalId);
     assert.equal(repository.liveByNativeTabId.get(6002), undefined);
     const nodes = await readAllNodes(repository);
     assert.equal(nodes.length, 2, 'both logical records must survive startup recovery');
-    assert.ok(nodes.some(node => node.logicalId === missingNode.logicalId && node.url === 'https://missing.test/'), 'unmounted logical tab must stay saved with its URL');
-    assert.equal(nodes.filter(node => node.url === 'https://surviving.test/').length, 1);
+    const refreshedSurviving = nodes.find(node => node.logicalId === survivingNode.logicalId);
+    assert.equal(refreshedSurviving.url, 'https://surviving-refreshed.test/');
+    assert.equal(refreshedSurviving.title, 'Surviving refreshed');
+    assert.ok(nodes.some(node => node.logicalId === missingNode.logicalId && node.url === 'https://missing.test/'), 'closed-tab logical record must stay saved');
+    assert.equal(nodes.filter(node => node.url === 'https://surviving-refreshed.test/').length, 1);
     assert.equal(nodes.filter(node => node.url === 'https://missing.test/').length, 1);
-});
 
-// ---------------------------------------------------------------------------
-// C. switchSession + real LiveTabSync + real repository + real native mock
-// ---------------------------------------------------------------------------
+    const syncTx = driver.transactionLog.slice(logStart).filter(info => info.committed && info.operations.length > 0);
+    assert.ok(syncTx.length >= 2, 'startup recovery commits metadata refresh and stale link cleanup directly');
+    assert.equal(syncTx.some(info => info.storeNames.includes('opJournal')), false, 'startup recovery never touches an opJournal store');
+    assert.ok(syncTx.every(info => info.operations.every(operation => ['nodes', 'liveLinks', 'exportOutbox', 'meta'].includes(operation.store))));
+});
 
 test('C1: switchSession keeps the bridge internal, unmounts source via real LiveTabSync, routes deltas to the new binding, mounts the target, and never drops to zero tabs', async () => {
     const scenario = await setupSwitchScenario();
@@ -832,8 +777,6 @@ test('C1: switchSession keeps the bridge internal, unmounts source via real Live
     sentMessages.length = 0;
     const result = await sessionService.switchSession(1, sessionB.sessionId);
     await drainLiveQueues(liveSync);
-    await repository.materializePending();
-
     // Bridge classification from the onCreated moment and protection while the switch unmounts source tabs.
     assert.equal(createdObservations.length, 1, 'exactly one bridge tab must be created');
     assert.equal(createdObservations[0].internalLiveAtCreated, true, 'LiveTabSync must classify the bridge internal at onCreated receipt before addProtectedTabId');
@@ -889,7 +832,7 @@ test('C1: switchSession keeps the bridge internal, unmounts source via real Live
     assert.equal(targetLinks.length, 1);
     assert.equal(targetLinks[0].windowId, 1);
     assert.equal(targetLinks[0].sessionId, sessionB.sessionId);
-    assert.equal(targetLinks[0].unmountPending, false);
+    assert.equal(Object.prototype.hasOwnProperty.call(targetLinks[0], 'unmountPending'), false, 'live links never carry close-time markers');
     assert.equal(linksAfter.some(link => link.logicalId === b1.logicalId), false, 'session B first saved tab must remain unmounted');
     const targetTab = chromeMock.getTabs(1).find(tab => tab.id === targetLinks[0].nativeTabId);
     assert.equal(targetTab?.url, 'https://b-two.test/');
@@ -930,8 +873,6 @@ test('C2: failed target mount keeps the protected bridge survivor and restores s
         /Injected tabs\.create failure for https:\/\/b-two\.test\//
     );
     await drainLiveQueues(liveSync);
-    await repository.materializePending();
-
     // Protected bridge survivor remains the only native tab and keeps protection in both trackers.
     assert.equal(chromeMock.windowsById.has(1), true, 'window 1 must stay alive through the protected bridge');
     const tabsAfterFailure = chromeMock.getTabs(1);
@@ -969,8 +910,6 @@ test('C2: failed target mount keeps the protected bridge survivor and restores s
     chromeMock.failCreateUrls.clear();
     const retry = await sessionService.switchSession(1, sessionB.sessionId);
     await drainLiveQueues(liveSync);
-    await repository.materializePending();
-
     assert.equal(retry.sessionId, sessionB.sessionId);
     assert.equal(retry.previousSessionId, sessionA.sessionId);
     assert.equal(retry.bridgeTabId, survivor.id, 'retained bridge must be reused on retry');
@@ -1017,7 +956,6 @@ test('D: cross-session native move migrates the logical node and routes destinat
     chromeMock.addWindow(2, [{ id: 2201, url: 'https://b-home.test/', title: 'B Home', active: true }]);
     await sessionService.bindWindowToSession(1, sessionA.sessionId);
     await sessionService.bindWindowToSession(2, sessionB.sessionId);
-    await repository.materializePending();
     await drainLiveQueues(liveSync);
 
     const movingLogicalId = repository.liveByNativeTabId.get(2101);
@@ -1050,8 +988,6 @@ test('D: cross-session native move migrates the logical node and routes destinat
             && links.some(link => link.windowId === 2 && link.sessionId === sessionB.sessionId);
     }, 'moved native tab migrated into destination session B', 5000);
     await drainLiveQueues(liveSync);
-    await repository.materializePending();
-
     // Logical node migrated into session B with no duplicate left in session A.
     const movedNode = await repository.getNode(movingLogicalId);
     assert.equal(movedNode.sessionId, sessionB.sessionId);
@@ -1128,7 +1064,6 @@ const setupRestoreWitness = async ({ emitRemovedOnWindowClose }) => {
     ]);
     await sessionService.bindWindowToSession(1, sessionA.sessionId);
     await sessionService.bindWindowToSession(2, sessionB.sessionId);
-    await repository.materializePending();
     await drainLiveQueues(liveSync);
     const candidateAId = repository.liveByNativeTabId.get(7101);
     const candidateBId = repository.liveByNativeTabId.get(7201);
@@ -1155,7 +1090,6 @@ const assertRestoreWitness = async ({ emitRemovedOnWindowClose }) => {
     };
     const result = await sessionService.restoreWorkspace(snapshot, { closeOldWindows: true });
     await drainLiveQueues(liveSync);
-    await repository.materializePending();
     const replacementA = result.restored.find(entry => entry.sessionId === sessionA.sessionId);
     const replacementB = result.restored.find(entry => entry.sessionId === sessionB.sessionId);
     assert.ok(replacementA && replacementB);

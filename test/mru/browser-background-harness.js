@@ -3,7 +3,6 @@
 // so the shipped core modules and src/mru/wiring.js run in an actual MV3 worker with real IndexedDB and Chrome APIs,
 // without requiring the (separately owned) production background.js cutover to be present on this branch.
 import { LogicalStore } from './core/logical-store.js';
-import { MutationPipeline } from './core/mutation-pipeline.js';
 import { LogicalRepository } from './core/logical-repository.js';
 import { SessionService } from './core/session-service.js';
 import { SessionEventBridge } from './core/session-event-bridge.js';
@@ -29,10 +28,8 @@ try {
 }
 
 const store = new LogicalStore({});
-const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
 const repository = new LogicalRepository({
     store,
-    pipeline,
     cacheSize: 256,
     createUuid: () => crypto.randomUUID(),
     clock: () => Date.now()

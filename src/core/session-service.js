@@ -20,7 +20,6 @@
 const STORAGE_KEYS = ['windowToSession', 'workspaceHistory', 'favoriteWorkspaces', 'lastKnownWorkspace', 'historySize'];
 const DEFAULT_HISTORY_SIZE = 50;
 const TRIVIAL_TAB_URLS = new Set(['chrome://newtab/', 'about:blank', 'edge://newtab/']);
-const SAVE_BEFORE_UNLOAD_ERROR = 'Cannot save tab before unload';
 
 const clone = value => (value === undefined ? undefined : structuredClone(value));
 
@@ -245,75 +244,6 @@ export class SessionService {
     }
 
     /**
-     * Checkpoints the latest metadata of every non-internal native tab in a window into materialized logical nodes before any caller closes those tabs.
-     * Native tab ids are mapped to logical ids through an O(M) Map built from liveLinks plus repository.liveByNativeTabId; no N-array .find() is used.
-     * Unmapped early-created tabs trigger liveSync.syncWindowToSession once and a liveLinks re-read. Any still-unmapped or missing logical record throws before metadata mutations or native closure.
-     */
-    async saveTabsBeforeUnloading(windowId, sessionId, nativeTabs = null) {
-        const numericWindowId = this.#requireWindowId(windowId);
-        const normalizedSessionId = this.#requireSessionId(sessionId);
-        const tabs = Array.isArray(nativeTabs) ? nativeTabs : await this.#queryNativeTabs(numericWindowId);
-        const candidateTabs = tabs.filter(tab => tab && tab.id !== undefined && tab.id !== null && !this.#isInternalOrProtectedTab(tab));
-        if (candidateTabs.length === 0) return;
-        let windowLinks = await this.repository.getLiveLinksForWindow(numericWindowId);
-        let logicalByNative = this.#buildNativeToLogicalMap(windowLinks);
-        let windowLinksByNative = this.#buildWindowLinkMap(windowLinks);
-        const resolveLogicalId = async nativeTabId => {
-            if (logicalByNative.has(nativeTabId)) return logicalByNative.get(nativeTabId);
-            const numericTabId = Number(nativeTabId);
-            if (Number.isFinite(numericTabId) && logicalByNative.has(numericTabId)) return logicalByNative.get(numericTabId);
-            const liveMap = this.repository.liveByNativeTabId;
-            let candidate = null;
-            if (liveMap && typeof liveMap.get === 'function') {
-                const direct = liveMap.get(nativeTabId);
-                if (direct !== undefined && direct !== null) candidate = direct;
-                if (candidate === null) {
-                    const asString = liveMap.get(String(nativeTabId));
-                    if (asString !== undefined && asString !== null) candidate = asString;
-                }
-                if (candidate === null && Number.isFinite(numericTabId)) {
-                    const asNumber = liveMap.get(numericTabId);
-                    if (asNumber !== undefined && asNumber !== null) candidate = asNumber;
-                }
-            }
-            if (candidate === null) return null;
-            // The global liveByNativeTabId map is stale-prone: only trust it when the corresponding live link record belongs to this window.
-            const link = await this.#findLiveLinkForNativeTab(nativeTabId, windowLinksByNative);
-            if (!link) return null;
-            const linkWindowId = Number(link.windowId);
-            if (!Number.isFinite(linkWindowId) || linkWindowId !== numericWindowId) return null;
-            return candidate;
-        };
-        const resolveAll = async () => Promise.all(candidateTabs.map(tab => resolveLogicalId(tab.id)));
-        let resolvedIds = await resolveAll();
-        if (resolvedIds.some(logicalId => !logicalId)) {
-            if (this.liveSync && typeof this.liveSync.syncWindowToSession === 'function') {
-                await this.#syncLiveWindow(numericWindowId, normalizedSessionId);
-            }
-            windowLinks = await this.repository.getLiveLinksForWindow(numericWindowId);
-            logicalByNative = this.#buildNativeToLogicalMap(windowLinks);
-            windowLinksByNative = this.#buildWindowLinkMap(windowLinks);
-            resolvedIds = await resolveAll();
-        }
-        // Resolve every logical record before mutating anything so an unmapped tab fails the whole save with native tabs still open.
-        const updates = await Promise.all(candidateTabs.map(async (tab, index) => {
-            const logicalId = resolvedIds[index];
-            if (!logicalId) throw new Error(SAVE_BEFORE_UNLOAD_ERROR);
-            const node = await this.repository.getNode(logicalId);
-            if (!node) throw new Error(SAVE_BEFORE_UNLOAD_ERROR);
-            const url = tab.pendingUrl || tab.url || node.url || '';
-            const title = typeof tab.title === 'string' && tab.title.length > 0 ? tab.title : (node.title ?? '');
-            return { logicalId, url, title };
-        }));
-        // Start every metadata write together so MutationPipeline can group-commit/materialize the burst instead of
-        // paying one serial journal+materialization round trip per source tab before a session switch.
-        await Promise.all(updates.map(async update => {
-            const receipt = await this.repository.updateTabMetadata(update.logicalId, { url: update.url, title: update.title });
-            if (receipt && typeof receipt === 'object' && receipt.materialized) await receipt.materialized;
-        }));
-    }
-
-    /**
      * Switches a window to another logical session under a per-window non-overlapping lock.
      * Safety invariant: a temporary protected bridge tab ({ windowId, url: explicit bridgeUrl or chrome.runtime.getURL('mru/popup.html?bridge=workspace'), active: true }) is created before unmounting any source tab so a window can never drop to zero native tabs and be destroyed by Chrome. SessionService itself classifies the workspace bridge URL as internal, independent of liveSync and protectedBridgeTabIds, so a racing tabs.onCreated observer or later restart cannot import it.
      * Stale protected/internal bridge tabs from an earlier failed switch are detected up front, reused as this switch's primary bridge, and all tracked bridges are closed and released after the target mounts or whenever another native tab keeps the window alive; one protected survivor is retained if closing would drop the window to zero tabs.
@@ -380,12 +310,11 @@ export class SessionService {
             const logicalIdsToUnmount = [];
             const unboundNativeTabIdsToClose = [];
             if (sourceSessionId !== null) {
-                // Save all non-internal live tabs durably before creating a bridge or closing any native tab; a failure here leaves the window untouched.
-                await this.saveTabsBeforeUnloading(numericWindowId, sourceSessionId, nativeTabs);
-                const linksAfterSave = await this.repository.getLiveLinksForWindow(numericWindowId);
+                // Native metadata was committed at event time; switching performs no metadata catch-up before unmounting source live links.
+                const linksInWindow = await this.repository.getLiveLinksForWindow(numericWindowId);
                 const nonInternalTabIds = new Set(nonInternalTabs.map(tab => normalizeNativeId(tab.id)));
                 const seenLogicalIds = new Set();
-                for (const link of linksAfterSave) {
+                for (const link of linksInWindow) {
                     if (!nonInternalTabIds.has(normalizeNativeId(link.nativeTabId))) continue;
                     if (!seenLogicalIds.has(link.logicalId)) {
                         seenLogicalIds.add(link.logicalId);
@@ -393,7 +322,7 @@ export class SessionService {
                     }
                 }
             } else {
-                // Unbound source windows have no source session to checkpoint. Close old native tabs directly after bridge protection
+                // Unbound source windows have no source session metadata to protect. Close old native tabs directly after bridge protection
                 // and never import their URLs into the target session (no syncWindowToSession(targetSessionId) call).
                 for (const tab of nonInternalTabs) unboundNativeTabIdsToClose.push(tab.id);
             }
@@ -921,80 +850,6 @@ export class SessionService {
         const session = await this.repository.getSession(sessionId);
         if (!session) throw makeCodedError('SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
         return session;
-    }
-
-    #buildNativeToLogicalMap(links) {
-        const map = new Map();
-        for (const link of Array.isArray(links) ? links : []) {
-            if (!link || link.nativeTabId === undefined || link.nativeTabId === null) continue;
-            if (link.logicalId === undefined || link.logicalId === null) continue;
-            // Normalize numeric ids to numbers; resolveLogicalId checks both the given id and its numeric/string forms in O(1).
-            const key = Number(link.nativeTabId);
-            map.set(Number.isFinite(key) ? key : link.nativeTabId, link.logicalId);
-        }
-        return map;
-    }
-
-    #buildWindowLinkMap(links) {
-        // Indexes this window's live-link records by native id so fallback resolution can verify the link belongs to the current window in O(1).
-        const map = new Map();
-        for (const link of Array.isArray(links) ? links : []) {
-            if (!link || link.nativeTabId === undefined || link.nativeTabId === null) continue;
-            const key = Number(link.nativeTabId);
-            map.set(Number.isFinite(key) ? key : link.nativeTabId, link);
-            map.set(String(link.nativeTabId), link);
-        }
-        return map;
-    }
-
-    #lookupStoreLiveLink(nativeTabId) {
-        const store = this.repository?.store;
-        if (!store || typeof store !== 'object') return null;
-        const container = store.liveLinks;
-        if (!container) return null;
-        const numeric = Number(nativeTabId);
-        const keys = [nativeTabId, Number.isFinite(numeric) ? numeric : nativeTabId, String(nativeTabId)];
-        if (container instanceof Map) {
-            for (const key of keys) {
-                if (container.has(key)) return container.get(key);
-            }
-            return null;
-        }
-        if (typeof container === 'object') {
-            for (const key of keys) {
-                const stringKey = String(key);
-                if (Object.prototype.hasOwnProperty.call(container, stringKey)) return container[stringKey];
-            }
-        }
-        return null;
-    }
-
-    async #findLiveLinkForNativeTab(nativeTabId, windowLinksByNative) {
-        let record = this.#lookupStoreLiveLink(nativeTabId);
-        if (!record) {
-            const store = this.repository?.store;
-            if (store && typeof store.read === 'function') {
-                const numeric = Number(nativeTabId);
-                const keys = [...new Set([Number.isFinite(numeric) ? numeric : nativeTabId, String(nativeTabId), nativeTabId])];
-                for (const key of keys) {
-                    try {
-                        const found = await store.read('liveLinks', key);
-                        if (found) {
-                            record = found;
-                            break;
-                        }
-                    } catch {
-                        // Some drivers use a different key encoding; try the alternative key shapes before falling back.
-                    }
-                }
-            }
-        }
-        if (record) return record;
-        const numeric = Number(nativeTabId);
-        if (windowLinksByNative.has(nativeTabId)) return windowLinksByNative.get(nativeTabId);
-        if (Number.isFinite(numeric) && windowLinksByNative.has(numeric)) return windowLinksByNative.get(numeric);
-        if (windowLinksByNative.has(String(nativeTabId))) return windowLinksByNative.get(String(nativeTabId));
-        return null;
     }
 
     #isWorkspaceBridgeUrl(url) {

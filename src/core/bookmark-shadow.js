@@ -1693,7 +1693,7 @@ export class BookmarkShadowCoordinator {
     /**
      * Detaches a mapped folder bookmark and every descendant linked under it from shadowLinks/shadowContainers and
      * clears stale bookmarkIds on pending outbox rows while preserving seq/dirty flags. Runs under the domain
-     * exclusive gate so materialization cannot interleave with the shadow-bookkeeping cleanup. The external bookmarks
+     * exclusive gate so direct repository commits cannot interleave with the shadow-bookkeeping cleanup. The external bookmarks
      * themselves are never touched; a later local export recreates coherent mappings under the logical parent.
      */
     async _detachFolderMappings(folderBookmarkId, rootLogicalId = null) {
@@ -2008,7 +2008,7 @@ export class BookmarkShadowCoordinator {
         return { title: node.title ?? '', url: node.url ?? null };
     }
 
-    /** Reads the materialized domain node after an external metadata import so callers can persist its fresh revision. */
+    /** Reads the committed domain node after an external metadata import so callers can persist its fresh revision. */
     async _revisionAfterMetadataImport(logicalId, previousRevision) {
         const refreshedNode = await this._domain.getNode(logicalId);
         return refreshedNode?.revision ?? previousRevision;
@@ -2728,9 +2728,7 @@ export class BookmarkShadowCoordinator {
 
     async _commitCompletions(completions) {
         if (!completions || completions.length === 0) return;
-        // Materialize first outside the exclusive gate; then hold domain.runExclusive for the pre-read + conditional
-        // delete transaction so no pipeline materialization can interleave mid-ack. Higher-seq outbox rows survive.
-        await this._domain.materializePending();
+        // Every action's outbox/base row is already durably committed at action time; hold domain.runExclusive for the pre-read + conditional delete transaction so no action commit interleaves mid-ack.
         await this._runDomainExclusive(async () => {
             const candidates = [];
             for (const completion of completions) {
@@ -2743,7 +2741,7 @@ export class BookmarkShadowCoordinator {
                     continue;
                 }
                 // A verified non-delete completion always advances the shadow base to the bookmark state this pass
-                // actually wrote, even when a newer outbox row (higher seq) was materialized before this ack. Skipping
+                // actually wrote, even when a newer outbox row (higher seq) was committed before this ack. Skipping
                 // the base update here would let the next pass mistake our own written content for an external edit
                 // and overwrite the pending conflict's original externalValue with our own value.
                 const link = completion.bookmarkId ? await this._shadowStore.read('shadowLinks', completion.bookmarkId) : null;
@@ -2836,11 +2834,10 @@ export class BookmarkShadowCoordinator {
     }
 
     async _exportOutboxCore() {
-        // Pass token created before materialization so any disable during the barrier cancels this pass as well.
+        // Pass token created before export commits so any disable during the barrier cancels this pass as well.
         const ctx = this._makeContext({ label: 'export' });
         try {
-            // Materialization barrier: only committed IndexedDB state may be exported; never inside an IDB transaction or bookmark call.
-            await this._domain.materializePending();
+            // Every repository action commits its logical records and outbox rows atomically before resolving, so outbox reads already observe committed state; never inside an IDB transaction or bookmark call.
             ctx.assertActive();
             // Pre-read outbox rows to identify containers with pending child work BEFORE mirroring: those containers must
             // verify their folders fresh this pass (bypassing the cross-pass TTL cache) so vanished folders are repaired.
@@ -3506,7 +3503,7 @@ export class BookmarkShadowCoordinator {
         if (!this._enabled || this._disposed || this._importInProgress) return;
         const ctx = this._makeContext({ label: 'inbox-reconcile' });
         try {
-            await this._domain.materializePending();
+            // Repository state and outbox rows are action-time committed; reconcile inbox directly against committed state.
             ctx.assertActive();
             const rows = (await this._shadowStore.readAll('bookmarkInbox')).sort((left, right) => left.lastSeq - right.lastSeq);
             if (rows.length === 0) return;
@@ -3722,7 +3719,7 @@ export class BookmarkShadowCoordinator {
      */
     async _rebuildSessionMirrorFromDomain(sessionId, conflict, ctx) {
         ctx.assertActive();
-        await this._domain.materializePending();
+        // Domain session state is action-time durable; rebuild from the committed repository state directly.
         ctx.assertActive();
         const tree = await this._readSessionTreeFromDomain(sessionId);
         ctx.assertActive();
@@ -3960,20 +3957,19 @@ export class BookmarkShadowCoordinator {
                 const now = this._clock();
                 if (conflict.type === 'session-folder') {
                     const sessionId = conflict.logicalId;
-                    // Materialize pending journal writes BEFORE reading the session tree, then compute the cleanup ID
-                    // sets from the materialized tree. Otherwise a pending move of a node into this session would be
-                    // absent from sessionLogicalIds and its shadowLinks row would survive deleteSession as stale.
-                    await this._domain.materializePending();
-                    const tree = sessionId
-                        ? await this._readSessionTreeFromDomain(sessionId)
-                        : { allLogicalIds: [], groupIds: [], depthByContainerId: new Map() };
+                    // Read the committed session tree BEFORE computing the cleanup ID sets. Every accepted action is
+                    // already committed to primary records, so a node moved into this session is present in
+                    // sessionLogicalIds and its shadowLinks row is cleaned together with deleteSession's tombstones.
+                    let tree;
+                    if (sessionId) tree = await this._readSessionTreeFromDomain(sessionId);
+                    else tree = { allLogicalIds: [], groupIds: [], depthByContainerId: new Map() };
                     const sessionContainerIds = new Set([sessionId, ...tree.groupIds].filter(Boolean));
                     const sessionLogicalIds = new Set([...tree.allLogicalIds, ...tree.groupIds]);
                     // Session-folder conflicts MUST use the explicit deleteSession contract, never deleteNodes([sessionId]).
                     await this._domain.deleteSession(sessionId);
                     // C-INT defense: this confirmed delete-logical flow manages bookmark cleanup directly, so delete the
                     // session's shadow mappings AND all its outbox rows (including the delete tombstones deleteSession just
-                    // materialized) atomically. No stale tombstone may survive to hit a future re-import of these bookmarks.
+                    // committed) atomically. No stale tombstone may survive to hit a future re-import of these bookmarks.
                     const cleanupState = await this._runDomainExclusive(async () => {
                         const currentLinks = await this._shadowStore.readAll('shadowLinks');
                         const currentContainers = await this._shadowStore.readAll('shadowContainers');
@@ -4017,10 +4013,8 @@ export class BookmarkShadowCoordinator {
                     await this._refreshStatusCache();
                     return { conflictId, choice, status: 'resolved' };
                 }
-                await this._domain.materializePending();
                 const receipt = conflict.logicalId ? await this._domain.deleteNodes([conflict.logicalId]) : null;
                 if (receipt && receipt.materialized && typeof receipt.materialized.then === 'function') await receipt.materialized;
-                await this._domain.materializePending();
                 const expectedOutbox = conflict.logicalId ? await this._shadowStore.read('exportOutbox', conflict.logicalId) : null;
                 const expectedSeq = expectedOutbox?.seq ?? null;
                 await this._runDomainExclusive(async () => {
@@ -4029,7 +4023,7 @@ export class BookmarkShadowCoordinator {
                     const bookmarkIds = new Set([conflict.bookmarkId, ...currentLinks.filter(link => link.logicalId === conflict.logicalId).map(link => link.bookmarkId)].filter(Boolean));
                     await this._shadowStore.runTransaction(['shadowLinks', 'exportOutbox', 'shadowConflicts'], 'readwrite', tx => {
                         for (const bookmarkId of bookmarkIds) tx.delete('shadowLinks', bookmarkId);
-                        // Conditional seq check: a newer outbox edit enqueued after materialization survives.
+                        // Conditional seq check: a newer outbox edit committed after the conditional delete survives.
                         if (conflict.logicalId && currentOutbox && expectedSeq !== null && currentOutbox.seq === expectedSeq) {
                             tx.delete('exportOutbox', conflict.logicalId);
                         }
@@ -4078,7 +4072,6 @@ export class BookmarkShadowCoordinator {
             }
             if (choice === 'restore-bookmark') {
                 if (!this._enabled) throw makeServiceError('Cannot restore bookmark while bookmark shadow is disabled', 'SHADOW_DISABLED');
-                await this._domain.materializePending();
                 if (conflict.type === 'session-folder') {
                     if (!conflict.logicalId) throw makeServiceError(`Session-folder conflict ${conflictId} has no sessionId`, 'LOGICAL_NOT_FOUND');
                     const ctx = this._makeContext({ label: 'restore-session' });

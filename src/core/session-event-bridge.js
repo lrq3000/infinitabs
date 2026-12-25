@@ -258,8 +258,8 @@ export class SessionEventBridge {
     #buildDelta(event) {
         const type = event.type;
         const sessionId = event.sessionId ?? event.session?.sessionId ?? event.node?.sessionId ?? null;
-        const durabilityState = event.durabilityState ?? 'pending-journal';
-        // LogicalRepository emits rollback corrections with corrective:true and durabilityState:'committed' (restoring older committed revisions);
+        const durabilityState = event.durabilityState ?? 'committed';
+        // All repository events are emitted only after their primary transaction committed; corrective support remains forward-compatible for explicit trusted producers.
         // normalize absent or non-boolean markers to false so every LOGICAL_NODES_CHANGED delta keeps the same explicit corrective field.
         const corrective = Boolean(event.corrective);
         const base = {

@@ -301,7 +301,7 @@ export class LegacyMigrator {
     }
 
     /**
-     * Removes logical sessions created by a failed importer call (including partially materialized nodes and partial shadow mappings) so retrying the same legacy folder never creates duplicates.
+     * Removes logical sessions created by a failed importer call (including partially committed nodes and partial shadow mappings) so retrying the same legacy folder never creates duplicates.
      * During startup the migration gate runs before hot-path session operations, so every session ID absent from the pre-import snapshot is attributable to the failed import.
      */
     async cleanupFailedImportSessions(beforeSessionIds, legacyKey) {
@@ -433,7 +433,6 @@ export class LegacyMigrator {
             return { sessionId: null, stale: true };
         }
 
-        if (typeof this.repository.materializePending === 'function') await this.repository.materializePending();
         if (!(await this.repository.getSession(newSessionId))) {
             // Defensive: importer reported a session that is not readable. Treat as unresolved rather than writing a dangling UUID.
             this.addWarning(`Imported session ${newSessionId} for legacy bookmark folder ${legacyKey} was not readable; reference left unchanged.`);
@@ -442,7 +441,7 @@ export class LegacyMigrator {
         this.sessionExistsCache.set(newSessionId, true);
         this.sessionMap[legacyKey] = newSessionId;
         this.completedLegacyFolderIds.add(legacyKey);
-        // Checkpoint immediately after each materialized session so interruption halfway through session K reuses sessions 1..K-1.
+        // Checkpoint immediately after each committed session so interruption halfway through session K reuses sessions 1..K-1.
         await this.persistCheckpoint(false);
         return { sessionId: newSessionId, outcome: 'imported' };
     }

@@ -21,6 +21,8 @@ from urllib.parse import urlparse
 
 from playwright.sync_api import sync_playwright
 
+from browser_finder import find_chromium_executable
+
 STUB_BACKGROUND = """
 chrome.runtime.onInstalled.addListener(() => {});
 chrome.runtime.onStartup.addListener(() => {});
@@ -174,6 +176,8 @@ def main():
         with sync_playwright() as playwright:
             # Phase 1: stub background seeds old bookmarks and legacy storage without running migration.
             stub_background.write_text(STUB_BACKGROUND, encoding="utf-8")
+            if args.executable is None:
+                args.executable = find_chromium_executable()
             context = launch_context(playwright, profile, extension, args.executable, args.headed)
             try:
                 seed_id = get_extension_id(context)
@@ -190,6 +194,8 @@ def main():
 
             # Phase 2: restore production background and relaunch the same extension path/profile.
             shutil.copyfile(source_background, stub_background)
+            if args.executable is None:
+                args.executable = find_chromium_executable()
             context = launch_context(playwright, profile, extension, args.executable, args.headed)
             try:
                 runtime_id = get_extension_id(context)

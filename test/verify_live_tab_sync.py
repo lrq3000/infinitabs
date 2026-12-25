@@ -103,13 +103,11 @@ HARNESS_HTML = """<!doctype html>
 
 HARNESS_JS = """// Isolated verification harness: imports the real core modules copied into the disposable extension.
 import { LogicalStore } from './core/logical-store.js';
-import { MutationPipeline } from './core/mutation-pipeline.js';
 import { LogicalRepository } from './core/logical-repository.js';
 import { LiveTabSync, LiveTabOwnership } from './core/live-tab-sync.js';
 
 window.__liveTabSyncModules = {
     LogicalStore,
-    MutationPipeline,
     LogicalRepository,
     LiveTabSync,
     LiveTabOwnership
@@ -124,7 +122,7 @@ console.log('LiveTabSync verification harness worker ready');
 
 FLOW_SCRIPT = r"""
 async ({ baseUrl, databaseName }) => {
-    const { LogicalStore, MutationPipeline, LogicalRepository, LiveTabSync, LiveTabOwnership } = window.__liveTabSyncModules;
+    const { LogicalStore, LogicalRepository, LiveTabSync, LiveTabOwnership } = window.__liveTabSyncModules;
     const assert = (condition, message) => {
         if (!condition) throw new Error(`ASSERT: ${message}`);
     };
@@ -168,11 +166,9 @@ async ({ baseUrl, databaseName }) => {
     const bookmarksBefore = await bookmarkTreeJson();
 
     const store = new LogicalStore({ databaseName });
-    const pipeline = new MutationPipeline({ store, maxBatchSize: 64, strictByDefault: true });
     let uuidCounter = 0;
     const repository = new LogicalRepository({
         store,
-        pipeline,
         cacheSize: 128,
         createUuid: () => `verify-${++uuidCounter}`,
         clock: () => Date.now()
@@ -182,14 +178,8 @@ async ({ baseUrl, databaseName }) => {
     await sessionReceipt.materialized;
     const sessionId = sessionReceipt.value.sessionId;
 
-    const persistedNodes = async () => {
-        await repository.materializePending();
-        return repository.store.readAll('nodes');
-    };
-    const persistedLinks = async () => {
-        await repository.materializePending();
-        return repository.store.readAll('liveLinks');
-    };
+    const persistedNodes = async () => repository.store.readAll('nodes');
+    const persistedLinks = async () => repository.store.readAll('liveLinks');
     const rootPage = async containerId => (await repository.getContainerPage(containerId, { limit: 1000 })).items;
 
     // Use the harness page's own disposable normal window and expose the harness page as an internal tab through
@@ -262,7 +252,6 @@ async ({ baseUrl, databaseName }) => {
     await chrome.tabs.update(createdNative.id, { url: navUrl });
     await waitFor(async () => {
         const native = await chrome.tabs.get(createdNative.id);
-        await repository.materializePending();
         const node = await repository.store.read('nodes', createdLogicalId);
         return native.title === 'Navigated Title' && node && node.url === native.url && node.title === 'Navigated Title';
     }, 'metadata navigation reflected in logical node');
@@ -378,7 +367,6 @@ async ({ baseUrl, databaseName }) => {
     const groupLogicalId = groupLink.logicalGroupId;
     await chrome.tabGroups.update(groupNativeId, { title: 'Verify Group', color: 'blue' });
     await waitFor(async () => {
-        await repository.materializePending();
         const groupNode = await repository.store.read('nodes', groupLogicalId);
         const seedNode = await repository.store.read('nodes', seedLogicalId);
         const savedNode = await repository.store.read('nodes', savedLogicalId);
@@ -507,7 +495,6 @@ async ({ baseUrl, databaseName }) => {
     };
 
     liveTabSync.stop();
-    await pipeline.close();
     store.close();
     return summary;
 }

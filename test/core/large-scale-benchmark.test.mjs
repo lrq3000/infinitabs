@@ -15,7 +15,6 @@ import { MAX_BOUNDED_QUERY_LIMIT } from '../helpers/benchmark-store-probe.mjs';
 const BENCHMARK_SCRIPT = fileURLToPath(new URL('../benchmark_logical_store.mjs', import.meta.url));
 const LIVE_TABS = 20;
 const OPERATIONS = 1500;
-const BATCH_SIZE = 64;
 
 /** Runs one benchmark process and parses its single-JSON-object stdout. */
 class BenchmarkProcessRunner {
@@ -85,6 +84,9 @@ test('large-scale logical-store benchmark keeps per-operation counts bounded acr
         assert.ok(metadata.metrics.averageStoreCallsPerOp <= 8, `${label}: metadata store calls/op must stay bounded`);
         assert.equal(metadata.metrics.changedNodeWrites, OPERATIONS, `${label}: one final node write per metadata update`);
         assert.equal(metadata.metrics.outboxUpserts, OPERATIONS, `${label}: one coalesced outbox upsert per metadata update`);
+        assert.equal(metadata.metrics.directWriteTransactions, OPERATIONS, `${label}: one direct atomic transaction per metadata update`);
+        assert.equal(metadata.metrics.journalTransactions, 0, `${label}: no deferred journal transactions`);
+        assert.equal(metadata.metrics.materializationTransactions, 0, `${label}: no deferred materialization transactions`);
 
         // Scenario 3: ordinary createTab + moveNodes stay bounded and outbox-coalesced.
         const ordinary = output.scenarios.ordinaryCreateAndMove;
@@ -96,12 +98,16 @@ test('large-scale logical-store benchmark keeps per-operation counts bounded acr
         assert.ok(ordinary.combined.averageQueryItemsPerOp <= 8, `${label}: combined ordinary page items/op must stay bounded`);
         assert.equal(ordinary.creates.metrics.relabeledOrUnexpectedNodeWrites, 0, `${label}: anchored creates must not relabel existing nodes`);
         assert.equal(ordinary.creates.metrics.outboxKeysOutsideCreated, 0, `${label}: create outbox rows limited to created IDs`);
+        assert.equal(ordinary.creates.metrics.directWriteTransactions, Math.floor(OPERATIONS / 2), `${label}: one direct transaction per anchored create`);
+        assert.equal(ordinary.creates.metrics.journalTransactions, 0, `${label}: create writes no journal rows`);
         assert.equal(ordinary.moves.metrics.relabeledOrUnexpectedNodeWrites, 0, `${label}: ordinary moves must not relabel existing nodes`);
         assert.equal(ordinary.moves.metrics.outboxKeysOutsideMovedSet, 0, `${label}: move outbox rows limited to moved IDs`);
         assert.equal(ordinary.moves.metrics.outboxUpsertsPerMove, 1, `${label}: one coalesced outbox upsert row per moved logicalId`);
         assert.equal(ordinary.moves.metrics.outboxPutKeysDistinct, ordinary.moves.metrics.movedNodes, `${label}: one distinct outbox key per move`);
         assert.equal(ordinary.moves.metrics.applyExternalContainerOrderCalls, 0, `${label}: ordinary moves must not invoke external container order apply`);
         assert.equal(ordinary.moves.metrics.moveNoopReceipts, 0, `${label}: all benchmark move operations must execute`);
+        assert.equal(ordinary.moves.metrics.directWriteTransactions, Math.ceil(OPERATIONS / 2), `${label}: one direct transaction per move`);
+        assert.equal(ordinary.moves.metrics.materializationTransactions, 0, `${label}: move performs no deferred materialization`);
 
         // Scenario 4: relabel maintenance has zero outbox dirtying / revision increments.
         const relabel = output.scenarios.relabelMaintenance.metrics;
@@ -115,36 +121,39 @@ test('large-scale logical-store benchmark keeps per-operation counts bounded acr
         assert.equal(relabel.allRelabelEventsRevisionUnchanged, true, `${label}: every relabelOnly event must keep revision unchanged`);
         assert.equal(relabel.outboxRowDeltaDuringScenario, OPERATIONS, `${label}: only newly created nodes add outbox rows`);
         assert.ok(relabel.maxQueryLimit <= 1000, `${label}: relabel probe queries must respect hardcoded 1000 page cap`);
+        assert.equal(relabel.directWriteTransactions, OPERATIONS, `${label}: relabel actions commit one direct transaction each`);
+        assert.equal(relabel.journalTransactions, 0, `${label}: relabel writes no deferred journal rows`);
+        assert.equal(relabel.materializationTransactions, 0, `${label}: relabel triggers no deferred materialization`);
 
-        // Scenario 5: synchronous enqueue + group-commit journal amortization.
-        const journal = output.scenarios.journalGroupCommit.metrics;
-        const expectedJournalTx = Math.ceil(OPERATIONS / BATCH_SIZE);
-        assert.equal(journal.enqueueWritesSynchronous, true, `${label}: enqueueWrites must return synchronously`);
-        assert.equal(journal.durableSettled, OPERATIONS, `${label}: every durable barrier must settle`);
-        assert.equal(journal.materializedSettled, OPERATIONS, `${label}: every materialized barrier must settle`);
-        assert.equal(journal.journalTransactions, expectedJournalTx, `${label}: journal transactions must group-commit`);
-        assert.equal(journal.materializationTransactions, expectedJournalTx, `${label}: materialization transactions must batch similarly`);
-        assert.equal(journal.maxJournalRowsPerTransaction, BATCH_SIZE, `${label}: group commit must reach maxBatchSize rows`);
-        assert.ok(journal.journalTransactionsPerOperation < 1, `${label}: journal tx/op must be below 1`);
-        assert.ok(journal.journalTransactionsPerOperation <= 0.2, `${label}: journal tx/op must demonstrate O(1/K) amortization`);
-        assert.equal(journal.journalRowsWritten, OPERATIONS);
-        assert.equal(journal.materializationJournalRowsDeleted, OPERATIONS);
-        assert.equal(journal.journalRowsPendingAfter, 0);
-        assert.equal(journal.pendingCountAfter, 0);
+        // Scenario 5: action-time direct commits resolve only after durable primary records are visible.
+        const direct = output.scenarios.directActionCommit.metrics;
+        assert.equal(direct.directWriteTransactions, OPERATIONS, `${label}: every action commits one direct atomic write transaction`);
+        assert.equal(direct.journalTransactions, 0, `${label}: direct action path never writes opJournal rows`);
+        assert.equal(direct.materializationTransactions, 0, `${label}: direct action path has no materialization stage`);
+        assert.equal(direct.durableSettled, OPERATIONS, `${label}: every durable barrier settles`);
+        assert.equal(direct.materializedSettled, OPERATIONS, `${label}: every materialized compatibility barrier settles`);
+        assert.equal(direct.receiptShapeValid, true, `${label}: receipts expose seq/value/durable/materialized shape`);
+        assert.equal(direct.strictlyIncreasingSeq, true, `${label}: action sequence strictly increases`);
+        assert.equal(direct.immediateReadableCount, OPERATIONS, `${label}: every committed node is readable immediately after resolution`);
+        assert.equal(direct.maxOutboxPutsPerTransaction, 1, `${label}: each action writes its coalesced outbox row once`);
+        assert.equal(direct.duplicateOutboxKeyTransactions, 0, `${label}: no duplicate outbox key within one action transaction`);
+        assert.equal(direct.outboxRowsPersisted, 1, `${label}: repeated edits coalesce to one outbox row`);
 
-        // Scenario 6: outbox coalescing bound under disabled shadow.
+        // Scenario 6: outbox rows stay bounded by distinct dirty tabs under direct writes.
         const outbox = output.scenarios.outboxCoalescing.metrics;
         assert.ok(outbox.outboxRowsPersisted <= outbox.distinctLogicalTabs, `${label}: outbox rows must be bounded by distinct dirty tabs`);
         assert.equal(outbox.outboxRowsPersisted, LIVE_TABS, `${label}: one coalesced outbox row per distinct tab`);
         assert.ok(outbox.outboxRowsPersisted < OPERATIONS, `${label}: outbox row count must never be O(operations)`);
         assert.equal(outbox.duplicateOutboxKeyTransactions, 0, `${label}: no transaction may write the same outbox key twice`);
-        assert.ok(outbox.maxOutboxPutsPerTransaction <= outbox.distinctLogicalTabs);
-        assert.ok(outbox.outboxUpsertsIssued <= Math.ceil(OPERATIONS / BATCH_SIZE) * outbox.distinctLogicalTabs);
-        assert.ok(outbox.outboxUpsertsIssued < OPERATIONS, `${label}: folded outbox upserts must stay below operations`);
+        assert.equal(outbox.maxOutboxPutsPerTransaction, 1, `${label}: each action transaction writes its one outbox row`);
+        assert.equal(outbox.outboxUpsertsIssued, OPERATIONS, `${label}: one direct outbox upsert per metadata action`);
+        assert.equal(outbox.outboxUpsertsPerOperation, 1, `${label}: outbox upserts stay O(1) per action`);
+        assert.equal(outbox.outboxRowsRead, OPERATIONS, `${label}: outbox coalescing reads stay O(1) per action`);
+        assert.equal(outbox.directWriteTransactions, OPERATIONS, `${label}: outbox scenario uses one direct transaction per action`);
+        assert.equal(outbox.journalTransactions, 0, `${label}: outbox scenario writes no deferred journal rows`);
+        assert.equal(outbox.materializationTransactions, 0, `${label}: outbox scenario triggers no deferred materialization`);
         assert.equal(outbox.finalRevisionMismatches, 0, `${label}: final coalesced revisions must equal last edit`);
         assert.equal(outbox.dirtyFlagMismatches, 0, `${label}: final dirty flags must match last edit`);
-        assert.equal(outbox.journalRowsPendingAfter, 0);
-        assert.equal(outbox.pendingCountAfter, 0);
     }
 
     // Cross-N operation-count ratios: 4x N must not cause linear growth in per-op work.
@@ -173,10 +182,10 @@ test('large-scale logical-store benchmark keeps per-operation counts bounded acr
     assert.ok(moveItemsRatio <= 1.5, `move page items/op grew by ${moveItemsRatio.toFixed(3)}x across 4x N`);
     assert.ok(combinedItemsRatio <= 1.5, `combined ordinary page items/op grew by ${combinedItemsRatio.toFixed(3)}x across 4x N`);
 
-    // Cross-N journal ratio stays identical because group commit depends on batch size, not N.
-    const smallJournal = small.scenarios.journalGroupCommit.metrics;
-    const largeJournal = large.scenarios.journalGroupCommit.metrics;
-    assert.equal(largeJournal.journalTransactions, smallJournal.journalTransactions, 'journal group-commit count must not depend on N');
-    assert.equal(largeJournal.maxJournalRowsPerTransaction, smallJournal.maxJournalRowsPerTransaction);
-    assert.equal(largeJournal.journalTransactionsPerOperation, smallJournal.journalTransactionsPerOperation);
+    // Direct-action scenario is independent of N: one atomic transaction per action at both scales.
+    const smallDirect = small.scenarios.directActionCommit.metrics;
+    const largeDirect = large.scenarios.directActionCommit.metrics;
+    assert.equal(largeDirect.directWriteTransactions, smallDirect.directWriteTransactions, 'direct action transaction count must not depend on N');
+    assert.equal(largeDirect.immediateReadableCount, smallDirect.immediateReadableCount);
+    assert.equal(largeDirect.outboxRowsPersisted, smallDirect.outboxRowsPersisted);
 });

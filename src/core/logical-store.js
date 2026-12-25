@@ -1,71 +1,18 @@
-// Production IndexedDB schema and low-level storage helpers for the InfiniTabs logical core. This module owns store/index creation and transaction mechanics, never domain reducers or bookmark rules.
+// Production IndexedDB schema and low-level storage helpers for the InfiniTabs logical core. This module owns store/index creation, v1 -> v2 journal-drain migration and transaction mechanics, never domain reducers or bookmark rules.
 
 import { getKeyRangeConstructor, openDatabase, openTransaction, requestToPromise, transactionDone, validateTransactionDurability } from './indexeddb-driver.js';
 import { MAX_LABEL } from './order-labels.js';
+import {
+    DATABASE_NAME,
+    SCHEMA_VERSION,
+    DEFAULT_PAGE_LIMIT,
+    STORE_DEFINITIONS,
+    STORE_DEFINITION_BY_NAME,
+    createDefaultMetaRecords
+} from './store-schema.js';
+import { applyFoldedWrites, foldLegacyJournalRows } from './atomic-write-set.js';
 
-/** Default production database name from the handoff schema; tests must override it with a unique disposable name. */
-export const DATABASE_NAME = 'infinitabs-core';
-
-/** Binding schema version for the redesigned core database. */
-export const SCHEMA_VERSION = 1;
-
-/** Default page size used when callers omit a limit. */
-export const DEFAULT_PAGE_LIMIT = 100;
-
-const defineStore = (name, keyPath, indexes = []) => Object.freeze({
-    name,
-    keyPath: Array.isArray(keyPath) ? Object.freeze([...keyPath]) : keyPath,
-    indexes: Object.freeze(indexes.map(index => Object.freeze({
-        name: index.name,
-        keyPath: Array.isArray(index.keyPath) ? Object.freeze([...index.keyPath]) : index.keyPath,
-        unique: Boolean(index.unique)
-    })))
-});
-
-/** Exact Section 5 object stores, key paths, and indexes. The order is stable for introspection in tests and diagnostics. */
-export const STORE_DEFINITIONS = Object.freeze([
-    defineStore('meta', 'key'),
-    defineStore('sessions', 'sessionId'),
-    defineStore('nodes', 'logicalId', [
-        { name: 'byContainerLabel', keyPath: ['containerId', 'label'], unique: true },
-        { name: 'bySessionId', keyPath: 'sessionId', unique: false }
-    ]),
-    defineStore('liveLinks', 'nativeTabId', [
-        { name: 'byLogicalId', keyPath: 'logicalId', unique: false },
-        { name: 'byWindowId', keyPath: 'windowId', unique: false },
-        { name: 'bySessionId', keyPath: 'sessionId', unique: false }
-    ]),
-    defineStore('nativeGroupLinks', ['windowId', 'nativeGroupId'], [
-        { name: 'byLogicalGroupId', keyPath: 'logicalGroupId', unique: false }
-    ]),
-    defineStore('shadowLinks', 'bookmarkId', [
-        { name: 'byLogicalId', keyPath: 'logicalId', unique: true },
-        { name: 'byBaseParent', keyPath: 'baseParentBookmarkId', unique: false }
-    ]),
-    defineStore('shadowContainers', 'containerId'),
-    defineStore('exportOutbox', 'logicalId', [
-        { name: 'bySeq', keyPath: 'seq', unique: false }
-    ]),
-    defineStore('bookmarkInbox', 'key', [
-        { name: 'bySeq', keyPath: 'lastSeq', unique: false }
-    ]),
-    defineStore('shadowConflicts', 'conflictId'),
-    defineStore('opJournal', 'seq')
-]);
-
-/** Fast lookup for validating store names in the hot path. */
-export const STORE_DEFINITION_BY_NAME = new Map(STORE_DEFINITIONS.map(definition => [definition.name, definition]));
-
-/** Fresh default meta rows written during first schema creation. */
-export function createDefaultMetaRecords() {
-    return [
-        { key: 'schemaVersion', value: SCHEMA_VERSION },
-        { key: 'coreMigration', value: { state: 'not-started', version: 1, sessionsDone: [], startedAt: null, completedAt: null } },
-        { key: 'rootBookmarkFolderId', value: null },
-        { key: 'lastAllocatedSeq', value: 0 },
-        { key: 'lastMaterializedSeq', value: 0 }
-    ];
-}
+export { DATABASE_NAME, SCHEMA_VERSION, DEFAULT_PAGE_LIMIT, STORE_DEFINITIONS, STORE_DEFINITION_BY_NAME, createDefaultMetaRecords };
 
 const ensureStore = (db, transaction, definition) => {
     const store = db.objectStoreNames.contains(definition.name)
@@ -79,20 +26,82 @@ const ensureStore = (db, transaction, definition) => {
     return store;
 };
 
+/** Aborts a failed versionchange transaction; the open request then rejects instead of exposing a half-upgraded database. */
+const abortUpgrade = transaction => {
+    try {
+        transaction.abort();
+    } catch { /* The transaction may already be inactive because of an earlier request error. */ }
+};
+
+/**
+ * Upgrades a version 1 (0.26.x) database to version 2.
+ * Any durable pending opJournal write sets are folded in seq order and applied directly to the primary stores in the same versionchange transaction;
+ * legacy unmountPending markers are stripped and the obsolete journal store plus sequence watermarks are removed before normal operations start.
+ */
+const migrateVersion1ToVersion2 = (db, transaction, metaStore) => {
+    const finalize = () => {
+        const liveLinksStore = transaction.objectStore('liveLinks');
+        const liveRequest = liveLinksStore.getAll();
+        liveRequest.onerror = () => abortUpgrade(transaction);
+        liveRequest.onsuccess = () => {
+            try {
+                for (const row of Array.isArray(liveRequest.result) ? liveRequest.result : []) {
+                    if (!row || !Object.prototype.hasOwnProperty.call(row, 'unmountPending')) continue;
+                    const normalized = { ...row };
+                    delete normalized.unmountPending;
+                    liveLinksStore.put(normalized);
+                }
+                metaStore.put({ key: 'schemaVersion', value: SCHEMA_VERSION });
+                metaStore.delete('lastAllocatedSeq');
+                metaStore.delete('lastMaterializedSeq');
+                if (db.objectStoreNames.contains('opJournal')) db.deleteObjectStore('opJournal');
+            } catch (error) {
+                console.error('[LogicalStore] Failed to finalize v2 schema migration', error);
+                abortUpgrade(transaction);
+            }
+        };
+    };
+    if (!db.objectStoreNames.contains('opJournal')) {
+        finalize();
+        return;
+    }
+    const journalRequest = transaction.objectStore('opJournal').getAll();
+    journalRequest.onerror = () => abortUpgrade(transaction);
+    journalRequest.onsuccess = () => {
+        try {
+            const folded = foldLegacyJournalRows(Array.isArray(journalRequest.result) ? journalRequest.result : []);
+            if (folded.writes.length > 0) {
+                applyFoldedWrites(createTransactionHelpers(transaction), folded.writes);
+            }
+            finalize();
+        } catch (error) {
+            console.error('[LogicalStore] Failed to drain legacy opJournal rows during v2 migration', error);
+            abortUpgrade(transaction);
+        }
+    };
+};
+
 const upgradeSchema = (db, event) => {
     const transaction = event?.target?.transaction ?? event?.currentTarget?.transaction;
     if (!transaction) {
         throw new Error('IndexedDB upgrade event is missing its versionchange transaction');
     }
-    let metaStore = null;
-    for (const definition of STORE_DEFINITIONS) {
-        const store = ensureStore(db, transaction, definition);
-        if (definition.name === 'meta') metaStore = store;
+    const oldVersion = event.oldVersion ?? 0;
+    if (oldVersion > SCHEMA_VERSION) {
+        throw new Error(`Cannot downgrade InfiniTabs core database from schema version ${oldVersion} to ${SCHEMA_VERSION}`);
     }
-    // Only fresh databases receive seeded defaults; future schema migrations must handle their own data transformation.
-    if ((event.oldVersion ?? 0) === 0 && metaStore) {
+    for (const definition of STORE_DEFINITIONS) ensureStore(db, transaction, definition);
+    const metaStore = transaction.objectStore('meta');
+    if (oldVersion === 0) {
+        // Fresh profiles start directly at the current schema and never create the legacy opJournal store.
         for (const record of createDefaultMetaRecords()) metaStore.put(record);
+        return;
     }
+    if (oldVersion === 1) {
+        migrateVersion1ToVersion2(db, transaction, metaStore);
+        return;
+    }
+    throw new Error(`Unsupported InfiniTabs core schema upgrade path from version ${oldVersion} to ${SCHEMA_VERSION}`);
 };
 
 const normalizeStoreNames = storeNames => {
@@ -137,7 +146,7 @@ const createTransactionHelpers = transaction => Object.freeze({
 
 /**
  * LogicalStore owns the production IndexedDB connection and schema helpers.
- * It exposes single-record/index conveniences plus an atomic runTransaction scope; domain code decides what records to write while the pipeline enforces serial materialization.
+ * It exposes single-record/index conveniences plus an atomic runTransaction scope; domain code computes each action's complete write set while the repository serializes actions and commits them atomically.
  */
 export class LogicalStore {
     #openPromise = null;
@@ -166,7 +175,7 @@ export class LogicalStore {
         return Boolean(this.#database);
     }
 
-    /** Opens the database, creating the exact version 1 schema on first use. Repeated calls share one open promise. */
+    /** Opens the database, creating the exact current schema on first use and migrating v1 profiles. Repeated calls share one open promise. */
     async open() {
         if (this.#database) return this;
         if (this.#openPromise) return this.#openPromise;

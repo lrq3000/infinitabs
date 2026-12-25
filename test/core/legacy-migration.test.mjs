@@ -6,7 +6,6 @@ import { MemoryLogicalDriver } from '../helpers/memory-logical-driver.js';
 import { BookmarkGateway } from '../../src/core/bookmark-gateway.js';
 import { BookmarkImporter } from '../../src/core/bookmark-importer.js';
 import { LogicalRepository } from '../../src/core/logical-repository.js';
-import { MutationPipeline } from '../../src/core/mutation-pipeline.js';
 import { SessionService } from '../../src/core/session-service.js';
 import { runLegacyMigration } from '../../src/core/legacy-migration.js';
 
@@ -76,10 +75,8 @@ async function createHarness({ storageData = {}, simulator = null, repo = null, 
     let driver = repo?.store ?? null;
     if (!repo) {
         driver = new MemoryLogicalDriver();
-        const pipeline = new MutationPipeline({ store: driver, maxBatchSize: 64 });
         repo = new LogicalRepository({
             store: driver,
-            pipeline,
             cacheSize: 64,
             createUuid: createUuidFactory(`10000000-0000-4000-8000-${uuidPrefix}`),
             clock: () => 5000
@@ -204,7 +201,6 @@ test('deduplicates repeated legacy bindings and reuses a folder already mapped i
         forceNewSession: true,
         allowTakeover: false
     });
-    await harness.repo.materializePending();
     assert.equal(existingMappings.length, 1);
     const existingPersonalSessionId = existingMappings[0].sessionId;
     assert.equal(existingMappings[0].bookmarkFolderId, seeded.personal.id);
@@ -271,7 +267,6 @@ test('reuses an existing shadowContainers mapping even when its bookmark folder 
         forceNewSession: true,
         allowTakeover: false
     });
-    await harness.repo.materializePending();
     const existingSessionId = mappings[0].sessionId;
     await harness.driver.runTransaction(['shadowContainers'], 'readwrite', tx => {
         tx.put('shadowContainers', {

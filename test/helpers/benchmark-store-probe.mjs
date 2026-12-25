@@ -1,7 +1,7 @@
 // Test-only instrumentation for the large-scale logical-store benchmark.
 //
 // Production `src/core/*` modules stay untouched. The benchmark drives the real
-// LogicalRepository + MutationPipeline over a `ScalableMemoryDriver` wrapped by
+// direct-write LogicalRepository over a `ScalableMemoryDriver` wrapped by
 // `CountingStoreProbe`.
 //
 // Why a scalable subclass of MemoryLogicalDriver instead of the base helper:
@@ -913,6 +913,7 @@ class ProbeCounterState {
             materializationTransactions: 0,
             materializationJournalRowsDeleted: 0,
             materializationTransactionsWithOutbox: 0,
+            directWriteTransactions: 0,
             otherReadwriteTransactions: 0,
             maxOutboxPutsPerTransaction: 0,
             duplicateOutboxKeyTransactions: 0
@@ -961,6 +962,7 @@ class ProbeCounterState {
             outboxReadCalls: this.outboxReadCalls,
             journalTransactions: this.transactions.journalTransactions,
             materializationTransactions: this.transactions.materializationTransactions,
+            directWriteTransactions: this.transactions.directWriteTransactions,
             callBreakdownByStore: {
                 read: mapToObject(this.readByStore),
                 readAll: mapToObject(this.readAllByStore),
@@ -994,7 +996,7 @@ class ProbeCounterState {
 
 /**
  * Wraps a LogicalStore-compatible driver and records operation counts made by the real
- * LogicalRepository + MutationPipeline without changing their behavior.
+ * LogicalRepository without changing its behavior.
  *
  * Counter definitions (kept explicit so reports cannot overclaim):
  *  - calls: every probe method invocation during the measured window.
@@ -1007,14 +1009,14 @@ class ProbeCounterState {
  *    chunked label index visits the same bounded page rows without scanning the container.
  *  - fullContainerScans: queryContainerPage calls with requested limit > 200 or returning
  *    more than 200 items (a container scan would exceed the bounded page cap).
- *  - journalTransactions: committed readwrite transactions that put opJournal rows and do
- *    not delete any (the pipeline journal/group-commit stage).
- *  - domainWrites: committed write-operation classifications. MutationPipeline writes
- *    each changed node twice per materialization batch (temporary negative label then
- *    final positive label), so `nodesPuts` counts both phases; use
+ *  - directWriteTransactions: committed readwrite transactions that write domain stores
+ *    directly (action-time write-through atomic write sets).
+ *  - domainWrites: committed write-operation classifications. The direct atomic write
+ *    set writes each changed node twice in one transaction: a temporary unique negative
+ *    label then the final positive label, so `nodesPuts` counts both phases; use
  *    `nodesFinalPositiveLabelPuts` to count distinct final changed-node writes.
- *  - materializationTransactions: committed readwrite transactions that delete opJournal
- *    rows (domain writes + journal deletion folded atomically by MutationPipeline).
+ *  - journalTransactions / materializationTransactions: legacy deferred-pipeline counters.
+ *    Schema v2 has no opJournal store, so these must stay zero in every benchmark run.
  *  - outboxRowsRead: records returned from the exportOutbox store by read/readAll/index reads.
  */
 export class CountingStoreProbe {
@@ -1280,7 +1282,7 @@ export class CountingStoreProbe {
                 if (store === 'opJournal') summary.opJournalPuts += 1;
                 else if (store === 'nodes') {
                     summary.nodesPuts += 1;
-                    // MutationPipeline materialization writes changed nodes twice per batch:
+                    // The direct atomic writer puts changed nodes twice inside one transaction:
                     // first a temporary unique negative label, then the final positive label.
                     if (Number.isSafeInteger(entry.node?.label) && entry.node.label < 0) {
                         summary.nodesTemporaryNegativeLabelPuts += 1;
@@ -1313,6 +1315,14 @@ export class CountingStoreProbe {
         }
         let classification = 'other-readwrite';
         const touchesOpJournal = storeNames.includes('opJournal');
+        if (summary.exportOutboxPuts > 0) {
+            counters.transactions.maxOutboxPutsPerTransaction = Math.max(
+                counters.transactions.maxOutboxPutsPerTransaction,
+                summary.exportOutboxPuts
+            );
+            if (duplicateOutboxKeyInTx) counters.transactions.duplicateOutboxKeyTransactions += 1;
+        }
+        const touchesDomainStore = summary.nodesPuts + summary.exportOutboxPuts + summary.liveLinksPuts + summary.sessionsPuts > 0;
         if (touchesOpJournal && summary.opJournalPuts > 0 && summary.opJournalDeletes === 0) {
             classification = 'journal';
             counters.transactions.journalTransactions += 1;
@@ -1331,11 +1341,9 @@ export class CountingStoreProbe {
             counters.transactions.materializationTransactions += 1;
             counters.transactions.materializationJournalRowsDeleted += summary.opJournalDeletes;
             if (summary.exportOutboxPuts > 0) counters.transactions.materializationTransactionsWithOutbox += 1;
-            counters.transactions.maxOutboxPutsPerTransaction = Math.max(
-                counters.transactions.maxOutboxPutsPerTransaction,
-                summary.exportOutboxPuts
-            );
-            if (duplicateOutboxKeyInTx) counters.transactions.duplicateOutboxKeyTransactions += 1;
+        } else if (!touchesOpJournal && touchesDomainStore) {
+            classification = 'direct-write';
+            counters.transactions.directWriteTransactions += 1;
         } else {
             counters.transactions.otherReadwriteTransactions += 1;
         }

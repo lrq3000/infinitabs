@@ -14,6 +14,7 @@ from threading import Thread
 from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import expect, sync_playwright
+from browser_finder import find_chromium_executable
 from verify_active_tab_reload import ActiveTabReloadCheck
 
 
@@ -426,6 +427,10 @@ def main():
     parser.add_argument("--flow", choices=["all", "search"], default="all", help="Isolate the competing passive-search scrolling regression")
     parser.add_argument("--executable-path", type=Path, help="Use an already installed Chromium when Playwright's pinned revision is absent")
     args = parser.parse_args()
+    if args.executable_path is None:
+        discovered = find_chromium_executable()
+        if discovered:
+            args.executable_path = Path(discovered)
     if not args.artifacts_dir.is_dir():
         parser.error("--artifacts-dir must already exist")
     artifacts = Path(tempfile.mkdtemp(prefix="sidebar-scroll-", dir=args.artifacts_dir))

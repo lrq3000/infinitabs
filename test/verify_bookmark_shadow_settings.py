@@ -5,7 +5,7 @@ extension copy, installs a `chrome.runtime.sendMessage` spy, and verifies every 
 payload shape and error display against the pinned Section 3.5 `{ ok: true, ... }` / `{ ok: false, code, error }` contract.
 
 Phase 2 (real core wiring): loads a generated harness page that instantiates the REAL LogicalStore (IndexedDB),
-MutationPipeline, LogicalRepository, BookmarkGateway, BookmarkShadowCoordinator and BookmarkImporter against the real
+direct-write LogicalRepository, BookmarkGateway, BookmarkShadowCoordinator and BookmarkImporter against the real
 chrome.bookmarks API in a disposable Chromium profile, then routes the real `options.js` `chrome.runtime.sendMessage`
 calls to a dispatcher implementing the exact Section 3.5 handlers over those real core objects. This proves contract
 compatibility between Options payloads and coordinator methods end to end.
@@ -187,9 +187,8 @@ E2E_HARNESS_MODULE = r"""
 
     (async () => {
         try {
-            const [storeMod, pipelineMod, repoMod, gatewayMod, shadowMod, importerMod] = await Promise.all([
+            const [storeMod, repoMod, gatewayMod, shadowMod, importerMod] = await Promise.all([
                 import('./core/logical-store.js'),
-                import('./core/mutation-pipeline.js'),
                 import('./core/logical-repository.js'),
                 import('./core/bookmark-gateway.js'),
                 import('./core/bookmark-shadow.js'),
@@ -209,12 +208,10 @@ E2E_HARNESS_MODULE = r"""
             });
             const gateway = new gatewayMod.BookmarkGateway({ chrome: { bookmarks: countedBookmarks } });
             const store = new storeMod.LogicalStore({ databaseName: `infinitabs-options-e2e-${Date.now()}-${Math.random().toString(16).slice(2)}` });
-            const pipeline = new pipelineMod.MutationPipeline({ store, maxBatchSize: 64 });
-            const repo = new repoMod.LogicalRepository({ store, pipeline, cacheSize: 64 });
+            const repo = new repoMod.LogicalRepository({ store, cacheSize: 64 });
             await repo.init();
             hooks.store = store;
             hooks.repo = repo;
-            hooks.pipeline = pipeline;
             hooks.gateway = gateway;
 
             // Seed a real bookmark tree: root + Alpha session folder (imported/mapped) + Snapshot session folder (unbound).

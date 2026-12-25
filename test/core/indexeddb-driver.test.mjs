@@ -263,39 +263,33 @@ test('makeRange helpers wrap the configured KeyRange implementation', () => {
     assert.equal(makeBeforeRange(4, { idbFactory: fakeFactory }).upperOpen, true);
 });
 
-test('MemoryLogicalDriver commits multiple stores atomically and rolls back on thrown scope errors', async () => {
+test('MemoryLogicalDriver commits multiple current-schema stores atomically and rolls back on thrown scope errors', async () => {
     const driver = new MemoryLogicalDriver();
     await driver.open();
-    await driver.runTransaction(['opJournal', 'meta'], 'readwrite', tx => {
-        tx.put('opJournal', { seq: 1, kind: 'write-set', writes: [], createdAt: 1 });
-        tx.put('opJournal', { seq: 2, kind: 'write-set', writes: [], createdAt: 2 });
-        tx.put('meta', { key: 'lastAllocatedSeq', value: 2 });
+    await driver.runTransaction(['sessions', 'meta'], 'readwrite', tx => {
+        tx.put('sessions', { sessionId: 'atomic-session', name: 'Atomic', createdAt: 1, updatedAt: 1, lastActiveLogicalId: null, lastBoundWindowId: null, logicalTabCount: 0, rootItemCount: 0, revision: 1 });
+        tx.put('meta', { key: 'lastOutboxSeq', value: 1 });
     });
-    await driver.runTransaction(['nodes', 'exportOutbox', 'opJournal'], 'readwrite', tx => {
+    await driver.runTransaction(['nodes', 'exportOutbox'], 'readwrite', tx => {
         tx.put('nodes', nodeRecord('node-1', 1048576));
         tx.put('exportOutbox', {
             logicalId: 'node-1', seq: 1, operation: 'upsert', nodeKind: 'tab', bookmarkId: null,
             dirtyContent: true, dirtyPosition: true, dirtyGroupMeta: false, tombstone: null, revision: 1
         });
-        tx.delete('opJournal', 1);
     });
     assert.equal((await driver.read('nodes', 'node-1')).label, 1048576);
     assert.equal((await driver.read('exportOutbox', 'node-1')).revision, 1);
-    assert.equal(await driver.read('opJournal', 1), undefined);
-    assert.equal((await driver.read('opJournal', 2)).seq, 2);
-
-    await assert.rejects(driver.runTransaction(['nodes', 'exportOutbox', 'opJournal'], 'readwrite', tx => {
+    await assert.rejects(driver.runTransaction(['nodes', 'exportOutbox'], 'readwrite', tx => {
         tx.put('nodes', nodeRecord('node-2', 2097152));
         tx.put('exportOutbox', {
             logicalId: 'node-2', seq: 2, operation: 'upsert', nodeKind: 'tab', bookmarkId: null,
             dirtyContent: true, dirtyPosition: true, dirtyGroupMeta: false, tombstone: null, revision: 1
         });
-        tx.delete('opJournal', 2);
         throw new Error('simulated abort');
     }), /simulated abort/);
     assert.equal(await driver.read('nodes', 'node-2'), undefined);
     assert.equal(await driver.read('exportOutbox', 'node-2'), undefined);
-    assert.equal((await driver.read('opJournal', 2)).seq, 2, 'journal deletion must roll back with failed materialization');
+    await assert.rejects(() => driver.runTransaction(['opJournal'], 'readwrite', () => {}), /Unknown or empty transaction/);
 });
 
 test('MemoryLogicalDriver enforces unique indexes, rejects async scopes, and supports two-phase label swaps', async () => {

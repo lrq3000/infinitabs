@@ -146,7 +146,6 @@ TEST_INIT_SCRIPT = r"""
     try {
       const base = new URL('.', location.href).href;
       const { LogicalStore } = await import(base + 'core/logical-store.js');
-      const { MutationPipeline } = await import(base + 'core/mutation-pipeline.js');
       const { LogicalRepository } = await import(base + 'core/logical-repository.js');
       const { SessionEventBridge } = await import(base + 'core/session-event-bridge.js');
       const store = new LogicalStore({ databaseName: DB_NAME });
@@ -235,10 +234,8 @@ TEST_INIT_SCRIPT = r"""
         }
       }
       let counter = 0;
-      const pipeline = new MutationPipeline({ store, maxBatchSize: 64 });
       const repository = new LogicalRepository({
         store,
-        pipeline,
         cacheSize: 32,
         createUuid: () => `b3-${++counter}`,
         clock: () => 1700000000000 + counter
@@ -306,7 +303,7 @@ TEST_INIT_SCRIPT = r"""
         return { success: true };
       };
       const core = {
-        store, pipeline, repository, bridge, sessionId: SESSION_ID, boundSessionId: BOUND_SESSION_ID,
+        store, repository, bridge, sessionId: SESSION_ID, boundSessionId: BOUND_SESSION_ID,
         scenario: SCENARIO, windowId: TEST_WINDOW_ID, total: TOTAL, groupSessionId: GROUP_SESSION_ID,
         transportLog, containerCalls, handleRequest
       };

@@ -174,12 +174,11 @@ async () => {
             this._clock = clock;
             this.timeline = timeline;
             this.calls = {
-                materializePending: 0, getNode: 0, getNodesByIds: 0, getContainerPage: 0, getAdjacentInContainer: 0,
+                getNode: 0, getNodesByIds: 0, getContainerPage: 0, getAdjacentInContainer: 0,
                 getLiveLinksForLogical: 0, createTab: 0, createGroup: 0, moveNodes: 0, updateTabMetadata: 0,
                 updateGroupMeta: 0, deleteNodes: 0, deleteSession: 0, applyExternalTabMetadata: 0, applyExternalGroupMetadata: 0,
                 applyExternalMove: 0, applyExternalContainerOrder: 0, importExternalTab: 0, importBookmarkPlan: 0
             };
-            this.materializeGate = null;
             this._outboxSeq = 0;
             this._uuidCounter = 0;
             this._domainMutex = Promise.resolve();
@@ -291,18 +290,6 @@ async () => {
         _receipt(seq, value) {
             const done = Promise.resolve();
             return { seq, value, durable: done, materialized: done };
-        }
-
-        async materializePending() {
-            this._assertNotInExclusive('materializePending');
-            this.calls.materializePending++;
-            this.timeline.push({ source: 'domain', op: 'materializePending' });
-            const release = await this._acquireDomainMutex();
-            try {
-                if (this.materializeGate) await this.materializeGate;
-            } finally {
-                release();
-            }
         }
 
         async getNode(logicalId) {
