@@ -247,30 +247,39 @@ export class MruChromeAdapter {
     async #loadSessionNames(nodes) {
         const names = new Map();
         const repo = this.repository;
+        const sessionIds = new Set();
+        for (const node of nodes.values()) {
+            if (node && isNonEmptyString(node.sessionId)) sessionIds.add(node.sessionId);
+        }
+        if (sessionIds.size === 0) return names;
+        // Resolve only the distinct session identities referenced by the bounded working set through primary-key
+        // lookups; listing every saved session is O(T log T) and would couple catalog work to unrelated sessions.
+        if (repo && typeof repo.getSession === 'function') {
+            for (const sessionId of sessionIds) {
+                let session = null;
+                try {
+                    session = await repo.getSession(sessionId);
+                } catch (error) {
+                    this.logger?.warn?.('InfiniTabs MRU: session metadata unavailable:', error?.message || error);
+                }
+                names.set(sessionId, cleanSessionName(session?.name ?? session?.title ?? ''));
+            }
+            return names;
+        }
+        // Compatibility fallback for repositories that only expose a full listSessions() method.
         if (repo && typeof repo.listSessions === 'function') {
             try {
                 const sessions = await repo.listSessions() || [];
                 for (const session of sessions) {
                     const id = session?.sessionId ?? session?.id;
-                    if (isNonEmptyString(id)) names.set(id, cleanSessionName(session.name ?? session.title ?? ''));
+                    if (isNonEmptyString(id) && sessionIds.has(id)) names.set(id, cleanSessionName(session.name ?? session.title ?? ''));
                 }
             } catch (error) {
                 this.logger?.warn?.('InfiniTabs MRU: session names unavailable:', error?.message || error);
             }
         }
-        const missing = new Set();
-        for (const node of nodes.values()) if (node && isNonEmptyString(node.sessionId) && !names.has(node.sessionId)) missing.add(node.sessionId);
-        for (const sessionId of missing) {
-            let name = '';
-            if (repo && typeof repo.getSession === 'function') {
-                try {
-                    const session = await repo.getSession(sessionId);
-                    name = cleanSessionName(session?.name ?? session?.title ?? '');
-                } catch (error) {
-                    this.logger?.warn?.('InfiniTabs MRU: session metadata unavailable:', error?.message || error);
-                }
-            }
-            names.set(sessionId, name);
+        for (const sessionId of sessionIds) {
+            if (!names.has(sessionId)) names.set(sessionId, '');
         }
         return names;
     }
@@ -560,10 +569,15 @@ export class MruChromeAdapter {
     async captureLogicalDeletion(nodesOrSnapshots, { consent = null } = {}) {
         const receipt = consent ?? this.recoveryStore.consentAtReceipt();
         const snapshots = Array.isArray(nodesOrSnapshots) ? nodesOrSnapshots : [nodesOrSnapshots];
+        // Resolve captured consent at receipt time before touching recency hydration or repository node metadata:
+        // deletion is the hot path and recovery is off by default, so disabled/stale consent must return immediately.
+        const resolvedConsent = await this.recoveryStore.authorizeCapture(receipt);
+        if (!resolvedConsent) return;
         await this.recencyStore.ready();
-        await this.recoveryStore.ready();
-        const visits = new Map(this.recencyStore.entries().map(record => [record.logicalId, record]));
+        // Awaiting hydration may race an opt-out/opt-in epoch; re-check before reading any visit or node record.
+        if (!this.recoveryStore.permits(resolvedConsent)) return;
         for (const input of snapshots) {
+            if (!this.recoveryStore.permits(resolvedConsent)) return;
             if (!input || typeof input !== 'object' || input.kind === 'group') continue;
             const snapshot = { ...input };
             const logicalId = isNonEmptyString(snapshot.logicalId) ? snapshot.logicalId : null;
@@ -579,17 +593,19 @@ export class MruChromeAdapter {
                 } catch (error) {
                     this.logger?.warn?.('InfiniTabs MRU: recovery snapshot lookup failed:', error?.message || error);
                 }
+                if (!this.recoveryStore.permits(resolvedConsent)) return;
             }
             if (typeof snapshot.url !== 'string' || snapshot.url.length === 0) continue;
             const sourceSessionId = snapshot.sourceSessionId ?? snapshot.sessionId ?? null;
-            const lastViewedAt = snapshot.lastViewedAt ?? visits.get(logicalId)?.lastViewedAt ?? this.recencyStore.clock();
+            // O(1) single-visit lookup replaces copying/reversing all H recency rows into a Map for every deletion.
+            const lastViewedAt = snapshot.lastViewedAt ?? this.recencyStore.lastViewedAt(logicalId) ?? this.recencyStore.clock();
             await this.recoveryStore.capture({
                 title: snapshot.title ?? snapshot.name ?? '',
                 url: snapshot.url,
                 sourceSessionId,
                 lastViewedAt,
                 logicalId
-            }, receipt);
+            }, resolvedConsent);
         }
     }
 

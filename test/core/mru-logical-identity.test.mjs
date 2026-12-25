@@ -81,6 +81,39 @@ test('MRU records views, queries bounded visits, focuses mounted targets, mounts
     assert.deepEqual(browser.bookmarkCalls, [], `zero bookmark calls expected, got ${JSON.stringify(browser.bookmarkCalls)}`);
 });
 
+test('working-set catalog resolves session names only for referenced sessions and falls back to listSessions only without getSession', async () => {
+    const browser = await BrowserFixture.create();
+    const getSessionRequests = [];
+    const listSessionsCalls = [];
+    const originalGetSession = browser.repository.getSession.bind(browser.repository);
+    const originalListSessions = browser.repository.listSessions.bind(browser.repository);
+    browser.repository.getSession = async sessionId => {
+        getSessionRequests.push(sessionId);
+        return originalGetSession(sessionId);
+    };
+    browser.repository.listSessions = async () => {
+        listSessionsCalls.push('list');
+        return originalListSessions();
+    };
+    const adapter = createMruChromeAdapter(browser.options());
+    await adapter.ready();
+    assert.deepEqual([...getSessionRequests].sort(), ['session-other', 'session-s']);
+    assert.equal(getSessionRequests.includes('session-closed'), false, 'unrelated saved sessions must not be loaded');
+    assert.equal(listSessionsCalls.length, 0, 'listSessions must not run while getSession is available');
+    assert.equal(adapter.service.catalog.get(browser.logicalIds.a).sessionName, 'Source');
+    assert.equal(adapter.service.catalog.get(browser.logicalIds.c).sessionName, 'Other');
+    assert.equal(adapter.service.catalog.has(browser.logicalIds.d), false, 'unreferenced saved session tab is outside the working set');
+
+    // Fallback path: only when getSession is unavailable may the bounded catalog ask for the session list.
+    browser.repository.getSession = undefined;
+    const fallback = createMruChromeAdapter(browser.options());
+    await fallback.ready();
+    assert.equal(listSessionsCalls.length, 1);
+    assert.equal(fallback.service.catalog.get(browser.logicalIds.a).sessionName, 'Source');
+    assert.equal(fallback.service.catalog.get(browser.logicalIds.c).sessionName, 'Other');
+    assert.equal(fallback.service.catalog.has(browser.logicalIds.d), false);
+});
+
 test('legacy bookmark-keyed visits migrate once through shadowLinks and never duplicate or retain stale keys after restart', async () => {
     const browser = await BrowserFixture.create();
     await browser.driver.runTransaction(['shadowLinks'], 'readwrite', tx => {
@@ -136,8 +169,10 @@ test('bounded working-set catalog never loads 100,000 unvisited logical items an
     const requestedIds = [];
     const batchSizes = [];
     const getNodeCalls = [];
+    const getSessionRequests = [];
+    const listSessionsCalls = [];
     let getSessionCalls = 0;
-    let listSessionsCalls = 0;
+    let listSessionsCallsCount = 0;
     const bookmarkSpy = installBookmarkSpy();
     const repository = {
         liveByLogicalId,
@@ -159,11 +194,13 @@ test('bounded working-set catalog never loads 100,000 unvisited logical items an
             return nodes.has(logicalId) ? structuredClone(nodes.get(logicalId)) : null;
         },
         async listSessions() {
-            listSessionsCalls += 1;
+            listSessionsCallsCount += 1;
+            listSessionsCalls.push('unexpected');
             return [{ sessionId: 'session-huge', name: 'Huge Session', lastActiveLogicalId: null, logicalTabCount: total }];
         },
         async getSession(sessionId) {
             getSessionCalls += 1;
+            getSessionRequests.push(sessionId);
             const session = sessionId === 'session-huge' ? { sessionId: 'session-huge', name: 'Huge Session', logicalTabCount: total } : null;
             assert.equal('logicalTabs' in (session || {}), false, 'getSession must not return N logical tab arrays');
             return session;
@@ -221,8 +258,10 @@ test('bounded working-set catalog never loads 100,000 unvisited logical items an
     assert.equal(requestedIds.some(id => id.startsWith('node-')), false, 'unvisited items must never be fetched');
     assert.ok(getNodeCalls.every(id => id === omittedButValidVisitId || id === deletedVisitId), JSON.stringify(getNodeCalls));
     assert.ok(getNodeCalls.length <= 4, `getNode fallback must stay bounded to missing visits: ${getNodeCalls.length}`);
-    assert.equal(getSessionCalls, 0);
-    assert.equal(listSessionsCalls, 1);
+    assert.equal(getSessionCalls, 1, 'only the referenced working-set session is resolved');
+    assert.deepEqual(getSessionRequests, ['session-huge']);
+    assert.equal(listSessionsCallsCount, 0, 'a full session list must not be loaded when getSession is available');
+    assert.equal(listSessionsCalls.length, 0);
     const entries = adapter.recencyStore.entries().map(entry => entry.logicalId);
     assert.equal(entries.includes(omittedButValidVisitId), true, 'a valid visit absent from a bounded fetch must not be forgotten');
     assert.equal(entries.includes(deletedVisitId), false, 'a visit whose canonical node returns null is forgotten');

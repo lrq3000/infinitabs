@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MruChromeAdapter } from '../../src/mru/chrome-adapter.js';
+import { captureLogicalDeletionWithStore } from '../../src/mru/wiring.js';
 import { BrowserFixture } from './browser-fixture.mjs';
 
 async function fixture() {
@@ -179,6 +180,84 @@ test('opt-out and later opt-in invalidate a previously pending deletion consent'
     release(); await deletion;
     assert.deepEqual(await adapter.recoveryStore.list(), []);
     assert.equal(JSON.stringify(browser.chrome.storage.local.values).includes('https://a.test'), false);
+});
+
+test('disabled recovery deletion returns before recency or repository node reads', async () => {
+    const { browser, adapter } = await fixture();
+    await adapter.observeCurrent(1);
+    let entriesCalls = 0;
+    let recencyReadyCalls = 0;
+    const originalEntries = adapter.recencyStore.entries.bind(adapter.recencyStore);
+    const originalRecencyReady = adapter.recencyStore.ready.bind(adapter.recencyStore);
+    adapter.recencyStore.entries = () => { entriesCalls += 1; return originalEntries(); };
+    adapter.recencyStore.ready = () => { recencyReadyCalls += 1; return originalRecencyReady(); };
+    let getNodeCalls = 0;
+    const originalGetNode = browser.repository.getNode.bind(browser.repository);
+    browser.repository.getNode = async logicalId => { getNodeCalls += 1; return originalGetNode(logicalId); };
+    // A partial snapshot would require a repository lookup and a recovery visit lookup if the guard did not short-circuit.
+    await adapter.captureLogicalDeletion([{ logicalId: 'logical-a' }]);
+    assert.equal(entriesCalls, 0, 'disabled recovery must not copy all recency entries');
+    assert.equal(recencyReadyCalls, 0, 'disabled recovery must return before hydrating recency');
+    assert.equal(getNodeCalls, 0, 'disabled recovery must not read node metadata');
+    assert.deepEqual(await adapter.recoveryStore.list(), []);
+    // The standalone helper must apply the same consent gate before touching recency state.
+    await captureLogicalDeletionWithStore({
+        recoveryStore: adapter.recoveryStore,
+        recencyStore: adapter.recencyStore,
+        nodesOrSnapshots: [{ logicalId: 'logical-a', title: 'A', url: 'https://a.test', sessionId: 'session-s' }],
+        clock: () => 321
+    });
+    assert.equal(entriesCalls, 0, 'disabled helper must not enumerate recency entries');
+    assert.equal(recencyReadyCalls, 0, 'disabled helper must not hydrate recency state');
+    assert.deepEqual(await adapter.recoveryStore.list(), []);
+});
+
+test('permitted deletion capture uses O(1) visit lookup for logical timestamps and preserves epoch consent', async () => {
+    const { browser, adapter } = await fixture();
+    await adapter.recoveryStore.configure(true);
+    await adapter.observeCurrent(1);
+    const expectedA = adapter.recencyStore.visitFor('logical-a');
+    assert.ok(expectedA && expectedA.lastViewedAt > 0);
+    let entriesCalls = 0;
+    adapter.recencyStore.entries = () => { entriesCalls += 1; throw new Error('permitted capture must not enumerate recency entries'); };
+    await adapter.captureLogicalDeletion([{ logicalId: 'logical-a', title: 'A', url: 'https://a.test', sessionId: 'session-s' }]);
+    const afterA = await adapter.recoveryStore.list();
+    assert.equal(afterA.length, 1);
+    assert.equal(afterA[0].logicalId, 'logical-a');
+    assert.equal(afterA[0].lastViewedAt, expectedA.lastViewedAt);
+    await adapter.recencyStore.touch('logical-b');
+    const expectedB = adapter.recencyStore.visitFor('logical-b');
+    await captureLogicalDeletionWithStore({
+        recoveryStore: adapter.recoveryStore,
+        recencyStore: adapter.recencyStore,
+        nodesOrSnapshots: [{ logicalId: 'logical-b', title: 'B', url: 'https://b.test', sessionId: 'session-s' }],
+        clock: () => 654
+    });
+    const afterB = await adapter.recoveryStore.list();
+    const recordB = afterB.find(record => record.logicalId === 'logical-b');
+    assert.equal(recordB?.lastViewedAt, expectedB.lastViewedAt);
+    assert.equal(entriesCalls, 0, 'neither adapter nor helper may enumerate recency entries');
+
+    // A pending capture receives no consent from a later opt-in/opt-out epoch even when recency hydration is delayed.
+    const cold = new MruChromeAdapter(browser.options());
+    await cold.ready();
+    await cold.observeCurrent(1);
+    let releaseReady;
+    const readyGate = new Promise(resolve => { releaseReady = resolve; });
+    const originalColdReady = cold.recencyStore.ready.bind(cold.recencyStore);
+    let firstReady = true;
+    cold.recencyStore.ready = () => {
+        if (firstReady) { firstReady = false; return readyGate.then(originalColdReady); }
+        return originalColdReady();
+    };
+    const pending = cold.captureLogicalDeletion([{ logicalId: 'logical-a', title: 'A', url: 'https://a.test', sessionId: 'session-s' }]);
+    await cold.recoveryStore.configure(false);
+    await cold.recoveryStore.configure(true);
+    releaseReady();
+    await pending;
+    // The original consent was captured before opt-out; re-enabling must not retroactively validate it.
+    const coldRecords = await cold.recoveryStore.list();
+    assert.equal(coldRecords.some(record => record.url === 'https://a.test' && record.logicalId === 'logical-a'), false);
 });
 
 test('a lost post-create journal cannot produce another logical tab after worker restart', async () => {

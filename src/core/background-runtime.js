@@ -1776,6 +1776,18 @@ export class BackgroundRuntime {
         {
             const linksInWindow = await this.repository.getLiveLinksForWindow(windowId);
             const liveLogicalIds = [...new Set(linksInWindow.map(link => link.logicalId))];
+            // Index window links by logical ID once so per-node lookup is O(1) instead of filtering the full M-link list per node.
+            const linksByLogicalId = new Map();
+            for (const link of linksInWindow) {
+                if (!link || typeof link.logicalId !== 'string') continue;
+                let links = linksByLogicalId.get(link.logicalId);
+                if (!links) {
+                    links = [];
+                    linksByLogicalId.set(link.logicalId, links);
+                }
+                links.push(link);
+            }
+            const movedLogicalIdSet = new Set(movedLogicalIds);
             const nodes = [];
             for (let offset = 0; offset < liveLogicalIds.length; offset += 500) {
                 const chunk = await this.repository.getNodesByIds(liveLogicalIds.slice(offset, offset + 500));
@@ -1806,10 +1818,10 @@ export class BackgroundRuntime {
             const desiredLive = [];
             for (const node of nodes) {
                 if (!node || node.kind !== 'tab') continue;
-                if (sessionId && node.sessionId !== sessionId && !movedLogicalIds.includes(node.logicalId)) continue;
+                if (sessionId && node.sessionId !== sessionId && !movedLogicalIdSet.has(node.logicalId)) continue;
                 const path = await pathFor(node);
                 if (!path) continue;
-                const links = linksInWindow.filter(link => link.logicalId === node.logicalId);
+                const links = linksByLogicalId.get(node.logicalId) || [];
                 for (const link of links) desiredLive.push({ nativeTabId: link.nativeTabId, path });
             }
             desiredLive.sort((left, right) => comparePathLabels(left.path, right.path) || left.nativeTabId - right.nativeTabId);
@@ -1819,10 +1831,14 @@ export class BackgroundRuntime {
             const anchorCandidates = firstMovedIndex > 0
                 ? desiredLive.slice(0, firstMovedIndex).filter(entry => !movedNativeSet.has(entry.nativeTabId)).map(entry => entry.nativeTabId).reverse()
                 : [];
-            // Order moved tabs in desired traversal order for each moved logical node.
+            // Order moved tabs in desired traversal order for each moved logical node; Set membership keeps duplicate native IDs O(1).
             const movedNativeOrder = [];
+            const seenMovedNativeIds = new Set();
             for (const entry of desiredLive) {
-                if (movedNativeSet.has(entry.nativeTabId) && !movedNativeOrder.includes(entry.nativeTabId)) movedNativeOrder.push(entry.nativeTabId);
+                if (movedNativeSet.has(entry.nativeTabId) && !seenMovedNativeIds.has(entry.nativeTabId)) {
+                    seenMovedNativeIds.add(entry.nativeTabId);
+                    movedNativeOrder.push(entry.nativeTabId);
+                }
             }
             // Move in reverse so earlier members do not shift later targets.
             for (let index = movedNativeOrder.length - 1; index >= 0; index -= 1) {
@@ -1845,6 +1861,8 @@ export class BackgroundRuntime {
                 }
             }
             // Apply native group membership after positioning, one destination container at a time.
+            // Follow-up: getNativeGroupLinks(windowId) still reads all nativeGroupLinks rows because the repository has
+            // no bounded per-window native-group index; replace this call once such an index exists.
             const nativeLinks = await this.repository.getNativeGroupLinks(windowId).catch(() => []);
             const groupNativeByLogical = new Map(nativeLinks.map(link => [link.logicalGroupId, link.nativeGroupId]));
             const byDestinationContainer = new Map();

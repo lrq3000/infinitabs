@@ -78,6 +78,39 @@ test('current tab is first exactly once and counts toward normal result pages', 
     assert.deepEqual((await service.query({ ...options, allSessions: true, limit: 50 })).items.map(item => item.key), ['tab:a', 'tab:c', 'tab:b']);
 });
 
+test('current-first result construction preserves exact ordering and paging across visits and deleted entries', async () => {
+    const { service, recoveryStore } = await fixture();
+    await recoveryStore.configure(true);
+    const newestDeleted = await recoveryStore.capture({ title: 'Deleted 25', url: 'https://deleted-25.test', sourceSessionId: 's', lastViewedAt: 25, logicalId: 'deleted-25' });
+    const olderDeleted = await recoveryStore.capture({ title: 'Deleted 20', url: 'https://deleted-20.test', sourceSessionId: 's', lastViewedAt: 20, logicalId: 'deleted-20' });
+    const expectedKeys = ['tab:a', `deleted:${newestDeleted.recoveryId}`, 'tab:c', 'tab:b', `deleted:${olderDeleted.recoveryId}`];
+    const base = { sourceSessionId: 's', allSessions: true, currentLogicalId: 'a' };
+    const full = await service.query({ ...base, limit: 50 });
+    assert.deepEqual(full.items.map(item => item.key), expectedKeys);
+    assert.equal(full.total, expectedKeys.length);
+    const pages = [];
+    for (let offset = 0; offset <= expectedKeys.length + 1; offset += 2) {
+        const page = await service.query({ ...base, offset, limit: 2 });
+        assert.equal(page.total, expectedKeys.length, `total must stay stable at offset ${offset}`);
+        pages.push({ offset, keys: page.items.map(item => item.key) });
+    }
+    assert.deepEqual(pages, [
+        { offset: 0, keys: expectedKeys.slice(0, 2) },
+        { offset: 2, keys: expectedKeys.slice(2, 4) },
+        { offset: 4, keys: expectedKeys.slice(4, 6) },
+        { offset: 6, keys: [] }
+    ]);
+    // Offset by single rows as well so the current-first prefix is checked across non-aligned page boundaries.
+    for (let offset = 0; offset < expectedKeys.length; offset += 1) {
+        const page = await service.query({ ...base, offset, limit: 2 });
+        assert.deepEqual(page.items.map(item => item.key), expectedKeys.slice(offset, offset + 2), `paging mismatch at offset ${offset}`);
+    }
+    // Fractional bounds preserve Array.prototype.slice semantics of the original query implementation.
+    const fractional = await service.query({ ...base, offset: 1.9, limit: 2.9 });
+    assert.equal(fractional.total, expectedKeys.length);
+    assert.deepEqual(fractional.items.map(item => item.key), expectedKeys.slice(1, 4));
+});
+
 test('deprecated currentBookmarkId/excludeBookmarkId input aliases are normalized at the boundary only', async () => {
     const { service } = await fixture();
     const result = await service.query({ sourceSessionId: 's', currentBookmarkId: 'a', excludeBookmarkId: 'b', limit: 5 });

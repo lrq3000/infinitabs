@@ -2274,10 +2274,13 @@ export class LiveTabSync {
             // Phase 4: close every live source tab in one native API call; verify closure and retry individually only if the batch rejected.
             const entriesReadyForClose = entries.filter(entry => !entry.failed && !entry.skipped && entry.liveTabs.length > 0);
             const tabsToClose = [];
+            // Keep first-seen candidate ownership and close order while deduplicating native tab IDs in O(M) instead of O(M²).
+            const seenCloseTabIds = new Set();
             const windowByTabId = new Map();
             for (const entry of entriesReadyForClose) {
                 for (const { tab } of entry.liveTabs) {
-                    if (tabsToClose.some(candidate => candidate.tab.id === tab.id)) continue;
+                    if (seenCloseTabIds.has(tab.id)) continue;
+                    seenCloseTabIds.add(tab.id);
                     tabsToClose.push({ entry, tab });
                     windowByTabId.set(tab.id, tab.windowId);
                 }

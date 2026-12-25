@@ -158,6 +158,20 @@ export class RecencyStore extends StorageQueue {
     ready() { return this.loading; }
     entries() { return [...this.visits.values()].reverse(); }
 
+    /**
+     * O(1) lookup of one recorded visit for a logical identity, used by deletion recovery without reversing or copying
+     * the full recency history. Callers await ready() before reading so hydration and legacy migration are complete.
+     */
+    visitFor(logicalId) {
+        if (typeof logicalId !== 'string' || logicalId.length === 0) return null;
+        return this.visits.get(logicalId) ?? null;
+    }
+
+    /** O(1) timestamp fallback for recovery snapshots that omit lastViewedAt; null means no recorded visit. */
+    lastViewedAt(logicalId) {
+        return this.visitFor(logicalId)?.lastViewedAt ?? null;
+    }
+
     async touch(logicalId) {
         await this.ready();
         const id = String(logicalId);
@@ -214,6 +228,16 @@ export class RecoveryStore extends StorageQueue {
     }
 
     permits(consent) { return consent.enabled && this.enabled && this.acceptingCaptures && consent.epoch === this.policyEpoch; }
+
+    /**
+     * Resolves an already-captured consent receipt against the durable policy/epoch before callers read recency or
+     * repository metadata. Disabled recovery or any superseded epoch resolves to null so callers can return early.
+     */
+    async authorizeCapture(receipt = this.consentAtReceipt()) {
+        await this.ready();
+        const consent = await receipt;
+        return this.permits(consent) ? consent : null;
+    }
 
     async prune() {
         const cutoff = this.clock() - 30 * 86400000;

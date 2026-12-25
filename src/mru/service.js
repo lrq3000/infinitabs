@@ -61,10 +61,20 @@ export class MruService {
             const tier = this.matchCandidate(item, filters);
             if (tier !== null) buckets[tier].push(item);
         }
-        const results = buckets.flat();
-        if (current && this.matchCandidate(current, filters) !== null) results.unshift(current);
-        const start = Math.max(0, Number(offset) || 0);
-        const count = Math.min(100, Math.max(1, Number(limit) || 50));
-        return { items: results.slice(start, start + count), total: results.length };
+        const matches = buckets.flat();
+        // Build current-first order directly without unshift() shifting O(H) entries, then page only the bounded window.
+        const includeCurrent = Boolean(current && this.matchCandidate(current, filters) !== null);
+        const total = matches.length + (includeCurrent ? 1 : 0);
+        const rawStart = Math.max(0, Number(offset) || 0);
+        const rawCount = Math.min(100, Math.max(1, Number(limit) || 50));
+        // Match Array.prototype.slice's integer conversion exactly so fractional or oversized bounds keep identical paging.
+        const first = Math.min(total, Math.trunc(rawStart));
+        const end = Math.min(total, Math.max(0, Math.trunc(rawStart + rawCount)));
+        const items = [];
+        for (let index = first; index < end; index += 1) {
+            if (includeCurrent) items.push(index === 0 ? current : matches[index - 1]);
+            else items.push(matches[index]);
+        }
+        return { items, total };
     }
 }
