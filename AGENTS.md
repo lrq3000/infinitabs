@@ -41,8 +41,8 @@ In git folders (eg, there is a `.git` folder at the root of the current project)
 - Keep CI green; add/adjust tests when behavior changes.
 
 ## Main branch policy (human-maintained)
-- main branch must remain **linear** (no merge commits on `main`).
-- PRs are merged into `main` via **Squash and merge** (1 PR → 1 commit on `main`) by a human operator once the PR is ready.
+- Unless the user explicitly requests another method, integrate accepted work into `main` with a **classic two-parent merge** (`git merge --no-ff`) and a self-contained intention message following the active standing software-engineering policy.
+- Do not squash or fast-forward into `main` unless the user explicitly requests that method for the integration; never rebase or force-push published history or PR branches.
 
 ## Technical style
 *   Simple, maintainable solutions over clever ones.
