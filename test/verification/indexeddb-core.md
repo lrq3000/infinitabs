@@ -141,3 +141,41 @@ No Node or Python suite logs were retained under `%TEMP%\opencode\evidence-0272`
 - No real Chromium 1,000,000-node IndexedDB or latency-scaling benchmark was run for 0.27.2. The algorithmic reductions rest on structural unit/regression evidence plus the functional and real Chromium checks listed above, not on a new real-browser scale measurement.
 - Guarded native global shortcut input (`verify_mru_switcher.py --native-hotkeys`) remains untested.
 - Optional larger follow-ups left out of scope: batched `getNodesByIds` `readMany` transaction, per-window/per-session live-link indexes, bounded `nativeGroupLinks` index and event-driven MRU catalog invalidation.
+
+## 0.27.3 sidebar Live Only group visibility candidate
+
+Functional candidate: `acbe782a06acc490ce78602634f1f336f2319b62` (`fix(sidebar): keep Live Only groups visible when collapsed or unhydrated (0.27.3)`) on branch `fix/sidebar-group-visibility`, based on `v0.27.2` (`6b7fac0624747b245a37c5ce02584e125bd42197`). This is one patch fix increment from `0.27.2` to `0.27.3`, applied consistently to `package.json`, both `package-lock.json` root entries and `src/manifest.json`; a documentation-only verification commit follows the functional candidate without another version bump.
+
+### Scope of the 0.27.3 candidate
+
+- `SidebarSessionView` group flattening now routes through `#flattenGroupNode` and `#isContainerComplete` (`src/sidebar-session-view.js`). In Live Only, a collapsed or unhydrated group header is retained until a complete loaded child container proves the group has no mounted descendants; fully hydrated saved-only groups still hide, and hidden groups consume no virtual rows. Normal-mode virtual spans and row accounting are unchanged.
+- Visibility probing traverses only cached loaded containers from `containers`/`rowsByLogicalId`, bounded by `maxCachedItems` plus loaded pages and never by total logical items N. `#flattenContainerForSingle` uses the same group-node helper for trim accounting in Live Only.
+- Four deterministic Node regressions in `test/sidebar-core-view.test.mjs` cover collapsed Live Only headers and expansion, six groups exceeding the four-fetch hydration budget, a newly upserted background group before child hydration, and a fully hydrated saved-only group remaining hidden.
+- Added real Chromium verifier `test/verify_sidebar_group_visibility.py` and wired it into `.github/workflows/movement-regressions.yml` beside the existing sidebar Chromium checks.
+
+### Environment and evidence for 0.27.3
+
+Windows 11 Professionnel `10.0.22631` (x64), Node.js `v24.22.2`, Python `3.13.12`, Playwright `1.59.0`, Chromium `153.0.8010.12` from the installed Playwright `chromium-1243` layout. Evidence root: `%TEMP%\opencode\sidebar-group-visibility-20261227-150001`; all browser runs used disposable profiles under that root and no build outputs were written into the repository.
+
+### Red evidence before the fix
+
+- Node: `node --test test/sidebar-core-view.test.mjs` on the unfixed `src/sidebar-session-view.js` produced **33 pass / 3 fail**; the failures were the collapsed Live Only header vanishing, unhydrated group `live-g4` missing beyond the hydration budget, and a newly upserted `background-group` header missing before child hydration.
+- Real Chromium baseline (`HEAD` `6b7fac0` source exported read-only to `baseline\src`): `python -B test/verify_sidebar_group_visibility.py --headless --artifacts-dir ...\before-fix-verifier --extension-dir ...\baseline\src` failed `live_only_collapse_expand` because the collapsed group header disappeared (evidence: `%TEMP%\opencode\sidebar-group-visibility-20261227-150001\before-fix-verifier\live_only_collapse_expand\evidence.json` and `failure.png`); `normal_collapse_expand` passed. An exploratory baseline run also recorded only 4 of 6 pre-existing Live Only headers visible after toggling Live Only (`%TEMP%\opencode\sidebar-group-visibility-20261227-150001\probe-live-pre\results.json`).
+
+### Green evidence on 0.27.3
+
+| Command | Result | Notes / artifact |
+| --- | --- | --- |
+| `node --test test/sidebar-core-view.test.mjs` | **36/36 passed** | 32 baseline plus 4 new Live Only group visibility regressions; rerun on `acbe782`. |
+| `node test/run_core_tests.mjs` | **357/357 passed** across 20 files | Run before the version-only metadata change; runtime core files are unchanged by this fix. |
+| `python -B -m unittest discover -s test -p 'test_*.py'` | **49/49 passed** | Rerun on `acbe782` after version bump. |
+| `python -B test/verify_sidebar_group_visibility.py --headless --artifacts-dir ...\final-0.27.3-group-visibility` | **PASS 4/4 flows** | `normal_collapse_expand`, `live_only_collapse_expand`, `live_only_existing_groups`, `live_only_new_background_group`; final evidence `%TEMP%\opencode\sidebar-group-visibility-20261227-150001\final-0.27.3-group-visibility\summary.json` and per-flow `evidence.json`/PNG files. |
+| `python -B test/verify_sidebar_core_deltas.py --headless --artifacts-dir ...\sidebar-core-deltas` | **PASS** | DOM rows max 62 <= bound 62 (<= 120), 4 pages all limit <= 200, 0 `getSubTree` calls, 9 deltas, all 11 flows passed; ran on code-identical source before the version-only metadata edit. |
+| `python -B test/verify_sidebar_autoscroll.py --headless --artifacts-dir ...\sidebar-autoscroll` | **PASS 51/51 flows** | compact/url/domain 17 flows each including `locate-collapsed-group`; ran on code-identical source before the version-only metadata edit. |
+| `python -B test/verify_mru_switcher.py --headless --artifacts-dir ...\mru-switcher` | **PASS default flows** | Full MRU browser checks passed on a rerun after one transient popup-navigation timeout in the first run on the same source; guarded `--native-hotkeys` remains untested. |
+
+### Limits and deferred items (0.27.3)
+
+- The fix targets the bounded sidebar group visibility predicate in Live Only; the collapsed state remains transient in sidebar memory as before, and group visibility still requires knowing the loaded child page to hide a saved-only group. Group rows beyond the loaded page follow the existing bounded hydration behavior.
+- Platform and deferred boundaries are unchanged from 0.27.2: Firefox/Safari unsupported, Edge/other Chromium unverified, Ubuntu CI workflow not run locally, guarded native shortcut input unverified, real Chromium 1M-node scale and large-bookmark profiling deferred, and closed-process copied-profile bookmark-only restore deferred.
+- Release packaging was not run on the candidate branch; `python -B -m unittest discover -s test -p test_release_package.py` passed 26/26 tests on the 0.27.3 version metadata.
