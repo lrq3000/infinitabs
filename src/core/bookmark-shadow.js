@@ -753,6 +753,49 @@ export class BookmarkShadowCoordinator {
             unresolvedConflictCount: 0,
             missingFolderCount: 0
         };
+        // External maintenance fence (legacy bookmark migration writes shadowContainers/shadowLinks through BookmarkImporter).
+        // While active or pending, no bookmark read/write or shadow bookkeeping operation may start; queued callers wait for
+        // endExternalMaintenance() so the normal outbox/inbox pass runs afterward without observing half-imported mappings.
+        this._maintenanceFence = null;
+        this._flushRequestedDuringFence = false;
+    }
+
+    /** True while an external maintenance fence is pending or active. */
+    _isMaintenanceFenced() {
+        return Boolean(this._maintenanceFence);
+    }
+
+    /**
+     * Starts serialized external maintenance (legacy bookmark import). Active passes are cancelled and timers cleared so no
+     * bookmark write or mapping update can interleave with direct importer shadowContainers/shadowLinks writes; resolves
+     * once previously queued operations have exited. New exclusive work queues behind endExternalMaintenance().
+     */
+    async beginExternalMaintenance(label = 'maintenance') {
+        if (this._maintenanceFence) return;
+        let release;
+        const released = new Promise(resolve => { release = resolve; });
+        const fence = { label, release, released, pending: true };
+        this._maintenanceFence = fence;
+        this._cancelActivePasses();
+        this._clearAllTimers();
+        const priorInbox = this._inboxQueue;
+        // Capture the operation chain only for tasks queued before this fence. Tasks queued after the fence are chained
+        // on new promises that await `released`, so awaiting the latest tail later would deadlock until release.
+        const priorOperations = this._operationTail;
+        await Promise.allSettled([priorOperations, priorInbox]);
+        fence.pending = false;
+    }
+
+    /** Releases the external maintenance fence, allowing queued shadow operations and scheduled outbox reconciliation to run. */
+    endExternalMaintenance() {
+        const fence = this._maintenanceFence;
+        if (!fence) return;
+        this._maintenanceFence = null;
+        fence.release();
+        if (this._flushRequestedDuringFence) {
+            this._flushRequestedDuringFence = false;
+            if (this._initialized && this._enabled && !this._disposed) this.scheduleFlush();
+        }
     }
 
     _newUuid() {
@@ -762,7 +805,14 @@ export class BookmarkShadowCoordinator {
     }
 
     _runExclusive(task) {
-        const run = this._operationTail.then(task, task);
+        // Capture the fence at call time: callers queued after beginExternalMaintenance wait for release, while work
+        // already queued before the fence is allowed to settle (cancelled passes exit at their next assertActive).
+        const fence = this._maintenanceFence;
+        const execute = async () => {
+            if (fence) await fence.released;
+            return task();
+        };
+        const run = this._operationTail.then(execute, execute);
         this._operationTail = run.catch(() => {});
         return run;
     }
@@ -847,7 +897,7 @@ export class BookmarkShadowCoordinator {
     }
 
     _scheduleRetry() {
-        if (!this._enabled || this._disposed) return;
+        if (!this._enabled || this._disposed || this._isMaintenanceFenced()) return;
         this._clearRetryTimer();
         const delay = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * (2 ** this._retryAttempt));
         this._retryAttempt = Math.min(this._retryAttempt + 1, 10);
@@ -858,7 +908,7 @@ export class BookmarkShadowCoordinator {
     }
 
     _scheduleInboxReconcile() {
-        if (!this._enabled || this._disposed || this._importInProgress) return;
+        if (!this._enabled || this._disposed || this._importInProgress || this._isMaintenanceFenced()) return;
         this._clearInboxTimer();
         this._inboxTimer = this._timers.setTimeout(() => {
             this._inboxTimer = null;
@@ -994,7 +1044,7 @@ export class BookmarkShadowCoordinator {
     }
 
     _handleBookmarkEvent(type, primaryId, payload) {
-        if (!this._enabled || this._disposed) return;
+        if (!this._enabled || this._disposed || this._isMaintenanceFenced()) return;
         // Own bookmark writes echoed synchronously by Chrome are ignored, exactly like isOwnExport in the pure classifier,
         // so they cannot masquerade as external reorder events or self-trigger inbox reconciliation.
         if (this._isOwnBookmarkEvent(type, primaryId, payload)) return;
@@ -1146,6 +1196,7 @@ export class BookmarkShadowCoordinator {
     }
 
     async init() {
+        while (this._maintenanceFence) await this._maintenanceFence.released;
         if (this._initialized) return;
         if (this._disposed) throw makeServiceError('BookmarkShadowCoordinator has been disposed', 'DISPOSED');
         this._enabled = Boolean(this._settings.enabled);
@@ -1222,6 +1273,11 @@ export class BookmarkShadowCoordinator {
 
     scheduleFlush() {
         if (!this._enabled || this._disposed) return;
+        if (this._isMaintenanceFenced()) {
+            // Remember that outbox work arrived while migration was writing its own shadow mappings; release schedules it.
+            this._flushRequestedDuringFence = true;
+            return;
+        }
         // Every new dirty event restarts the quiet debounce, while the max-delay ceiling from the first event stays armed.
         if (this._quietTimer !== null) {
             this._timers.clearTimeout(this._quietTimer);
@@ -1242,10 +1298,18 @@ export class BookmarkShadowCoordinator {
     }
 
     async flushNow() {
+        if (this._isMaintenanceFenced()) {
+            await this._refreshStatusCache();
+            return this._statusObjectFromCache();
+        }
         return this._runExclusive(() => this._flushCore({ reconcileInbox: true }));
     }
 
     async reconcileInboxNow() {
+        if (this._isMaintenanceFenced()) {
+            await this._refreshStatusCache();
+            return this._statusObjectFromCache();
+        }
         return this._runExclusive(async () => {
             if (!this._enabled || this._disposed) {
                 await this._refreshStatusCache();
@@ -1265,7 +1329,7 @@ export class BookmarkShadowCoordinator {
     }
 
     async _flushCore({ reconcileInbox = true } = {}) {
-        if (!this._enabled || this._disposed) {
+        if (!this._enabled || this._disposed || this._isMaintenanceFenced()) {
             await this._refreshStatusCache();
             return this._statusObjectFromCache();
         }
@@ -3493,7 +3557,7 @@ export class BookmarkShadowCoordinator {
     }
 
     async _reconcileInboxCore() {
-        if (!this._enabled || this._importInProgress) return;
+        if (!this._enabled || this._importInProgress || this._isMaintenanceFenced()) return;
         // Enqueue the whole reconciliation pass on the single serial inbox task queue: previously queued event
         // persistence tasks drain first, and events arriving during the paused pass run afterward and survive.
         return this._enqueueInboxTask(() => this._reconcileInboxTask());
@@ -4235,6 +4299,11 @@ export class BookmarkShadowCoordinator {
         this._disposed = true;
         this._cancelActivePasses();
         this._clearAllTimers();
+        if (this._maintenanceFence) {
+            const fence = this._maintenanceFence;
+            this._maintenanceFence = null;
+            fence.release();
+        }
         for (const unsubscribe of this._unsubscribers) {
             try {
                 unsubscribe();

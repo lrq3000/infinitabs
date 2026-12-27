@@ -92,6 +92,54 @@ export class SessionService {
         this.protectedBridgeTabIds = new Set();
         this.restoringWorkspace = false;
         this.workspaceUpdateTimer = null;
+        // Serializes storage writes for windowToSession/workspace state with guarded legacy-migration storage updates.
+        this.storageWriteTail = Promise.resolve();
+    }
+
+    #enqueueStorageWrite(task) {
+        const run = this.storageWriteTail.then(task, task);
+        this.storageWriteTail = run.then(() => undefined, () => undefined);
+        return run;
+    }
+
+    /**
+     * Applies a guarded storage mutation (used by background legacy migration) on the same serialized write queue as
+     * live window bindings and workspace edits. The mutator receives a clone of current in-memory state, mutates the
+     * draft, and returns { changedKeys } listing committed keys plus result metadata; storage and memory update only for
+     * those keys so concurrent bindings/workspace edits are never overwritten by stale migration snapshots.
+     */
+    async applyLegacyMigrationState(mutator) {
+        if (typeof mutator !== 'function') throw new TypeError('applyLegacyMigrationState requires a mutator function');
+        return this.#enqueueStorageWrite(async () => {
+            const draft = {
+                windowToSession: { ...this.windowToSession },
+                workspaceHistory: clone(this.workspaceHistory ?? []),
+                favoriteWorkspaces: clone(this.favoriteWorkspaces ?? []),
+                lastKnownWorkspace: clone(this.lastKnownWorkspace ?? null),
+                historySize: this.historySize
+            };
+            const result = await mutator(draft);
+            const changed = new Set(Array.isArray(result?.changedKeys) ? result.changedKeys : []);
+            const payload = {};
+            if (changed.has('windowToSession')) {
+                this.windowToSession = { ...draft.windowToSession };
+                payload.windowToSession = { ...this.windowToSession };
+            }
+            if (changed.has('workspaceHistory')) {
+                this.workspaceHistory = Array.isArray(draft.workspaceHistory) ? clone(draft.workspaceHistory) : [];
+                payload.workspaceHistory = clone(this.workspaceHistory);
+            }
+            if (changed.has('favoriteWorkspaces')) {
+                this.favoriteWorkspaces = Array.isArray(draft.favoriteWorkspaces) ? clone(draft.favoriteWorkspaces) : [];
+                payload.favoriteWorkspaces = clone(this.favoriteWorkspaces);
+            }
+            if (changed.has('lastKnownWorkspace')) {
+                this.lastKnownWorkspace = draft.lastKnownWorkspace === undefined ? null : clone(draft.lastKnownWorkspace);
+                payload.lastKnownWorkspace = clone(this.lastKnownWorkspace);
+            }
+            if (Object.keys(payload).length > 0) await this.storage.set(payload);
+            return result;
+        });
     }
 
     /** Replaces the injected live sync adapter (for example after background wiring creates LiveTabSync). */
@@ -1253,17 +1301,19 @@ export class SessionService {
     }
 
     async #persistWindowToSession() {
-        await this.storage.set({ windowToSession: { ...this.windowToSession } });
+        const snapshot = { ...this.windowToSession };
+        await this.#enqueueStorageWrite(() => this.storage.set({ windowToSession: snapshot }));
     }
 
     async #persistState() {
-        await this.storage.set({
+        const payload = {
             windowToSession: { ...this.windowToSession },
             workspaceHistory: clone(this.workspaceHistory ?? []),
             favoriteWorkspaces: clone(this.favoriteWorkspaces ?? []),
             lastKnownWorkspace: clone(this.lastKnownWorkspace ?? null),
             historySize: this.historySize
-        });
+        };
+        await this.#enqueueStorageWrite(() => this.storage.set(payload));
     }
 
     #appendWorkspaceHistory(entry) {

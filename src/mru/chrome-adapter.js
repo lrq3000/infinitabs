@@ -23,6 +23,7 @@ export class MruChromeAdapter {
         recoveryStore = null,
         resolveBookmarkIdsToLogicalIds = null,
         resolveLogicalIdsForBookmarkIds = null,
+        deferUnmappedLegacyVisits = false,
         getLogicalIdForNativeTab = null,
         focusOrMount = null,
         bindSession = null,
@@ -35,7 +36,7 @@ export class MruChromeAdapter {
             getLogicalIdForNativeTab, focusOrMount, bindSession, unmountLogicalTab, deleteLogicalTab
         });
         this.recencyStore = recencyStore || new RecencyStore({
-            storage: chrome.storage.local, clock, resolveBookmarkIdsToLogicalIds, resolveLogicalIdsForBookmarkIds, logger
+            storage: chrome.storage.local, clock, resolveBookmarkIdsToLogicalIds, resolveLogicalIdsForBookmarkIds, logger, deferUnmappedLegacyVisits
         });
         this.recoveryStore = recoveryStore || new RecoveryStore({ storage: chrome.storage.local, clock });
         this.service = new MruService({ recencyStore: this.recencyStore, recoveryStore: this.recoveryStore });

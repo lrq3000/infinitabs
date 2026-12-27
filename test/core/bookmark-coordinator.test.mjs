@@ -3580,3 +3580,49 @@ test('adopts an existing legacy InfiniTabs root under Other Bookmarks without cr
     assert.equal((await gateway.getChildren('2')).some(child => child.id === legacyRoot.id), true);
     await coordinator.dispose();
 });
+
+test('external maintenance fence keeps shadow init, flush and inbox work from racing migration mapping writes and resumes normally', async () => {
+    const harness = await createHarness();
+    const { coordinator, domain, simulator, counted, timers, store } = harness;
+    await domain.seedSession({ sessionId: 'live-window-session', name: 'Live Window', title: 'Live Window', revision: 1, rootItemCount: 0, logicalTabCount: 0 });
+    const liveTab = await domain.createTab({ sessionId: 'live-window-session', containerId: 'live-window-session', url: 'https://live-before-fence.example/', title: 'Live Before Fence' });
+    assert.ok(liveTab?.value?.logicalId);
+
+    // A legacy importer is about to write its shadow mappings while the live session already has pending outbox work.
+    await coordinator.beginExternalMaintenance('legacy-migration');
+    const migrationRoot = await simulator.create({ parentId: '2', title: 'InfiniTabs Sessions' });
+    const migrationFolder = await simulator.create({ parentId: migrationRoot.id, title: 'Imported Legacy Session [windowId:7]' });
+    await domain.seedSession({ sessionId: 'imported-legacy-session', name: 'Imported Legacy Session', title: 'Imported Legacy Session', revision: 1, rootItemCount: 0, logicalTabCount: 0 });
+    await domain.seedShadowContainer({
+        containerId: 'imported-legacy-session',
+        bookmarkContainerId: migrationFolder.id,
+        baseOrderHash: await computeBookmarkOrderHash([]),
+        status: 'ok',
+        updatedAt: 500
+    });
+    counted.resetCounts();
+
+    // Even an explicit flush, inbox reconcile or scheduled quiet/max timer must not call bookmarks or rewrite mappings during the fence.
+    coordinator.scheduleFlush();
+    timers.advance(700000);
+    const fencedStatus = await coordinator.flushNow();
+    await coordinator.reconcileInboxNow();
+    assert.equal(Object.values(counted.counts).reduce((total, value) => total + value, 0), 0, 'fenced flush/inbox work makes zero bookmark API calls');
+    assert.ok(fencedStatus.pendingOutboxCount >= 1, 'pending outbox work is reported as still pending while fenced');
+    assert.ok((await domain.outboxRows()).some(row => row.logicalId === liveTab.value.logicalId), 'outbox rows survive the fence');
+    const preservedContainer = (await domain.shadowContainers()).find(container => container.containerId === 'imported-legacy-session');
+    assert.ok(preservedContainer && preservedContainer.bookmarkContainerId === migrationFolder.id, 'migration mapping is untouched while fenced');
+
+    await coordinator.endExternalMaintenance();
+    await coordinator.init();
+    await coordinator.flushNow();
+    await coordinator.reconcileInboxNow();
+    assert.ok(Object.values(counted.counts).reduce((total, value) => total + value, 0) > 0, 'bookmark reconciliation runs after migration completes');
+    assert.equal((await domain.outboxRows()).length, 0, 'pending outbox rows reconcile normally after release');
+    assert.equal((await store.readAll('shadowContainers')).find(container => container.containerId === 'imported-legacy-session').bookmarkContainerId, migrationFolder.id, 'existing migration folder mapping is reused rather than duplicated');
+    const liveContainer = (await domain.shadowContainers()).find(container => container.containerId === 'live-window-session');
+    assert.ok(liveContainer && liveContainer.status === 'ok');
+    const liveFolder = (await simulator.get(liveContainer.bookmarkContainerId))[0];
+    assert.equal(liveFolder.parentId, migrationRoot.id, 'live session mirrors under the existing legacy root');
+    await coordinator.dispose();
+});

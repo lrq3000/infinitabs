@@ -2,15 +2,50 @@
 //
 // Legacy installations persisted `windowToSession` values and workspace snapshot `sessions[].sessionId` entries as bookmark folder IDs (for example "12" or numeric 12). The redesigned core stores UUID `sessionId`s in IndexedDB and maps session bookmark folders through `shadowContainers`. This module converts those legacy references without ever writing, moving or deleting bookmark folders: bookmark subtree reads stay encapsulated in the injected BookmarkImporter, and persistence is limited to `chrome.storage.local` plus repository/importer APIs.
 //
-// Resumability invariant: `legacyMigration.v1` stores `{ completedLegacyFolderIds, done, sessionMap }` in `chrome.storage.local` and is saved after EVERY successfully migrated or reused session. An interruption during session K therefore resumes with sessions 1..K-1 resolved through `sessionMap` (or `shadowContainers`) and never imports the same bookmark folder twice. If an import throws, any session records created by that failed call are cleaned up deterministically before the error propagates so a retry starts from a clean state.
+// Background execution invariant: `prepare()` performs only bounded local storage/repository reads and fast-path completion (no bookmark API calls). `execute()` runs discovery/import in the background, yielding between folders, publishing bounded progress through `onProgress`, and holding no repository mutation lock across folders. Each folder import holds the exclusive repository mutation lock only for that folder, so live window actions commit between folders.
+//
+// Resumability invariant: `legacyMigration.v1` stores `{ completedLegacyFolderIds, done, sessionMap, bookmarkRootScanDone, pendingImport? }` in `chrome.storage.local`. A `pendingImport` `{ legacyFolderId, bookmarkFolderId, sessionId, startedAt }` checkpoint is persisted before the first domain write of each fresh folder, using that exact session id for the import. On retry, a complete pending import (session row + shadow root container mapping present) is reused; an incomplete one is cleaned only for that explicit pending session id and then re-driven with the same session id so retries never duplicate or orphan sessions. Completed folders are recorded by the next pending checkpoint or the final completion checkpoint, while shadowContainers/spotted mappings remain durable in between.
+//
+// Coexistence invariant: background import runs after open windows are bound to independent fresh sessions. Window and workspace storage updates are applied only to entries that still hold a raw legacy value captured before import (compare-and-set through SessionService's serialized storage queue), so concurrent window bindings and workspace edits are never clobbered or reverted.
+
+import { normalizeLegacyMigrationStatus } from './legacy-migration-status.js';
 
 const STORAGE_KEYS = ['windowToSession', 'workspaceHistory', 'favoriteWorkspaces', 'lastKnownWorkspace', 'legacyMigration.v1'];
 const CHECKPOINT_KEY = 'legacyMigration.v1';
+// Pending import pointer lives in its own constant-size key so per-folder checkpoint updates do not rewrite growing
+// completed/sessionMap collections. The aggregate legacyMigration.v1 checkpoint is written on completion or failure.
+const PENDING_CHECKPOINT_KEY = 'legacyMigration.v1.pendingImport';
 const LOG_PREFIX = '[InfiniTabs] Legacy migration:';
+const MISSING_BOOKMARK_PATTERN = /can't find bookmark|bookmark.*not found|bookmark.*does not exist|invalid bookmark/i;
 
 const cloneValue = value => (value === undefined ? undefined : structuredClone(value));
 
 const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+function isMissingBookmarkError(error) {
+    const messages = [error?.message, error?.cause?.message].filter(message => typeof message === 'string');
+    return messages.some(message => MISSING_BOOKMARK_PATTERN.test(message));
+}
+
+function defaultCreateUuid() {
+    if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+    throw new Error('Legacy migration requires an injected createUuid function when crypto.randomUUID is unavailable');
+}
+
+function normalizePendingImport(raw) {
+    if (!isPlainObject(raw)) return null;
+    const rawFolder = raw.legacyFolderId ?? raw.folderKey ?? raw.bookmarkFolderId;
+    const rawBookmarkFolder = raw.bookmarkFolderId ?? raw.folderKey ?? raw.legacyFolderId;
+    const sessionId = raw.sessionId;
+    if (rawFolder === null || rawFolder === undefined || rawBookmarkFolder === null || rawBookmarkFolder === undefined) return null;
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return null;
+    return {
+        legacyFolderId: String(rawFolder),
+        bookmarkFolderId: String(rawBookmarkFolder),
+        sessionId,
+        startedAt: Number.isFinite(Number(raw.startedAt)) ? Number(raw.startedAt) : 0
+    };
+}
 
 /** Normalizes a persisted checkpoint defensively so corrupt/partial storage never crashes startup. */
 function normalizeCheckpoint(raw) {
@@ -30,7 +65,13 @@ function normalizeCheckpoint(raw) {
         seen.add(key);
         completedLegacyFolderIds.push(key);
     }
-    return { completedLegacyFolderIds, done: source.done === true, sessionMap, bookmarkRootScanDone: source.bookmarkRootScanDone === true };
+    return {
+        completedLegacyFolderIds,
+        done: source.done === true,
+        sessionMap,
+        bookmarkRootScanDone: source.bookmarkRootScanDone === true,
+        pendingImport: normalizePendingImport(source.pendingImport)
+    };
 }
 
 /** Normalizes a persisted windowToSession map without reinterpreting legacy values. */
@@ -86,10 +127,10 @@ function collectSnapshotSessionReferences(snapshot, target) {
             if (!isPlainObject(entry)) continue;
             const value = entry.sessionId;
             if (value === null || value === undefined || value === '') continue;
-            target.push(value);
+            target(value);
         }
     }
-    if (snapshot.sessionId !== null && snapshot.sessionId !== undefined && snapshot.sessionId !== '') target.push(snapshot.sessionId);
+    if (snapshot.sessionId !== null && snapshot.sessionId !== undefined && snapshot.sessionId !== '') target(snapshot.sessionId);
 }
 
 /** Iterates stored workspace snapshot records across array or map collection shapes, keeping the original shape on write-back. */
@@ -115,7 +156,13 @@ export class LegacyMigrator {
         mru = null,
         sessionService = null,
         logger = console,
-        rootFolderTitle = 'InfiniTabs Sessions'
+        rootFolderTitle = 'InfiniTabs Sessions',
+        onProgress = null,
+        createUuid = null,
+        yieldToEventLoop = null,
+        shouldContinue = null,
+        operationDelayMs = 0,
+        clock = () => Date.now()
     } = {}) {
         if (!repository || typeof repository.getSession !== 'function' || typeof repository.listSessions !== 'function') {
             throw new TypeError('runLegacyMigration requires a LogicalRepository-compatible repository');
@@ -131,6 +178,14 @@ export class LegacyMigrator {
         this.sessionService = sessionService ?? null;
         this.logger = logger ?? console;
         this.rootFolderTitle = typeof rootFolderTitle === 'string' && rootFolderTitle.length > 0 ? rootFolderTitle : 'InfiniTabs Sessions';
+        this.onProgress = typeof onProgress === 'function' ? onProgress : null;
+        this.createUuid = typeof createUuid === 'function' ? createUuid : defaultCreateUuid;
+        this.yieldToEventLoop = typeof yieldToEventLoop === 'function'
+            ? yieldToEventLoop
+            : () => new Promise(resolve => setTimeout(resolve, 0));
+        this.shouldContinue = typeof shouldContinue === 'function' ? shouldContinue : null;
+        this.operationDelayMs = Number.isFinite(operationDelayMs) && operationDelayMs > 0 ? operationDelayMs : 0;
+        this.clock = typeof clock === 'function' ? clock : () => Date.now();
 
         this.sessionMap = {};
         this.completedLegacyFolderIds = new Set();
@@ -142,6 +197,7 @@ export class LegacyMigrator {
         this.containersById = new Map();
         this.rootBookmarkIdCache = undefined;
         this.rootCandidates = [];
+        this.folderTitleByBookmarkId = new Map();
         this.rootFolderIdByFolder = new Map();
         this.bookmarkCatalogFolderIds = [];
         this.primaryRootBookmarkId = null;
@@ -150,6 +206,15 @@ export class LegacyMigrator {
         this.resolvedSessions = new Map();
         this.staleLegacyKeys = new Set();
         this.unresolvedLegacyKeys = new Set();
+        this.pendingImport = null;
+        this.recoveredPendingSessionIds = new Map();
+        this.shadowIndex = null;
+        this.capturedLegacyRefs = new Map();
+        this.originalWindowEntries = [];
+        this.legacyKeysInOrder = [];
+        this.prepared = null;
+        this.progressStatus = normalizeLegacyMigrationStatus({ phase: 'idle' });
+        this.storageWriteTail = Promise.resolve();
     }
 
     addWarning(message) {
@@ -158,6 +223,43 @@ export class LegacyMigrator {
         this.warnings.push(message);
         // Keep the diagnostic visible in startup logs without spamming duplicate entries.
         try { this.logger?.warn?.(`${LOG_PREFIX} ${message}`); } catch { /* logger failures never break migration */ }
+    }
+
+    #emitProgress(status) {
+        const normalized = normalizeLegacyMigrationStatus(status);
+        this.progressStatus = normalized;
+        if (!this.onProgress) return;
+        try {
+            this.onProgress({ ...normalized });
+        } catch (error) {
+            try { this.logger?.warn?.(`${LOG_PREFIX} progress listener failed`, error); } catch { /* ignore */ }
+        }
+    }
+
+    async #pauseOperation() {
+        // Explicit test-only deterministic delay (disabled by default) so browser verification can observe phases.
+        if (this.operationDelayMs > 0) {
+            await new Promise(resolve => setTimeout(resolve, this.operationDelayMs));
+        }
+    }
+
+    async #yield() {
+        try {
+            await this.yieldToEventLoop();
+        } catch (error) {
+            try { this.logger?.warn?.(`${LOG_PREFIX} yield failed`, error); } catch { /* ignore */ }
+        }
+    }
+
+    async #cancelled() {
+        if (!this.shouldContinue) return false;
+        try {
+            const allowed = await this.shouldContinue();
+            return allowed === false;
+        } catch (error) {
+            try { this.logger?.warn?.(`${LOG_PREFIX} continuation check failed`, error); } catch { /* ignore */ }
+            return true;
+        }
     }
 
     async isExistingSession(sessionId) {
@@ -183,6 +285,7 @@ export class LegacyMigrator {
     async loadShadowContainerIndex() {
         this.containersByBookmark = new Map();
         this.containersById = new Map();
+        this.shadowIndex = null;
         const store = this.repository?.store;
         if (!store || typeof store.readAll !== 'function') return;
         let rows;
@@ -206,16 +309,45 @@ export class LegacyMigrator {
         }
     }
 
+    #syncShadowContainerMapsFromIndex() {
+        this.containersByBookmark = new Map();
+        this.containersById = new Map();
+        if (!this.shadowIndex) return;
+        for (const [containerId, row] of this.shadowIndex.containersByContainerId.entries()) {
+            this.containersById.set(String(containerId), row);
+        }
+        for (const [bookmarkKey, rows] of this.shadowIndex.containersByBookmark.entries()) {
+            this.containersByBookmark.set(String(bookmarkKey), Array.isArray(rows) ? [...rows] : []);
+        }
+    }
+
+    async #ensureShadowIndex() {
+        if (this.shadowIndex) return this.shadowIndex;
+        if (this.importer && typeof this.importer.createShadowIndex === 'function' && typeof this.importer.ensureShadowIndex === 'function') {
+            try {
+                this.shadowIndex = await this.importer.ensureShadowIndex(this.importer.createShadowIndex());
+                this.#syncShadowContainerMapsFromIndex();
+                return this.shadowIndex;
+            } catch (error) {
+                this.logger?.warn?.(`${LOG_PREFIX} Unable to read shadow mapping index; existing imports may be re-created`, error);
+                this.shadowIndex = null;
+            }
+        }
+        await this.loadShadowContainerIndex();
+        return null;
+    }
+
     /**
      * Finds an existing UUID session already bound to a legacy bookmark folder through shadowContainers.
      * Verified shadowContainers row shape: `{ containerId, bookmarkContainerId, baseOrderHash, status, updatedAt }` where a session root row has `containerId === sessionId` and group rows use the group logicalId as containerId. Reuse requires the owning session to exist AND its root container row to map the same bookmark folder.
      */
     async resolveShadowContainerSession(legacyKey) {
-        const candidates = this.containersByBookmark.get(legacyKey) ?? [];
+        const key = String(legacyKey);
+        const candidates = this.containersByBookmark.get(key) ?? [];
         for (const row of candidates) {
             // Both 'ok' and 'missing-folder' rows still prove the bookmark folder was imported into this session; a missing bookmark folder must not discard the existing UUID session binding.
             if (!isPlainObject(row)) continue;
-            if (String(row.bookmarkContainerId) !== legacyKey) continue;
+            if (String(row.bookmarkContainerId) !== key) continue;
             const containerId = row.containerId;
             if (typeof containerId !== 'string' || containerId.length === 0) continue;
             let ownerSessionId = null;
@@ -228,9 +360,9 @@ export class LegacyMigrator {
                 if (node && typeof node.sessionId === 'string' && await this.isExistingSession(node.sessionId)) ownerSessionId = node.sessionId;
             }
             if (!ownerSessionId) continue;
-            const rootRow = this.containersById.get(ownerSessionId);
+            const rootRow = this.containersById.get(String(ownerSessionId));
             if (!rootRow) continue;
-            if (String(rootRow.bookmarkContainerId) !== legacyKey) continue;
+            if (String(rootRow.bookmarkContainerId) !== key) continue;
             return ownerSessionId;
         }
         return null;
@@ -243,8 +375,32 @@ export class LegacyMigrator {
             sessionMap: { ...this.sessionMap },
             bookmarkRootScanDone: Boolean(this.bookmarkRootScanDone)
         };
-        await this.chrome.storage.local.set({ [CHECKPOINT_KEY]: checkpoint });
+        const storage = this.chrome.storage.local;
+        const payload = { [CHECKPOINT_KEY]: checkpoint };
+        // Clear the small pending pointer in the same committed storage operation where possible; fake storage
+        // implementations without remove() receive an explicit null marker.
+        if (typeof storage.remove === 'function') {
+            await storage.set(payload);
+            await storage.remove(PENDING_CHECKPOINT_KEY);
+        } else {
+            payload[PENDING_CHECKPOINT_KEY] = null;
+            await storage.set(payload);
+        }
         return checkpoint;
+    }
+
+    /** Persists only the compact pendingImport pointer before a folder's first domain write (constant size per folder). */
+    async persistPendingImport() {
+        const storage = this.chrome.storage.local;
+        if (this.pendingImport) {
+            await storage.set({ [PENDING_CHECKPOINT_KEY]: { ...this.pendingImport } });
+            return;
+        }
+        if (typeof storage.remove === 'function') {
+            await storage.remove(PENDING_CHECKPOINT_KEY);
+        } else {
+            await storage.set({ [PENDING_CHECKPOINT_KEY]: null });
+        }
     }
 
     /**
@@ -256,6 +412,7 @@ export class LegacyMigrator {
     async discoverBookmarkRootCatalog() {
         if (this.bookmarkRootsLoaded) return;
         this.rootCandidates = [];
+        this.folderTitleByBookmarkId = new Map();
         this.rootFolderIdByFolder = new Map();
         this.bookmarkCatalogFolderIds = [];
         this.primaryRootBookmarkId = null;
@@ -287,6 +444,7 @@ export class LegacyMigrator {
                     seenFolders.add(folder.id);
                     ordered.push(folder.id);
                     this.rootFolderIdByFolder.set(folder.id, root.id);
+                    this.folderTitleByBookmarkId.set(folder.id, typeof folder.title === 'string' ? folder.title : '');
                 }
             }
             this.bookmarkCatalogFolderIds = ordered;
@@ -301,167 +459,409 @@ export class LegacyMigrator {
     }
 
     /**
-     * Removes logical sessions created by a failed importer call (including partially committed nodes and partial shadow mappings) so retrying the same legacy folder never creates duplicates.
-     * During startup the migration gate runs before hot-path session operations, so every session ID absent from the pre-import snapshot is attributable to the failed import.
+     * Removes logical rows created by a failed/interrupted import for the explicit pending-import session id only.
+     * During background coexistence other live window sessions may be created since migration started; this cleanup
+     * never enumerates or deletes sessions by snapshot diff, so those live sessions are always preserved.
      */
-    async cleanupFailedImportSessions(beforeSessionIds, legacyKey) {
-        let afterSessions = [];
-        try {
-            afterSessions = await this.repository.listSessions();
-        } catch (error) {
-            this.logger?.warn?.(`${LOG_PREFIX} Unable to inspect sessions after failed import of legacy folder ${legacyKey}`, error);
+    async cleanupFailedImportSessions(options = {}) {
+        const { sessionId = null, legacyFolderId = null, bookmarkFolderId = null } = isPlainObject(options) ? options : {};
+        if (typeof sessionId !== 'string' || sessionId.length === 0) {
+            this.logger?.warn?.(`${LOG_PREFIX} Refusing bulk cleanup without an explicit pending session id (folder ${String(legacyFolderId ?? bookmarkFolderId)})`);
             return;
         }
-        const created = (Array.isArray(afterSessions) ? afterSessions : [])
-            .filter(session => session && typeof session.sessionId === 'string' && !beforeSessionIds.has(session.sessionId));
-        const store = this.repository.store;
-        for (const session of created) {
-            const sessionId = session.sessionId;
-            let nodes = [];
-            try {
-                if (store && typeof store.getAllByIndex === 'function') {
-                    nodes = await store.getAllByIndex('nodes', 'bySessionId', sessionId);
-                } else if (store && typeof store.readAll === 'function') {
-                    nodes = (await store.readAll('nodes')).filter(node => node && node.sessionId === sessionId);
-                }
-            } catch { nodes = []; }
-            const logicalIds = new Set([sessionId, ...(Array.isArray(nodes) ? nodes.map(node => node?.logicalId).filter(Boolean) : [])]);
-            if (store && typeof store.runTransaction === 'function') {
-                const partialBookmarkIds = new Set();
-                if (typeof store.getByIndex === 'function') {
-                    for (const logicalId of logicalIds) {
-                        try {
-                            const link = await store.getByIndex('shadowLinks', 'byLogicalId', logicalId);
-                            if (link && link.bookmarkId !== undefined && link.bookmarkId !== null) partialBookmarkIds.add(link.bookmarkId);
-                        } catch { /* missing link index entry is expected for a partial session */ }
-                    }
-                }
-                try {
-                    await store.runTransaction(['shadowLinks', 'shadowContainers'], 'readwrite', tx => {
-                        for (const bookmarkId of partialBookmarkIds) tx.delete('shadowLinks', bookmarkId);
-                        for (const containerId of logicalIds) tx.delete('shadowContainers', containerId);
-                    });
-                } catch (error) {
-                    this.logger?.warn?.(`${LOG_PREFIX} Unable to clean partial shadow mappings for session ${sessionId}`, error);
-                }
+        const folderId = bookmarkFolderId ?? legacyFolderId ?? null;
+        try {
+            if (typeof this.repository.cleanupPendingImportSession === 'function') {
+                await this.repository.cleanupPendingImportSession(sessionId, { bookmarkFolderId: folderId });
+            } else {
+                // Fallback for injected repository doubles: delete the exact session id only, never other sessions.
+                const existing = await this.repository.getSession(sessionId).catch(() => null);
+                if (existing && typeof this.repository.deleteSession === 'function') await this.repository.deleteSession(sessionId);
             }
-            try {
-                // deleteSession removes the session record, its nodes and its liveLinks through the repository's bounded write sets.
-                await this.repository.deleteSession(sessionId);
-                if (store && typeof store.runTransaction === 'function') {
-                    // Failed imports may leave unmapped outbox rows or tombstones; clear rows scoped to the failed session's logical IDs only.
-                    await store.runTransaction(['exportOutbox'], 'readwrite', tx => {
-                        for (const logicalId of logicalIds) tx.delete('exportOutbox', logicalId);
-                    });
-                }
-            } catch (error) {
-                this.logger?.warn?.(`${LOG_PREFIX} Unable to clean partial session ${sessionId} after failed import`, error);
-            }
-            this.sessionExistsCache.delete(sessionId);
+        } catch (error) {
+            this.logger?.warn?.(`${LOG_PREFIX} Unable to clean partial session ${sessionId} after failed import`, error);
         }
+        this.sessionExistsCache.delete(sessionId);
+    }
+
+    /**
+     * Recovers any persisted pendingImport before work starts. A complete pending import (visible session row plus
+     * matching root shadowContainers row) is promoted to completed without re-importing; an incomplete pending import
+     * is cleaned for its explicit session id only and its exact session id is re-driven when that folder imports.
+     */
+    async #recoverPendingImport() {
+        if (!this.pendingImport) return;
+        const pending = { ...this.pendingImport };
+        const existingSession = await this.repository.getSession(pending.sessionId).catch(error => {
+            if (error instanceof TypeError) return null;
+            throw error;
+        });
+        const rootContainer = (this.containersByBookmark.get(String(pending.bookmarkFolderId)) ?? [])
+            .find(row => String(row.containerId) === String(pending.sessionId));
+        let completeShadowMappings = false;
+        if (existingSession && rootContainer && this.shadowIndex) {
+            let pendingNodes = null;
+            const store = this.repository.store;
+            if (store && typeof store.getAllByIndex === 'function') {
+                try { pendingNodes = await store.getAllByIndex('nodes', 'bySessionId', pending.sessionId); } catch { pendingNodes = null; }
+            }
+            if (Array.isArray(pendingNodes)) {
+                const linkedLogicalIds = new Set();
+                for (const link of this.shadowIndex.linksByBookmark.values()) {
+                    if (link && typeof link.logicalId === 'string' && link.logicalId.length > 0) linkedLogicalIds.add(link.logicalId);
+                }
+                const mappedContainerIds = new Set([...this.shadowIndex.containersByContainerId.keys()].map(String));
+                completeShadowMappings = pendingNodes.every(node => {
+                    if (!node || typeof node.logicalId !== 'string') return false;
+                    if (!linkedLogicalIds.has(node.logicalId)) return false;
+                    if (node.kind === 'group' && !mappedContainerIds.has(String(node.logicalId))) return false;
+                    return true;
+                });
+            }
+        }
+        if (existingSession && rootContainer && completeShadowMappings) {
+            this.sessionMap[pending.legacyFolderId] = pending.sessionId;
+            this.completedLegacyFolderIds.add(pending.legacyFolderId);
+            this.sessionExistsCache.set(pending.sessionId, true);
+            this.pendingImport = null;
+            return;
+        }
+        await this.cleanupFailedImportSessions({
+            sessionId: pending.sessionId,
+            legacyFolderId: pending.legacyFolderId,
+            bookmarkFolderId: pending.bookmarkFolderId
+        });
+        delete this.sessionMap[pending.legacyFolderId];
+        this.completedLegacyFolderIds.delete(pending.legacyFolderId);
+        this.recoveredPendingSessionIds.set(pending.legacyFolderId, pending.sessionId);
+        this.pendingImport = null;
+        // Reload the shadow index after cleanup so stale partial mappings are not mistaken for existing bindings.
+        this.shadowIndex = null;
+        await this.#ensureShadowIndex();
     }
 
     /**
      * Resolves one legacy bookmark folder ID to an existing or freshly imported UUID session:
      * 1. persisted checkpoint mapping (validated against repository.getSession),
      * 2. existing shadowContainers mapping (validated root container/session), or
-     * 3. read-only import through BookmarkImporter.importInitialFromBookmarks with forceNewSession:true.
+     * 3. read-only import through BookmarkImporter.importInitialFromBookmarks with forceNewSession:true and the
+     *    checkpointed pending session id.
      */
     async resolveLegacyFolder(legacyKey) {
-        if (Object.prototype.hasOwnProperty.call(this.sessionMap, legacyKey)) {
-            const mapped = this.sessionMap[legacyKey];
+        const key = String(legacyKey);
+        if (Object.prototype.hasOwnProperty.call(this.sessionMap, key)) {
+            const mapped = this.sessionMap[key];
             if (typeof mapped === 'string' && await this.isExistingSession(mapped)) {
-                this.completedLegacyFolderIds.add(legacyKey);
+                this.completedLegacyFolderIds.add(key);
                 return { sessionId: mapped, outcome: 'reused' };
             }
             // A stale checkpoint entry must never point window/workspace storage at a missing session.
-            delete this.sessionMap[legacyKey];
+            delete this.sessionMap[key];
         }
 
-        const containerSessionId = await this.resolveShadowContainerSession(legacyKey);
+        const containerSessionId = await this.resolveShadowContainerSession(key);
         if (containerSessionId) {
-            this.sessionMap[legacyKey] = containerSessionId;
-            this.completedLegacyFolderIds.add(legacyKey);
-            await this.persistCheckpoint(false);
+            this.sessionMap[key] = containerSessionId;
+            this.completedLegacyFolderIds.add(key);
             return { sessionId: containerSessionId, outcome: 'reused' };
         }
 
         if (!this.importer || typeof this.importer.importInitialFromBookmarks !== 'function') {
-            this.addWarning(`Legacy bookmark folder ${legacyKey} needs import but no bookmark importer is available; the reference is left unchanged for a later retry.`);
+            this.addWarning(`Legacy bookmark folder ${key} needs import but no bookmark importer is available; the reference is left unchanged for a later retry.`);
             return { sessionId: null, unresolved: true };
         }
 
         await this.discoverBookmarkRootCatalog();
-        const rootBookmarkId = this.rootFolderIdByFolder.get(legacyKey) ?? await this.resolveRootBookmarkId();
+        const rootBookmarkId = this.rootFolderIdByFolder.get(key) ?? await this.resolveRootBookmarkId();
         if (!rootBookmarkId) {
-            this.addWarning(`Legacy bookmark folder ${legacyKey} could not be migrated because bookmark root "${this.rootFolderTitle}" was not found; stale references were removed.`);
+            this.addWarning(`Legacy bookmark folder ${key} could not be migrated because bookmark root "${this.rootFolderTitle}" was not found; stale references were removed.`);
             return { sessionId: null, stale: true };
         }
 
-        const beforeSessionIds = new Set((await this.repository.listSessions()).map(session => session.sessionId));
+        // Read this session folder subtree once (if the importer exposes the batched-read seam); missing folders are stale.
+        let sessionFolderSubtrees = null;
+        if (typeof this.importer.readSessionFolderSubtree === 'function') {
+            let subtree;
+            try {
+                subtree = await this.importer.readSessionFolderSubtree(key);
+            } catch (error) {
+                if (isMissingBookmarkError(error)) {
+                    this.addWarning(`Legacy bookmark folder ${key} was not found under bookmark root "${this.rootFolderTitle}"; stale references were removed.`);
+                    return { sessionId: null, stale: true };
+                }
+                throw error;
+            }
+            sessionFolderSubtrees = { [key]: subtree };
+        }
+
+        // Persist the exact pending session id BEFORE any domain write so crash/retry can reuse or clean only this session.
+        const pendingSessionId = this.recoveredPendingSessionIds.get(key) ?? this.createUuid();
+        this.recoveredPendingSessionIds.delete(key);
+        this.pendingImport = {
+            legacyFolderId: key,
+            bookmarkFolderId: key,
+            sessionId: pendingSessionId,
+            startedAt: this.clock()
+        };
+        await this.persistPendingImport();
+
         let mappings;
         try {
             // forceNewSession + allowTakeover:false is safe because we already checked shadowContainers above; if a race binds the folder, the coded error path below reuses the binding instead of taking over.
             mappings = await this.importer.importInitialFromBookmarks({
                 rootBookmarkId,
-                sessionFolderIds: [legacyKey],
+                sessionFolderIds: [key],
                 forceNewSession: true,
-                allowTakeover: false
+                allowTakeover: false,
+                sessionId: pendingSessionId,
+                ...(sessionFolderSubtrees ? { sessionFolderSubtrees } : {}),
+                ...(this.shadowIndex ? { shadowIndex: this.shadowIndex } : {})
             });
         } catch (error) {
             if (error && error.code === 'BOOKMARK_FOLDER_ALREADY_BOUND') {
                 // Re-scan once in case another component bound the folder between our index scan and the import call; never silently take over.
-                await this.loadShadowContainerIndex();
-                const racedSessionId = await this.resolveShadowContainerSession(legacyKey);
+                this.shadowIndex = null;
+                await this.#ensureShadowIndex();
+                const racedSessionId = await this.resolveShadowContainerSession(key);
                 if (racedSessionId) {
-                    this.sessionMap[legacyKey] = racedSessionId;
-                    this.completedLegacyFolderIds.add(legacyKey);
-                    await this.persistCheckpoint(false);
+                    await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+                    this.pendingImport = null;
+                    this.sessionMap[key] = racedSessionId;
+                    this.completedLegacyFolderIds.add(key);
                     return { sessionId: racedSessionId, outcome: 'reused' };
                 }
             }
-            // Clean partial rows/session created by this failed import before rethrowing: earlier checkpoints stay durable and a retry starts clean.
-            await this.cleanupFailedImportSessions(beforeSessionIds, legacyKey);
-            await this.persistCheckpoint(false);
+            // Clean only this explicit pending session; the caller persists completed progress before propagating the error.
+            await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+            this.pendingImport = null;
+            await this.persistPendingImport();
             throw error;
         }
 
-        const newSessionId = extractImportedSessionId(mappings, legacyKey);
+        const newSessionId = extractImportedSessionId(mappings, key);
         if (!newSessionId) {
             // The importer only imports folders found under the root; an empty selection means the legacy bookmark folder no longer exists.
-            this.addWarning(`Legacy bookmark folder ${legacyKey} was not found under bookmark root "${this.rootFolderTitle}"; stale references were removed.`);
+            await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+            this.pendingImport = null;
+            await this.persistPendingImport();
+            this.addWarning(`Legacy bookmark folder ${key} was not found under bookmark root "${this.rootFolderTitle}"; stale references were removed.`);
             return { sessionId: null, stale: true };
+        }
+        if (newSessionId !== pendingSessionId) {
+            await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+            this.pendingImport = null;
+            await this.persistPendingImport();
+            throw new Error(`Importer returned session ${newSessionId} instead of checkpointed pending session ${pendingSessionId}`);
         }
 
         if (!(await this.repository.getSession(newSessionId))) {
             // Defensive: importer reported a session that is not readable. Treat as unresolved rather than writing a dangling UUID.
-            this.addWarning(`Imported session ${newSessionId} for legacy bookmark folder ${legacyKey} was not readable; reference left unchanged.`);
+            await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+            this.pendingImport = null;
+            await this.persistPendingImport();
+            this.addWarning(`Imported session ${newSessionId} for legacy bookmark folder ${key} was not readable; reference left unchanged.`);
             return { sessionId: null, unresolved: true };
         }
         this.sessionExistsCache.set(newSessionId, true);
-        this.sessionMap[legacyKey] = newSessionId;
-        this.completedLegacyFolderIds.add(legacyKey);
-        // Checkpoint immediately after each committed session so interruption halfway through session K reuses sessions 1..K-1.
-        await this.persistCheckpoint(false);
+        this.sessionMap[key] = newSessionId;
+        this.completedLegacyFolderIds.add(key);
+        this.pendingImport = null;
+        if (this.shadowIndex) this.#syncShadowContainerMapsFromIndex();
         return { sessionId: newSessionId, outcome: 'imported' };
     }
 
-    /** Migrates one workspace snapshot in place-safe clone form; returns the cloned/migrated snapshot and whether any session reference changed. */
-    async migrateWorkspaceSnapshot(snapshot, contextLabel) {
+    /**
+     * Legacy migration is split into prepare/execute so the background runtime can perform bounded local checks during
+     * core startup (zero bookmark calls) and run bookmark discovery/import in the background after live windows bind.
+     */
+    async prepare() {
+        if (this.prepared) return this.prepared;
+        const storage = this.chrome.storage.local;
+        const stored = (await storage.get([...STORAGE_KEYS, PENDING_CHECKPOINT_KEY])) ?? {};
+        this.storedSnapshot = stored;
+        const checkpoint = normalizeCheckpoint(stored[CHECKPOINT_KEY]);
+        // Prefer the constant-size pending pointer; older checkpoints that embedded pendingImport remain readable.
+        const pendingImport = normalizePendingImport(stored[PENDING_CHECKPOINT_KEY] ?? stored[CHECKPOINT_KEY]?.pendingImport);
+        const windowMap = normalizeWindowMap(stored.windowToSession);
+        const originalWindowEntries = Object.entries(windowMap);
+
+        // Collect every raw reference in encounter order while also remembering the exact raw values captured before import.
+        const rawReferences = [];
+        const capturedLegacyRefs = new Map();
+        const captureReference = rawValue => {
+            if (rawValue === null || rawValue === undefined || rawValue === '') return;
+            rawReferences.push(rawValue);
+            const key = String(rawValue);
+            let values = capturedLegacyRefs.get(key);
+            if (!values) {
+                values = new Set();
+                capturedLegacyRefs.set(key, values);
+            }
+            values.add(rawValue);
+        };
+        for (const [, value] of originalWindowEntries) captureReference(value);
+        for (const field of ['workspaceHistory', 'favoriteWorkspaces']) {
+            forEachWorkspaceSnapshot(stored[field], snapshot => collectSnapshotSessionReferences(snapshot, captureReference));
+        }
+        collectSnapshotSessionReferences(stored.lastKnownWorkspace, captureReference);
+        this.capturedLegacyRefs = capturedLegacyRefs;
+
+        const legacyKeysInOrder = [];
+        const seenLegacyKeys = new Set();
+        for (const rawValue of rawReferences) {
+            if (await this.isValidSessionReference(rawValue)) continue;
+            const key = String(rawValue);
+            if (seenLegacyKeys.has(key)) continue;
+            seenLegacyKeys.add(key);
+            legacyKeysInOrder.push(key);
+        }
+        this.legacyKeysInOrder = legacyKeysInOrder;
+        this.originalWindowEntries = originalWindowEntries;
+        this.originalWindowMap = windowMap;
+        this.sessionMap = { ...checkpoint.sessionMap };
+        this.completedLegacyFolderIds = new Set(checkpoint.completedLegacyFolderIds);
+        this.bookmarkRootScanDone = checkpoint.bookmarkRootScanDone;
+        this.pendingImport = pendingImport ? { ...pendingImport } : null;
+        if (this.pendingImport) {
+            if (!seenLegacyKeys.has(this.pendingImport.legacyFolderId)) {
+                legacyKeysInOrder.push(this.pendingImport.legacyFolderId);
+                seenLegacyKeys.add(this.pendingImport.legacyFolderId);
+            }
+        }
+        const checkpointExists = stored[CHECKPOINT_KEY] !== undefined;
+        const needsRecoveryRootScan = checkpointExists && !checkpoint.bookmarkRootScanDone;
+        const shouldRun = legacyKeysInOrder.length > 0 || needsRecoveryRootScan || Boolean(this.pendingImport);
+
+        // Fast paths: fresh profiles or fully completed migrations return ran:false without touching bookmarks or the importer.
+        if (!shouldRun) {
+            if (checkpoint.done && checkpoint.bookmarkRootScanDone) {
+                this.prepared = {
+                    shouldRun: false,
+                    result: { ran: false, migratedBindings: 0, migratedSessions: 0, migratedWorkspaces: 0, migratedMruVisits: 0, warnings: [] }
+                };
+                return this.prepared;
+            }
+            // Fresh install or already-UUID storage with nothing to convert. Persist completion only when a checkpoint existed or session bindings existed, avoiding a needless storage write for brand-new profiles.
+            const hadMigrationState = checkpointExists || originalWindowEntries.length > 0
+                || stored.workspaceHistory !== undefined || stored.favoriteWorkspaces !== undefined || stored.lastKnownWorkspace !== undefined;
+            if (hadMigrationState && !checkpoint.done) {
+                // New-version profiles may already use UUID bindings with no legacy checkpoint; mark root scan complete without reading bookmarks because there was no legacy bookmark evidence to scan.
+                this.bookmarkRootScanDone = true;
+                await this.persistCheckpoint(true);
+            }
+            this.prepared = {
+                shouldRun: false,
+                result: { ran: false, migratedBindings: 0, migratedSessions: 0, migratedWorkspaces: 0, migratedMruVisits: 0, warnings: [] }
+            };
+            return this.prepared;
+        }
+        this.prepared = { shouldRun: true };
+        return this.prepared;
+    }
+
+    /**
+     * Applies legacy references to a cloned storage draft. Every decision is guarded by the exact raw legacy value
+     * captured during prepare(): concurrently rebound windows or edited/added workspace snapshots are preserved, and
+     * only untouched legacy references (or legacy references still present in concurrently created snapshots) migrate.
+     */
+    async #applyGuardedDraft(draft) {
+        const decisionFor = rawValue => {
+            if (rawValue === null || rawValue === undefined || rawValue === '') return null;
+            const key = String(rawValue);
+            const capturedValues = this.capturedLegacyRefs.get(key);
+            if (!capturedValues || !capturedValues.has(rawValue)) return null;
+            if (this.resolvedSessions.has(key)) return { action: 'replace', sessionId: this.resolvedSessions.get(key) };
+            if (this.staleLegacyKeys.has(key)) return { action: 'drop' };
+            if (this.unresolvedLegacyKeys.has(key)) return { action: 'keep' };
+            return null;
+        };
+        const changedKeys = [];
+        const appliedSessionBindings = [];
+        let migratedWorkspaces = 0;
+
+        const windowMap = isPlainObject(draft.windowToSession) ? draft.windowToSession : null;
+        if (windowMap) {
+            let windowChanged = false;
+            for (const [windowKey, rawValue] of this.originalWindowEntries) {
+                if (rawValue === null || rawValue === undefined || rawValue === '') continue;
+                // Never resurrect a key removed by a concurrent window close, and never overwrite a concurrent fresh UUID binding.
+                if (!Object.prototype.hasOwnProperty.call(windowMap, windowKey)) continue;
+                const currentValue = windowMap[windowKey];
+                if (!Object.is(currentValue, rawValue)) continue;
+                const decision = decisionFor(rawValue);
+                if (!decision) continue;
+                if (decision.action === 'replace') {
+                    if (currentValue !== decision.sessionId) {
+                        windowMap[windowKey] = decision.sessionId;
+                        windowChanged = true;
+                        appliedSessionBindings.push({ windowKey, sessionId: decision.sessionId });
+                    }
+                } else if (decision.action === 'drop') {
+                    delete windowMap[windowKey];
+                    windowChanged = true;
+                }
+            }
+            if (windowChanged) changedKeys.push('windowToSession');
+        }
+
+        for (const storageKey of ['workspaceHistory', 'favoriteWorkspaces', 'lastKnownWorkspace']) {
+            if (!Object.prototype.hasOwnProperty.call(draft, storageKey) || draft[storageKey] === undefined || draft[storageKey] === null) continue;
+            if (storageKey === 'lastKnownWorkspace') {
+                // lastKnownWorkspace is a single snapshot object, unlike the history/favorites collections.
+                const result = await this.#applyGuardedWorkspaceSnapshot(draft[storageKey], storageKey, decisionFor);
+                if (result.changed) {
+                    draft[storageKey] = result.snapshot;
+                    changedKeys.push(storageKey);
+                    migratedWorkspaces += 1;
+                }
+                continue;
+            }
+            const result = await this.#applyGuardedWorkspaceValue(draft[storageKey], storageKey, decisionFor);
+            if (result.changed) {
+                draft[storageKey] = result.value;
+                changedKeys.push(storageKey);
+                migratedWorkspaces += result.snapshotsChanged;
+            }
+        }
+        return { changedKeys, appliedSessionBindings, migratedWorkspaces };
+    }
+
+    async #applyGuardedWorkspaceValue(value, label, decisionFor) {
+        if (Array.isArray(value)) {
+            const result = [];
+            let changed = false;
+            let snapshotsChanged = 0;
+            for (let index = 0; index < value.length; index += 1) {
+                const migration = await this.#applyGuardedWorkspaceSnapshot(value[index], `${label}[${index}]`, decisionFor);
+                result.push(migration.changed ? migration.snapshot : value[index]);
+                if (migration.changed) {
+                    changed = true;
+                    snapshotsChanged += 1;
+                }
+            }
+            return { changed, value: result, snapshotsChanged };
+        }
+        if (isPlainObject(value)) {
+            const result = {};
+            let changed = false;
+            let snapshotsChanged = 0;
+            for (const [key, snapshot] of Object.entries(value)) {
+                const migration = await this.#applyGuardedWorkspaceSnapshot(snapshot, `${label}.${key}`, decisionFor);
+                result[key] = migration.changed ? migration.snapshot : snapshot;
+                if (migration.changed) {
+                    changed = true;
+                    snapshotsChanged += 1;
+                }
+            }
+            return { changed, value: result, snapshotsChanged };
+        }
+        return { changed: false, value, snapshotsChanged: 0 };
+    }
+
+    async #applyGuardedWorkspaceSnapshot(snapshot, contextLabel, decisionFor) {
         if (!isPlainObject(snapshot)) return { snapshot, changed: false };
         const migrated = cloneValue(snapshot);
         let changed = false;
-
-        const resolveReference = async rawValue => {
-            const rawKey = String(rawValue);
-            if (this.resolvedSessions.has(rawKey)) return { action: 'replace', sessionId: this.resolvedSessions.get(rawKey) };
-            if (this.staleLegacyKeys.has(rawKey)) return { action: 'drop' };
-            if (this.unresolvedLegacyKeys.has(rawKey)) return { action: 'keep' };
-            if (await this.isValidSessionReference(rawValue)) return { action: 'keep' };
-            // Defensive fallback: an unexpected reference not seen in the pre-scan stays unmodified rather than being dropped.
-            return { action: 'keep' };
-        };
-
         if (Array.isArray(migrated.sessions)) {
             const nextSessions = [];
             let dropped = 0;
@@ -475,18 +875,14 @@ export class LegacyMigrator {
                     nextSessions.push(entry);
                     continue;
                 }
-                if (await this.isValidSessionReference(rawValue)) {
-                    nextSessions.push(entry);
-                    continue;
-                }
-                const decision = await resolveReference(rawValue);
-                if (decision.action === 'replace') {
+                const decision = decisionFor(rawValue);
+                if (decision?.action === 'replace') {
                     if (entry.sessionId !== decision.sessionId) {
                         entry.sessionId = decision.sessionId;
                         changed = true;
                     }
                     nextSessions.push(entry);
-                } else if (decision.action === 'drop') {
+                } else if (decision?.action === 'drop') {
                     dropped += 1;
                     changed = true;
                 } else {
@@ -502,15 +898,16 @@ export class LegacyMigrator {
                 migrated.sessions = nextSessions;
             }
         }
-
         if (Object.prototype.hasOwnProperty.call(migrated, 'sessionId')) {
             const rawValue = migrated.sessionId;
-            if (rawValue !== null && rawValue !== undefined && rawValue !== '' && !(await this.isValidSessionReference(rawValue))) {
-                const decision = await resolveReference(rawValue);
-                if (decision.action === 'replace') {
-                    migrated.sessionId = decision.sessionId;
-                    changed = true;
-                } else if (decision.action === 'drop') {
+            if (rawValue !== null && rawValue !== undefined && rawValue !== '') {
+                const decision = decisionFor(rawValue);
+                if (decision?.action === 'replace') {
+                    if (migrated.sessionId !== decision.sessionId) {
+                        migrated.sessionId = decision.sessionId;
+                        changed = true;
+                    }
+                } else if (decision?.action === 'drop') {
                     delete migrated.sessionId;
                     changed = true;
                 }
@@ -519,88 +916,91 @@ export class LegacyMigrator {
         return { snapshot: migrated, changed };
     }
 
-    async migrateWorkspaceCollection(storageValue, label) {
-        if (Array.isArray(storageValue)) {
-            const result = [];
-            let changed = false;
-            let snapshotsChanged = 0;
-            for (let index = 0; index < storageValue.length; index += 1) {
-                const migration = await this.migrateWorkspaceSnapshot(storageValue[index], `${label}[${index}]`);
-                result.push(migration.snapshot);
-                if (migration.changed) {
-                    changed = true;
-                    snapshotsChanged += 1;
-                }
-            }
-            return { value: result, changed, snapshotsChanged };
-        }
-        if (isPlainObject(storageValue)) {
-            const result = {};
-            let changed = false;
-            let snapshotsChanged = 0;
-            for (const [key, snapshot] of Object.entries(storageValue)) {
-                const migration = await this.migrateWorkspaceSnapshot(snapshot, `${label}.${key}`);
-                result[key] = migration.snapshot;
-                if (migration.changed) {
-                    changed = true;
-                    snapshotsChanged += 1;
-                }
-            }
-            return { value: result, changed, snapshotsChanged };
-        }
-        return { value: storageValue, changed: false, snapshotsChanged: 0 };
+    async #withStorageExclusive(task) {
+        const run = this.storageWriteTail.then(task, task);
+        this.storageWriteTail = run.then(() => undefined, () => undefined);
+        return run;
     }
 
-    async run() {
-        const storage = this.chrome.storage.local;
-        const stored = (await storage.get([...STORAGE_KEYS])) ?? {};
-        const checkpoint = normalizeCheckpoint(stored[CHECKPOINT_KEY]);
-        const windowMap = normalizeWindowMap(stored.windowToSession);
-        const originalWindowEntries = Object.entries(windowMap);
-
-        // Build the shadowContainers index once (O(S)) before any resolution so per-folder reuse checks stay O(1) map lookups.
-        await this.loadShadowContainerIndex();
-
-        // Collect every raw session reference in encounter order without touching bookmarks.
-        const rawReferences = [];
-        for (const [, value] of originalWindowEntries) if (value !== null && value !== undefined && value !== '') rawReferences.push(value);
-        for (const field of ['workspaceHistory', 'favoriteWorkspaces']) {
-            forEachWorkspaceSnapshot(stored[field], snapshot => collectSnapshotSessionReferences(snapshot, rawReferences));
+    async #applyGuardedStorageUpdates() {
+        const mutator = draft => this.#applyGuardedDraft(draft);
+        let result;
+        if (this.sessionService && typeof this.sessionService.applyLegacyMigrationState === 'function') {
+            result = await this.sessionService.applyLegacyMigrationState(mutator);
+        } else {
+            const storage = this.chrome.storage.local;
+            result = await this.#withStorageExclusive(async () => {
+                const current = (await storage.get(['windowToSession', 'workspaceHistory', 'favoriteWorkspaces', 'lastKnownWorkspace'])) ?? {};
+                const draft = {
+                    windowToSession: normalizeWindowMap(current.windowToSession)
+                };
+                for (const key of ['workspaceHistory', 'favoriteWorkspaces', 'lastKnownWorkspace']) {
+                    if (current[key] !== undefined) draft[key] = cloneValue(current[key]);
+                }
+                const mutation = await mutator(draft);
+                const payload = {};
+                for (const key of mutation.changedKeys) {
+                    if (key === 'windowToSession') payload.windowToSession = { ...draft.windowToSession };
+                    else if (key === 'lastKnownWorkspace') payload.lastKnownWorkspace = cloneValue(draft.lastKnownWorkspace ?? null);
+                    else payload[key] = cloneValue(draft[key]);
+                }
+                if (Object.keys(payload).length > 0) await storage.set(payload);
+                return mutation;
+            });
         }
-        collectSnapshotSessionReferences(stored.lastKnownWorkspace, rawReferences);
-
-        const legacyKeysInOrder = [];
-        const seenLegacyKeys = new Set();
-        for (const rawValue of rawReferences) {
-            if (await this.isValidSessionReference(rawValue)) continue;
-            const key = String(rawValue);
-            if (seenLegacyKeys.has(key)) continue;
-            seenLegacyKeys.add(key);
-            legacyKeysInOrder.push(key);
-        }
-
-        this.sessionMap = { ...checkpoint.sessionMap };
-        this.completedLegacyFolderIds = new Set(checkpoint.completedLegacyFolderIds);
-        this.bookmarkRootScanDone = checkpoint.bookmarkRootScanDone;
-        const checkpointExists = stored[CHECKPOINT_KEY] !== undefined;
-        const needsRecoveryRootScan = checkpointExists && !checkpoint.bookmarkRootScanDone;
-        const shouldRun = legacyKeysInOrder.length > 0 || needsRecoveryRootScan;
-
-        // Fast paths: fresh profiles or fully completed migrations return ran:false without touching bookmarks or the importer.
-        if (!shouldRun) {
-            if (checkpoint.done && checkpoint.bookmarkRootScanDone) {
-                return { ran: false, migratedBindings: 0, migratedSessions: 0, migratedWorkspaces: 0, migratedMruVisits: 0, warnings: [] };
+        // Existing semantics: numeric bound window keys also update the imported session's durable lastBoundWindowId.
+        for (const binding of result?.appliedSessionBindings ?? []) {
+            const numericWindowId = Number(binding.windowKey);
+            if (!Number.isSafeInteger(numericWindowId) || String(numericWindowId) !== String(binding.windowKey)) continue;
+            try {
+                const receipt = await this.repository.updateSessionMeta(binding.sessionId, { lastBoundWindowId: numericWindowId });
+                if (receipt && typeof receipt === 'object' && receipt.materialized) await receipt.materialized;
+            } catch (error) {
+                this.addWarning(`Unable to record migrated binding for window ${binding.windowKey}: ${error?.message ?? error}`);
             }
-            // Fresh install or already-UUID storage with nothing to convert. Persist completion only when a checkpoint existed or session bindings existed, avoiding a needless storage write for brand-new profiles.
-            const hadMigrationState = checkpointExists || originalWindowEntries.length > 0
-                || stored.workspaceHistory !== undefined || stored.favoriteWorkspaces !== undefined || stored.lastKnownWorkspace !== undefined;
-            if (hadMigrationState && !checkpoint.done) {
-                // New-version profiles may already use UUID bindings with no legacy checkpoint; mark root scan complete without reading bookmarks because there was no legacy bookmark evidence to scan.
-                this.bookmarkRootScanDone = true;
-                await this.persistCheckpoint(true);
-            }
-            return { ran: false, migratedBindings: 0, migratedSessions: 0, migratedWorkspaces: 0, migratedMruVisits: 0, warnings: [] };
         }
+        return result;
+    }
+
+    /** Persists progress and cleans any in-flight pending session when shadow was disabled mid-run; no further bookmark calls occur. */
+    async #pauseExecution({ totalFolders, completedFolders, migratedSessions }) {
+        if (this.pendingImport) {
+            await this.cleanupFailedImportSessions(this.pendingImport);
+            this.pendingImport = null;
+        }
+        await this.persistCheckpoint(false);
+        void totalFolders;
+        void completedFolders;
+        this.#emitProgress({ phase: 'idle', totalFolders: 0, completedFolders: 0, currentFolderTitle: null, migratedSessions, error: null });
+        return {
+            ran: false,
+            paused: true,
+            migratedBindings: 0,
+            migratedSessions,
+            migratedWorkspaces: 0,
+            migratedMruVisits: 0,
+            warnings: [...this.warnings]
+        };
+    }
+
+    async execute() {
+        if (!this.prepared) {
+            const prepared = await this.prepare();
+            if (!prepared.shouldRun) return prepared.result;
+        } else if (!this.prepared.shouldRun) {
+            return this.prepared.result;
+        }
+
+        this.#emitProgress({ phase: 'checking', totalFolders: 0, completedFolders: 0, currentFolderTitle: null, migratedSessions: 0, error: null });
+        await this.#pauseOperation();
+        if (await this.#cancelled()) {
+            return this.#pauseExecution({ totalFolders: 0, completedFolders: 0, migratedSessions: 0 });
+        }
+        await this.#yield();
+
+        await this.#ensureShadowIndex();
+        await this.#recoverPendingImport();
+        await this.#yield();
 
         // Enumerate every saved session folder under all matching bookmark roots so folders never referenced by old
         // window/workspace storage are imported too (legacy session lists were the root's child folders).
@@ -609,130 +1009,114 @@ export class LegacyMigrator {
         }
         const orderedFolderKeys = [];
         const seenFolderKeys = new Set();
-        for (const key of [...legacyKeysInOrder, ...(this.bookmarkCatalogFolderIds ?? [])]) {
+        for (const key of [...this.legacyKeysInOrder, ...(this.bookmarkCatalogFolderIds ?? [])]) {
             if (seenFolderKeys.has(key)) continue;
             seenFolderKeys.add(key);
             orderedFolderKeys.push(key);
         }
+        const totalFolders = orderedFolderKeys.length;
+        let completedFolders = 0;
         let migratedSessions = 0;
-        for (const legacyKey of orderedFolderKeys) {
-            const resolution = await this.resolveLegacyFolder(legacyKey);
-            if (resolution.sessionId) {
-                this.resolvedSessions.set(legacyKey, resolution.sessionId);
-                migratedSessions += 1;
-            } else if (resolution.stale) {
-                this.staleLegacyKeys.add(legacyKey);
-            } else {
-                this.unresolvedLegacyKeys.add(legacyKey);
+        const firstTitle = orderedFolderKeys.length > 0 ? (this.folderTitleByBookmarkId.get(orderedFolderKeys[0]) ?? null) : null;
+        this.#emitProgress({ phase: 'importing', totalFolders, completedFolders: 0, currentFolderTitle: firstTitle, migratedSessions: 0, error: null });
+        await this.#pauseOperation();
+
+        try {
+            for (let index = 0; index < orderedFolderKeys.length; index += 1) {
+                if (await this.#cancelled()) {
+                    return this.#pauseExecution({ totalFolders, completedFolders, migratedSessions });
+                }
+                const legacyKey = orderedFolderKeys[index];
+                const resolution = await this.resolveLegacyFolder(legacyKey);
+                if (resolution.sessionId) {
+                    this.resolvedSessions.set(legacyKey, resolution.sessionId);
+                    migratedSessions += 1;
+                } else if (resolution.stale) {
+                    this.staleLegacyKeys.add(legacyKey);
+                } else {
+                    this.unresolvedLegacyKeys.add(legacyKey);
+                }
+                completedFolders += 1;
+                const nextTitle = orderedFolderKeys[index + 1]
+                    ? (this.folderTitleByBookmarkId.get(orderedFolderKeys[index + 1]) ?? null)
+                    : null;
+                this.#emitProgress({
+                    phase: 'importing',
+                    totalFolders,
+                    completedFolders,
+                    currentFolderTitle: nextTitle,
+                    migratedSessions,
+                    error: null
+                });
+                await this.#yield();
+                await this.#pauseOperation();
             }
+        } catch (error) {
+            // Scoped cleanup for any pending session not already handled inside resolveLegacyFolder, then persist completed progress.
+            if (this.pendingImport) {
+                const pending = this.pendingImport;
+                this.pendingImport = null;
+                await this.cleanupFailedImportSessions(pending);
+            }
+            try {
+                await this.persistCheckpoint(false);
+            } catch (persistError) {
+                this.logger?.warn?.(`${LOG_PREFIX} Unable to persist checkpoint after failure`, persistError);
+            }
+            throw error;
         }
 
-        // Apply windowToSession replacements/removals after resolution so interrupted resolution leaves storage bindings untouched until checkpointed.
-        const nextWindowMap = { ...windowMap };
-        const windowBindingChanges = [];
-        const staleRemovedWindowKeys = [];
-        let migratedBindings = 0;
-        for (const [windowKey, rawValue] of originalWindowEntries) {
-            if (rawValue === null || rawValue === undefined || rawValue === '') continue;
-            if (await this.isValidSessionReference(rawValue)) continue;
-            const legacyKey = String(rawValue);
-            if (this.resolvedSessions.has(legacyKey)) {
-                const sessionId = this.resolvedSessions.get(legacyKey);
-                if (nextWindowMap[windowKey] !== sessionId) {
-                    nextWindowMap[windowKey] = sessionId;
-                    windowBindingChanges.push([windowKey, sessionId]);
-                    migratedBindings += 1;
-                }
-            } else if (this.staleLegacyKeys.has(legacyKey)) {
-                if (Object.prototype.hasOwnProperty.call(nextWindowMap, windowKey)) {
-                    delete nextWindowMap[windowKey];
-                    staleRemovedWindowKeys.push(windowKey);
-                }
-            }
+        if (await this.#cancelled()) {
+            return this.#pauseExecution({ totalFolders, completedFolders, migratedSessions });
         }
 
-        const serviceCanBind = this.sessionService && typeof this.sessionService.bindWindowToSession === 'function';
-        if (this.sessionService) {
-            const serviceMap = isPlainObject(this.sessionService.windowToSession) ? this.sessionService.windowToSession : null;
-            const directUpdates = [];
-            if (serviceCanBind) {
-                for (const [windowKey, sessionId] of windowBindingChanges) {
-                    const numericWindowId = Number(windowKey);
-                    if (Number.isSafeInteger(numericWindowId) && String(numericWindowId) === String(windowKey)) {
-                        // Verified SessionService.bindWindowToSession side effects: persists windowToSession, updates session.lastBoundWindowId metadata, optionally syncs native tabs (disabled via syncLive:false + skipLiveSync:true) and notifies the bridge (a runtime message only; it never touches tabs or bookmarks). scheduleShadow:false avoids a flush during startup migration.
-                        await this.sessionService.bindWindowToSession(windowKey, sessionId, { syncLive: false, skipLiveSync: true, scheduleShadow: false });
-                    } else {
-                        directUpdates.push([windowKey, sessionId]);
-                        if (serviceMap) serviceMap[windowKey] = sessionId;
-                    }
-                }
-                if (staleRemovedWindowKeys.length > 0 && serviceMap) {
-                    for (const windowKey of staleRemovedWindowKeys) delete serviceMap[windowKey];
-                }
-                if ((directUpdates.length > 0 || staleRemovedWindowKeys.length > 0) && serviceMap) {
-                    await storage.set({ windowToSession: { ...serviceMap } });
-                }
-            } else {
-                if (serviceMap) {
-                    for (const [windowKey, sessionId] of windowBindingChanges) serviceMap[windowKey] = sessionId;
-                    for (const windowKey of staleRemovedWindowKeys) delete serviceMap[windowKey];
-                    await storage.set({ windowToSession: { ...serviceMap } });
-                } else if (windowBindingChanges.length > 0 || staleRemovedWindowKeys.length > 0) {
-                    await storage.set({ windowToSession: { ...nextWindowMap } });
-                }
-            }
-        } else if (windowBindingChanges.length > 0 || staleRemovedWindowKeys.length > 0) {
-            await storage.set({ windowToSession: { ...nextWindowMap } });
-        }
-
-        // Migrate workspace snapshots across the verified SessionService storage keys: workspaceHistory (array), favoriteWorkspaces (array), lastKnownWorkspace (object).
-        let migratedWorkspaces = 0;
-        const workspaceUpdates = {};
-        const migratedWorkspaceState = {};
-        for (const [storageKey, label] of [['workspaceHistory', 'workspaceHistory'], ['favoriteWorkspaces', 'favoriteWorkspaces']]) {
-            if (stored[storageKey] === undefined) continue;
-            const migration = await this.migrateWorkspaceCollection(stored[storageKey], label);
-            if (migration.changed) {
-                workspaceUpdates[storageKey] = migration.value;
-                migratedWorkspaceState[storageKey] = migration.value;
-                migratedWorkspaces += migration.snapshotsChanged;
-            }
-        }
-        if (stored.lastKnownWorkspace !== undefined && stored.lastKnownWorkspace !== null) {
-            const migration = await this.migrateWorkspaceSnapshot(stored.lastKnownWorkspace, 'lastKnownWorkspace');
-            if (migration.changed) {
-                workspaceUpdates.lastKnownWorkspace = migration.snapshot;
-                migratedWorkspaceState.lastKnownWorkspace = migration.snapshot;
-                migratedWorkspaces += 1;
-            }
-        }
-        if (Object.keys(workspaceUpdates).length > 0) {
-            await storage.set(workspaceUpdates);
-            if (this.sessionService) {
-                // Keep the live SessionService mirrors consistent so no extra init() is needed for workspace state.
-                if (Object.prototype.hasOwnProperty.call(migratedWorkspaceState, 'workspaceHistory')) this.sessionService.workspaceHistory = cloneValue(migratedWorkspaceState.workspaceHistory);
-                if (Object.prototype.hasOwnProperty.call(migratedWorkspaceState, 'favoriteWorkspaces')) this.sessionService.favoriteWorkspaces = cloneValue(migratedWorkspaceState.favoriteWorkspaces);
-                if (Object.prototype.hasOwnProperty.call(migratedWorkspaceState, 'lastKnownWorkspace')) this.sessionService.lastKnownWorkspace = cloneValue(migratedWorkspaceState.lastKnownWorkspace);
-            }
-        }
+        // Apply window/workspace replacements/removals only after resolution so interrupted resolution leaves storage bindings untouched. Guarded CAS preserves concurrent live writes.
+        const applyResult = await this.#applyGuardedStorageUpdates();
 
         if (this.importer && typeof this.importer.discoverRoot === 'function' && this.unresolvedLegacyKeys.size === 0) {
             // Root enumeration completed without unresolved folders; later boots can use the zero-bookmark fast path.
             this.bookmarkRootScanDone = true;
         }
         const done = this.unresolvedLegacyKeys.size === 0;
+        this.pendingImport = null;
         await this.persistCheckpoint(done);
+        const completedFoldersForDone = Math.max(completedFolders, totalFolders);
+        if (done) {
+            this.#emitProgress({
+                phase: 'done',
+                totalFolders,
+                completedFolders: completedFoldersForDone,
+                currentFolderTitle: null,
+                migratedSessions,
+                error: null
+            });
+        } else {
+            this.#emitProgress({
+                phase: 'error',
+                totalFolders,
+                completedFolders,
+                currentFolderTitle: null,
+                migratedSessions,
+                error: this.warnings.length > 0 ? this.warnings.join('; ') : 'Some saved sessions could not be migrated yet.'
+            });
+        }
         return {
             ran: true,
-            migratedBindings,
+            migratedBindings: applyResult?.appliedSessionBindings?.length ?? 0,
             // migratedSessions counts unique legacy bookmark-folder IDs resolved to an existing or newly imported UUID session (reused checkpoint/shadow mappings included).
             migratedSessions,
             // migratedWorkspaces counts individual workspace snapshot records changed across workspaceHistory elements, favoriteWorkspaces elements and the lastKnownWorkspace object.
-            migratedWorkspaces,
+            migratedWorkspaces: applyResult?.migratedWorkspaces ?? 0,
             // MRU visit:<bookmarkId> key migration is owned by the MRU wiring/store lane; legacy-migration.js never touches mru.v1.* keys.
             migratedMruVisits: 0,
             warnings: [...this.warnings]
         };
+    }
+
+    async run() {
+        const prepared = await this.prepare();
+        if (!prepared.shouldRun) return prepared.result;
+        return this.execute();
     }
 }
 
@@ -748,8 +1132,28 @@ export async function runLegacyMigration({
     mru = null,
     sessionService = null,
     logger = console,
-    rootFolderTitle = 'InfiniTabs Sessions'
+    rootFolderTitle = 'InfiniTabs Sessions',
+    onProgress = null,
+    createUuid = null,
+    yieldToEventLoop = null,
+    shouldContinue = null,
+    operationDelayMs = 0,
+    clock = () => Date.now()
 } = {}) {
-    const migrator = new LegacyMigrator({ repository, chrome, importer, mru, sessionService, logger, rootFolderTitle });
+    const migrator = new LegacyMigrator({
+        repository,
+        chrome,
+        importer,
+        mru,
+        sessionService,
+        logger,
+        rootFolderTitle,
+        onProgress,
+        createUuid,
+        yieldToEventLoop,
+        shouldContinue,
+        operationDelayMs,
+        clock
+    });
     return migrator.run();
 }
