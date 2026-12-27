@@ -2362,3 +2362,97 @@ test('minor: metadata-only upsert preserves liveTabIds on least-loaded rows', as
     assert.deepEqual(view.getLoadedNode('tab-0').liveTabIds, [9001]);
     assert.equal(view.getLoadedNode('tab-0').title, 'Renamed live');
 });
+
+// Live Only group visibility regressions: group headers are structural navigation rows, not just
+// children of an already-hydrated child page. These tests pin the previously lost cases from the
+// bounded virtual rewrite: collapsing a live group, rendering an unhydrated pre-existing group,
+// and rendering a newly created background group before its child container is hydrated.
+test('Live Only keeps a collapsed live group header visible and restores its children on expand', async () => {
+    const { view, renderer } = await loadView({
+        groupDefs: [{
+            kind: 'group', logicalId: 'live-group', name: 'Live Group', color: 'blue', children: [
+                { logicalId: 'live-c0', title: 'Live child 0', liveTabIds: [7001] },
+                { logicalId: 'live-c1', title: 'Live child 1', liveTabIds: [7002] }
+            ]
+        }],
+        sessionCount: 0
+    });
+    view.setLiveOnly(true);
+    assert.ok(renderer.rows.has('live-group'), 'expanded live group header is rendered');
+    assert.ok(renderer.rows.has('live-c0'), 'expanded live child is rendered');
+
+    view.setGroupCollapsed('live-group', true);
+    assert.equal(renderer.rows.has('live-group'), true, 'collapsing must not erase the group header');
+    assert.equal(renderer.rows.get('live-group').collapsed, true);
+    assert.equal(renderer.rows.has('live-c0'), false, 'collapsed children remain hidden');
+    assert.equal(renderer.rows.has('live-c1'), false);
+
+    view.setGroupCollapsed('live-group', false);
+    assert.equal(renderer.rows.has('live-c0'), true, 'expanding restores live child rows');
+    assert.equal(renderer.rows.has('live-c1'), true);
+});
+
+test('Live Only renders unhydrated group headers instead of dropping groups beyond the hydration budget', async () => {
+    const groupDefs = Array.from({ length: 6 }, (_, index) => ({
+        kind: 'group',
+        logicalId: `live-g${index}`,
+        name: `Live Group ${index}`,
+        color: index % 2 ? 'red' : 'blue',
+        children: [
+            { logicalId: `live-g${index}-c0`, title: `Group ${index} child 0`, liveTabIds: [8000 + index * 2] },
+            { logicalId: `live-g${index}-c1`, title: `Group ${index} child 1`, liveTabIds: [8001 + index * 2] }
+        ]
+    }));
+    const { view, renderer } = await loadView({ groupDefs, sessionCount: 0, maxCachedItems: 500 });
+    // Initial normal-mode load hydrates at most MAX_GROUP_HYDRATION_FETCHES (4) child containers.
+    const hydratedBeforeToggle = [...view.containers.keys()].filter(id => id.startsWith('live-g')).length;
+    assert.ok(hydratedBeforeToggle <= 4, `expected bounded hydration, got ${hydratedBeforeToggle}`);
+    view.setLiveOnly(true);
+    for (let index = 0; index < groupDefs.length; index += 1) {
+        assert.ok(renderer.rows.has(`live-g${index}`), `Live Only must still show group header live-g${index}`);
+    }
+});
+
+test('Live Only renders a newly upserted background group header before child hydration', async () => {
+    const liveRoot = [
+        { kind: 'tab', logicalId: 'root-live-0', title: 'Live root 0', liveTabIds: [9101] },
+        { kind: 'tab', logicalId: 'root-live-1', title: 'Live root 1', liveTabIds: [9102] }
+    ];
+    const { view, renderer } = await loadView({ groupDefs: liveRoot, sessionCount: 0 });
+    view.setLiveOnly(true);
+    const newGroup = {
+        logicalId: 'background-group',
+        sessionId: 'session-1',
+        kind: 'group',
+        containerId: 'session-1',
+        label: 10 * LABEL_GAP,
+        revision: 1,
+        name: 'Background Group',
+        color: 'green',
+        childCount: 2,
+        logicalTabCount: 2
+    };
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        upserts: [newGroup], moved: [], deleted: [], liveChanges: [],
+        activeLogicalId: null, sessionMeta: null
+    });
+    assert.ok(renderer.rows.has('background-group'), 'newly created background group header must render immediately');
+    assert.equal(renderer.rows.get('background-group').collapsed, false);
+    assert.equal(renderer.rows.get('background-group').node.kind, 'group');
+});
+
+test('Live Only still hides a fully hydrated group that contains only unmounted logical tabs', async () => {
+    const { view, renderer } = await loadView({
+        groupDefs: [{
+            kind: 'group', logicalId: 'saved-only', name: 'Saved Only', color: 'grey', children: [
+                { logicalId: 'saved-c0', title: 'Saved child 0' },
+                { logicalId: 'saved-c1', title: 'Saved child 1' }
+            ]
+        }],
+        sessionCount: 0
+    });
+    view.setLiveOnly(true);
+    assert.equal(renderer.rows.has('saved-only'), false, 'group with no mounted descendants stays hidden in Live Only');
+    assert.equal(renderer.rows.has('saved-c0'), false);
+});

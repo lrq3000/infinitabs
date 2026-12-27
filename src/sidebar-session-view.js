@@ -1520,56 +1520,7 @@ export class SidebarSessionView {
         for (const node of container.items) {
             if (!node) continue;
             if (node.kind === 'group') {
-                const display = groupDisplay(node);
-                const collapsed = this.collapsedGroups.has(node.logicalId);
-                const headerRow = absoluteRow;
-                if (collapsed) {
-                    if (this.liveOnly) continue;
-                    out.push({
-                        logicalId: node.logicalId,
-                        kind: 'group',
-                        node,
-                        containerId: node.containerId,
-                        groupColor: display.color,
-                        displayName: display.name,
-                        collapsed: true,
-                        indented: depth > 0,
-                        depth,
-                        absoluteRow: headerRow
-                    });
-                    absoluteRow = headerRow + 1;
-                    continue;
-                }
-                const childRows = [];
-                const childContainer = this.containers.get(node.logicalId);
-                if (childContainer) {
-                    const childOffset = !this.liveOnly && Number.isSafeInteger(childContainer.startOffset)
-                        ? Math.max(0, childContainer.startOffset)
-                        : 0;
-                    this.#flattenContainer(node.logicalId, {
-                        depth: depth + 1,
-                        inheritedColor: display.color,
-                        out: childRows,
-                        startRow: headerRow + 1 + childOffset
-                    });
-                }
-                if (this.liveOnly && childRows.length === 0) continue;
-                out.push({
-                    logicalId: node.logicalId,
-                    kind: 'group',
-                    node,
-                    containerId: node.containerId,
-                    groupColor: display.color,
-                    displayName: display.name,
-                    collapsed: false,
-                    indented: depth > 0,
-                    depth,
-                    absoluteRow: headerRow
-                });
-                if (childRows.length > 0) out.push(...childRows);
-                absoluteRow = this.liveOnly
-                    ? headerRow + 1 + childRows.length
-                    : headerRow + 1 + this.#groupVirtualDescendantCount(node);
+                absoluteRow = this.#flattenGroupNode(node, { depth, out, headerRow: absoluteRow });
             } else {
                 if (this.liveOnly && !(node.liveTabIds && node.liveTabIds.length > 0)) continue;
                 out.push({
@@ -1586,6 +1537,60 @@ export class SidebarSessionView {
             }
         }
         return out;
+    }
+
+    /**
+     * Appends one group header and, when expanded, its recursively flattened children. Returns the next
+     * absolute row cursor. In Live Only, a group header is omitted only when its complete loaded child
+     * container has no mounted descendants; collapsed or not-yet-hydrated groups remain visible because the
+     * bounded view cannot prove they are empty without paying an unbounded scan or losing their navigation row.
+     */
+    #flattenGroupNode(node, { depth = 0, out = [], headerRow = 0 } = {}) {
+        const display = groupDisplay(node);
+        const collapsed = this.collapsedGroups.has(node.logicalId);
+        const childContainer = this.containers.get(node.logicalId);
+        const childRows = [];
+        // Normal mode needs child rows only when expanded. Live Only probes a collapsed group's already
+        // cached child container so a hydrated live group keeps its header while an empty known group hides.
+        if ((!collapsed || this.liveOnly) && childContainer) {
+            const childOffset = !this.liveOnly && Number.isSafeInteger(childContainer.startOffset)
+                ? Math.max(0, childContainer.startOffset)
+                : 0;
+            this.#flattenContainer(node.logicalId, {
+                depth: depth + 1,
+                inheritedColor: display.color,
+                out: childRows,
+                startRow: headerRow + 1 + childOffset
+            });
+        }
+        if (this.liveOnly && childRows.length === 0 && this.#isContainerComplete(node, childContainer)) {
+            // A fully loaded, non-stale group with zero mounted descendants consumes no virtual row.
+            return headerRow;
+        }
+        out.push({
+            logicalId: node.logicalId,
+            kind: 'group',
+            node,
+            containerId: node.containerId,
+            groupColor: display.color,
+            displayName: display.name,
+            collapsed,
+            indented: depth > 0,
+            depth,
+            absoluteRow: headerRow
+        });
+        if (!collapsed && childRows.length > 0) out.push(...childRows);
+        if (this.liveOnly) return headerRow + 1 + (collapsed ? 0 : childRows.length);
+        return headerRow + 1 + this.#groupVirtualDescendantCount(node);
+    }
+
+    /** True only when a group's loaded child container is known to hold every declared direct child. */
+    #isContainerComplete(node, container) {
+        if (!container || !container.loaded || container.stale) return false;
+        if (container.hasMoreBefore || container.hasMoreAfter) return false;
+        const declared = Number.isSafeInteger(node?.childCount) ? Math.max(0, node.childCount) : null;
+        if (declared !== null && container.items.length < declared) return false;
+        return true;
     }
 
     #flattenRootRows() {
@@ -2266,12 +2271,12 @@ export class SidebarSessionView {
 
     #flattenContainerForSingle(item) {
         if (!item) return 0;
-        if (item.kind !== 'group') return 1;
+        if (item.kind !== 'group') return !this.liveOnly || item.liveTabIds?.length > 0 ? 1 : 0;
         if (!this.liveOnly) return 1 + this.#groupVirtualDescendantCount(item);
-        if (this.collapsedGroups.has(item.logicalId)) return 0;
-        const childRows = [];
-        this.#flattenContainer(item.logicalId, { depth: 1, inheritedColor: null, out: childRows, startRow: 0 });
-        return childRows.length > 0 ? 1 + childRows.length : 0;
+        const rows = [];
+        // Starting at row 0 makes the returned next cursor equal the number of visible rows consumed
+        // (0 for a proven-empty hidden group, 1 + live child count for a visible collapsed/expanded group).
+        return this.#flattenGroupNode(item, { depth: 0, out: rows, headerRow: 0 });
     }
 
     #isIdReferenced(logicalId) {
