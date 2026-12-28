@@ -635,9 +635,10 @@ export function classifyBookmarkEventForReconciliation({
     return 'ignore-own-or-equal';
 }
 
-function makeServiceError(message, code) {
+function makeServiceError(message, code, { retryable = false } = {}) {
     const error = new Error(message);
     error.code = code;
+    if (retryable) error.retryable = true;
     return error;
 }
 
@@ -763,6 +764,11 @@ export class BookmarkShadowCoordinator {
     /** True while an external maintenance fence is pending or active. */
     _isMaintenanceFenced() {
         return Boolean(this._maintenanceFence);
+    }
+
+    /** Public read-only fence state so message handlers can return a retryable busy result instead of waiting indefinitely. */
+    isMaintenanceFenced() {
+        return this._isMaintenanceFenced();
     }
 
     /**
@@ -1242,6 +1248,9 @@ export class BookmarkShadowCoordinator {
 
     async setEnabled(enabled) {
         const next = Boolean(enabled);
+        if (next && this._isMaintenanceFenced()) {
+            throw makeServiceError('Bookmark Smart Shadow cannot be enabled while legacy bookmark import maintenance is active; retry after migration completes.', 'BOOKMARK_SHADOW_BUSY', { retryable: true });
+        }
         this._settings.enabled = next;
         if (next === this._enabled) {
             if (!next) {
@@ -4010,6 +4019,11 @@ export class BookmarkShadowCoordinator {
      * dismiss-keep-detached keeps the logical record without a bookmark and never exports into missing folders.
      */
     async resolveConflict(conflictId, choice, { confirmed = false } = {}) {
+        if (this._isMaintenanceFenced()) {
+            // Admin message paths must fail fast with a retryable code instead of queueing behind a maintenance fence
+            // that stays active for the whole migration or an error-retry stall.
+            throw makeServiceError('Bookmark conflict resolution is temporarily unavailable while legacy bookmark import is pending; retry after migration completes or disable Smart Bookmark Shadow.', 'BOOKMARK_SHADOW_BUSY', { retryable: true });
+        }
         return this._runExclusive(async () => {
             const conflict = await this._shadowStore.read('shadowConflicts', conflictId);
             if (!conflict) throw makeServiceError(`Conflict not found: ${conflictId}`, 'CONFLICT_NOT_FOUND');

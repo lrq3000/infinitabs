@@ -3626,3 +3626,40 @@ test('external maintenance fence keeps shadow init, flush and inbox work from ra
     assert.equal(liveFolder.parentId, migrationRoot.id, 'live session mirrors under the existing legacy root');
     await coordinator.dispose();
 });
+
+test('resolveConflict rejects with retryable BOOKMARK_SHADOW_BUSY while external maintenance fence is active and resolves after release', async () => {
+    const harness = await createHarness();
+    const { coordinator, store } = harness;
+    await store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+        tx.put('shadowConflicts', {
+            conflictId: 'fenced-conflict',
+            type: 'folder',
+            logicalId: 'missing-node',
+            bookmarkId: 'bm-fenced',
+            status: 'pending',
+            createdAt: 1
+        });
+    });
+    await coordinator.beginExternalMaintenance('legacy-migration');
+    let timeoutHandle = null;
+    try {
+        const raced = await Promise.race([
+            coordinator.resolveConflict('fenced-conflict', 'dismiss-keep-detached')
+                .then(value => ({ value }), error => ({ error })),
+            new Promise(resolve => {
+                timeoutHandle = setTimeout(() => resolve({ timedOut: true }), 200);
+            })
+        ]);
+        clearTimeout(timeoutHandle);
+        assert.equal(raced.timedOut, undefined, 'fenced resolveConflict must return promptly instead of waiting for fence release');
+        assert.ok(raced.error instanceof Error);
+        assert.equal(raced.error.code, 'BOOKMARK_SHADOW_BUSY');
+        assert.equal(raced.error.retryable, true);
+        assert.equal((await store.read('shadowConflicts', 'fenced-conflict')).status, 'pending');
+    } finally {
+        if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+        coordinator.endExternalMaintenance();
+    }
+    const resolved = await coordinator.resolveConflict('fenced-conflict', 'dismiss-keep-detached');
+    assert.equal(resolved.status, 'resolved');
+});

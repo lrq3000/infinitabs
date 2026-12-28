@@ -76,6 +76,10 @@ const MAX_GROUP_DEPTH = 64;
 // Explicit test-only deterministic migration pacing hook. Production profiles do not contain this key (zero delay default).
 const LEGACY_MIGRATION_TEST_DELAY_KEY = '__infinitabsTestLegacyMigrationDelayMs';
 const MAX_LEGACY_MIGRATION_TEST_DELAY_MS = 5000;
+// Test-only startup barrier used by the real Chromium legacy verifier to inject an open-window legacy binding before
+// background initialization reads storage preferences; absent in production profiles (no wait) and capped defensively.
+const STARTUP_GATE_TEST_KEY = '__infinitabsTestStartupGate';
+const MAX_STARTUP_GATE_WAIT_MS = 15000;
 
 const clone = value => (value === undefined ? undefined : structuredClone(value));
 
@@ -768,16 +772,34 @@ export class BackgroundRuntime {
         );
     }
 
+    /**
+     * Reads startup preferences and test-only pacing keys. When the test-only startup gate key is present, waits for
+     * the verifier to inject legacy storage before any configuration is observed; production profiles never set it.
+     */
+    async #readStartupStorageWhileTestGateHeld(storage) {
+        const keys = [...STORAGE_PREFERENCE_KEYS, LEGACY_MIGRATION_TEST_DELAY_KEY, STARTUP_GATE_TEST_KEY];
+        const deadline = Date.now() + MAX_STARTUP_GATE_WAIT_MS;
+        for (;;) {
+            let stored = {};
+            try {
+                stored = (await storage?.get?.(keys)) ?? {};
+            } catch (error) {
+                this.logger.warn('InfiniTabs: Failed to read startup storage', error);
+                return {};
+            }
+            if (!stored?.[STARTUP_GATE_TEST_KEY]) return stored;
+            if (Date.now() >= deadline) {
+                this.logger.warn?.('InfiniTabs: Test startup gate was not released in time; continuing startup');
+                return stored;
+            }
+            await new Promise(resolve => setTimeout(resolve, 15));
+        }
+    }
+
     async #initializeCore(options = {}) {
         try {
             const storage = this.chrome.storage?.local;
-            let stored = {};
-            try {
-                stored = (await storage?.get?.([...STORAGE_PREFERENCE_KEYS, LEGACY_MIGRATION_TEST_DELAY_KEY])) ?? {};
-            } catch (error) {
-                this.logger.warn('InfiniTabs: Failed to read startup storage', error);
-                stored = {};
-            }
+            const stored = await this.#readStartupStorageWhileTestGateHeld(storage);
             this.#applyPreferences(stored);
             const requestedLegacyDelay = Number(stored?.[LEGACY_MIGRATION_TEST_DELAY_KEY]);
             this.#legacyMigrationTestDelayMs = Number.isFinite(requestedLegacyDelay) && requestedLegacyDelay > 0
@@ -1475,7 +1497,8 @@ export class BackgroundRuntime {
                 return {
                     ok: false,
                     code: error?.code || 'ERROR',
-                    error: error?.message ?? String(error)
+                    error: error?.message ?? String(error),
+                    ...(error?.retryable === true ? { retryable: true } : {})
                 };
             }
         }
@@ -2594,6 +2617,13 @@ export class BackgroundRuntime {
                         this.#startPreparedLegacyMigration();
                         return this.#persistShadowSettings();
                     }
+                }
+                // A maintenance fence left active by a stalled migration retry must not trap this message on
+                // coordinator.init() waiting for release; return an explicit retryable busy error instead.
+                if (this.#shadowMigrationFence || this.shadowCoordinator?.isMaintenanceFenced?.() === true) {
+                    const busy = makeCodedError('BOOKMARK_SHADOW_BUSY', 'Bookmark Smart Shadow cannot be enabled while legacy bookmark import maintenance is active; retry after migration completes.');
+                    busy.retryable = true;
+                    throw busy;
                 }
                 // Boot skips coordinator.init() while disabled so no bookmark subscriptions exist. Any later
                 // enabling transition must establish those subscriptions before invoking setEnabled(true).

@@ -2869,6 +2869,87 @@ test('background migration failure reports a bounded error status, keeps live se
     assert.equal(coordinator.calls.filter(entry => entry[0] === 'init').length, 1, 'retry success initializes shadow once');
 });
 
+test('RESOLVE_BOOKMARK_CONFLICT returns retryable BOOKMARK_SHADOW_BUSY while migration is stalled in error and resolves after retry', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBackgroundLegacyBookmarks(simulator);
+    const gateway = new BookmarkGateway({ chrome: { bookmarks: simulator } });
+    const originalGetSubTree = gateway.getSubTree.bind(gateway);
+    let failOnce = true;
+    gateway.getSubTree = async id => {
+        if (id === seeded.work.id && failOnce) {
+            failOnce = false;
+            throw new Error('simulated migration error stall');
+        }
+        return originalGetSubTree(id);
+    };
+    const chrome = new FakeChrome({
+        windows: [],
+        storage: {
+            bookmarkShadow: { enabled: true },
+            windowToSession: { '101': seeded.work.id }
+        }
+    });
+    const { runtime } = createRuntime({
+        chrome,
+        gateway,
+        legacyMigration: realLegacyMigrationModule
+    });
+    await settleWithin(runtime.init({ isInstallation: true }), 1500, 'runtime.init with real coordinator migration error');
+    await waitUntil(async () => (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status.phase === 'error', 3000);
+    assert.equal(runtime.shadowCoordinator._isMaintenanceFenced(), true, 'migration error keeps shadow coordinator fenced for retry');
+
+    const sessionReceipt = await runtime.repository.createSession({ name: 'Conflict During Migration Error' });
+    await sessionReceipt.materialized;
+    const sessionId = sessionReceipt.value.sessionId;
+    await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+        tx.put('shadowConflicts', {
+            conflictId: 'error-fenced-conflict',
+            type: 'session-folder',
+            logicalId: sessionId,
+            bookmarkId: 'bm-error-fenced',
+            status: 'pending',
+            createdAt: 1
+        });
+    });
+    runtime.mru.captureLogicalDeletion = async () => {};
+
+    let timeoutHandle = null;
+    let raced;
+    try {
+        raced = await Promise.race([
+            runtime.handleMessage({
+                type: 'RESOLVE_BOOKMARK_CONFLICT',
+                conflictId: 'error-fenced-conflict',
+                choice: 'delete-logical',
+                confirmed: true
+            }).then(response => ({ response })),
+            new Promise(resolve => {
+                timeoutHandle = setTimeout(() => resolve({ timedOut: true }), 250);
+            })
+        ]);
+    } finally {
+        if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+    }
+    assert.equal(raced.timedOut, undefined, 'RESOLVE_BOOKMARK_CONFLICT must not hang while migration error holds the shadow fence');
+    assert.equal(raced.response.ok, false);
+    assert.equal(raced.response.code, 'BOOKMARK_SHADOW_BUSY');
+    assert.equal(raced.response.retryable, true);
+    assert.ok(await runtime.repository.getSession(sessionId), 'session remains intact after the busy rejection');
+
+    const retry = await runtime.handleMessage({ type: 'RETRY_LEGACY_MIGRATION' });
+    assert.equal(retry.ok, true);
+    await waitUntil(async () => (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status.phase === 'done', 5000);
+    const resolved = await runtime.handleMessage({
+        type: 'RESOLVE_BOOKMARK_CONFLICT',
+        conflictId: 'error-fenced-conflict',
+        choice: 'delete-logical',
+        confirmed: true
+    });
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.result.status, 'resolved');
+    assert.equal(await runtime.repository.getSession(sessionId), null);
+});
+
 test('shadow-disabled boot with legacy bookmark state makes zero bookmark calls and enabling shadow resumes migration without hijacking live windows', async () => {
     const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
     const seeded = await seedBackgroundLegacyBookmarks(simulator);
@@ -3064,6 +3145,25 @@ test('legacy bookmark-keyed MRU visits survive background import until shadowLin
     } finally {
         releaseGate?.();
     }
+});
+
+test('test-only startup gate holds background storage reads until released', async () => {
+    const chrome = new FakeChrome({
+        windows: [],
+        storage: {
+            '__infinitabsTestStartupGate': 'hold-until-injected',
+            windowToSession: { '501': 'legacy-folder' }
+        }
+    });
+    const { runtime } = createRuntime({ chrome });
+    let settled = false;
+    const initPromise = runtime.init({ isInstallation: true }).then(() => { settled = true; });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(settled, false, 'init waits when the test-only startup gate key is present');
+    await chrome.storage.local.remove('__infinitabsTestStartupGate');
+    await settleWithin(initPromise, 1500, 'init after startup gate release');
+    assert.equal(settled, true);
+    assert.equal(chrome.storage.local.dump().__infinitabsTestStartupGate, undefined);
 });
 
 test('reloadOnRestart with legacy lastKnownWorkspace defers startup restore until migration completes without bricking init', async () => {

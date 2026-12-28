@@ -119,6 +119,8 @@ export class MemoryLogicalDriver {
         }
         this.strictDurabilitySupported = true;
         this.lastTransactionDurability = null;
+        // Mirrors LogicalStore.shadowMappingRevision so shared shadow indexes detect external mapping writes in Node tests.
+        this.shadowMappingRevision = 0;
         this.transactionLog = [];
         /** Optional async hook awaited before a transaction runs; unit tests use it to pause replay or materialization deterministically. */
         this.beforeTransaction = null;
@@ -391,6 +393,7 @@ export class MemoryLogicalDriver {
         info.committed = true;
         this.lastTransactionDurability = durability;
         if (durability !== 'default') this.strictDurabilitySupported = true;
+        if (names.includes('shadowContainers') || names.includes('shadowLinks')) this.shadowMappingRevision += 1;
         logEntry();
     }
 }

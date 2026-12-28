@@ -4,9 +4,9 @@
 //
 // Background execution invariant: `prepare()` performs only bounded local storage/repository reads and fast-path completion (no bookmark API calls). `execute()` runs discovery/import in the background, yielding between folders, publishing bounded progress through `onProgress`, and holding no repository mutation lock across folders. Each folder import holds the exclusive repository mutation lock only for that folder, so live window actions commit between folders.
 //
-// Resumability invariant: `legacyMigration.v1` stores `{ completedLegacyFolderIds, done, sessionMap, bookmarkRootScanDone, pendingImport? }` in `chrome.storage.local`. A `pendingImport` `{ legacyFolderId, bookmarkFolderId, sessionId, startedAt }` checkpoint is persisted before the first domain write of each fresh folder, using that exact session id for the import. On retry, a complete pending import (session row + shadow root container mapping present) is reused; an incomplete one is cleaned only for that explicit pending session id and then re-driven with the same session id so retries never duplicate or orphan sessions. Completed folders are recorded by the next pending checkpoint or the final completion checkpoint, while shadowContainers/spotted mappings remain durable in between.
+// Resumability invariant: `legacyMigration.v1` stores `{ completedLegacyFolderIds, done, sessionMap, bookmarkRootScanDone }` in `chrome.storage.local`; the compact `legacyMigration.v1.pendingImport` `{ legacyFolderId, bookmarkFolderId, sessionId, startedAt }` pointer is persisted before the first domain write of each fresh folder and kept through pause or failed-folder cleanup so retries re-drive that exact session id. Recovery promotes a complete pending import (session row + root container + every node/group shadow mapping) without re-importing, but never cleans a pending session when cancellation was requested or the shadow index read failed; an incomplete pending import is cleaned only for that explicit session id. Cleanup failure propagates as migration failure with pointer and session id intact, and catalog membership under matching roots is authoritative so referenced folders outside InfiniTabs roots are stale without reading their subtrees.
 //
-// Coexistence invariant: background import runs after open windows are bound to independent fresh sessions. Window and workspace storage updates are applied only to entries that still hold a raw legacy value captured before import (compare-and-set through SessionService's serialized storage queue), so concurrent window bindings and workspace edits are never clobbered or reverted.
+// Coexistence invariant: background import runs after open windows are bound to independent fresh sessions. Window/workspace/favorite mutations, binding/switch rollbacks, deleted-session pruning and clean-shutdown clears go through SessionService's single serialized state queue (mutator, changed-key storage write, then memory commit), and migration applies guarded compare-and-set updates only to entries still holding a raw legacy value captured at prepare. Importer admin operations are serialized and share a mapping revision token (importer counter plus committed shadow-store revision) so the shared shadow index refreshes after external restores/admin writes instead of duplicating sessions; fenced shadow admin messages fail fast with retryable `BOOKMARK_SHADOW_BUSY`.
 
 import { normalizeLegacyMigrationStatus } from './legacy-migration-status.js';
 
@@ -209,6 +209,8 @@ export class LegacyMigrator {
         this.pendingImport = null;
         this.recoveredPendingSessionIds = new Map();
         this.shadowIndex = null;
+        // Distinguishes an actual shadow-index read failure from a minimal injected importer without index support.
+        this.shadowIndexLoadFailure = false;
         this.capturedLegacyRefs = new Map();
         this.originalWindowEntries = [];
         this.legacyKeysInOrder = [];
@@ -326,15 +328,36 @@ export class LegacyMigrator {
         if (this.importer && typeof this.importer.createShadowIndex === 'function' && typeof this.importer.ensureShadowIndex === 'function') {
             try {
                 this.shadowIndex = await this.importer.ensureShadowIndex(this.importer.createShadowIndex());
+                this.shadowIndexLoadFailure = false;
                 this.#syncShadowContainerMapsFromIndex();
                 return this.shadowIndex;
             } catch (error) {
                 this.logger?.warn?.(`${LOG_PREFIX} Unable to read shadow mapping index; existing imports may be re-created`, error);
                 this.shadowIndex = null;
+                this.shadowIndexLoadFailure = true;
             }
         }
         await this.loadShadowContainerIndex();
         return null;
+    }
+
+    /**
+     * Refreshes the shared shadow index when any importer/admin writer committed shadow mapping changes since it was
+     * loaded (explicit Options restore, direct importer call, or another store writer bumping the mapping revision).
+     */
+    async #refreshShadowIndexIfStale() {
+        if (!this.shadowIndex || !this.importer
+            || typeof this.importer.getShadowMappingRevision !== 'function'
+            || typeof this.importer.ensureShadowIndex !== 'function') return;
+        if (this.shadowIndex.mappingRevision === this.importer.getShadowMappingRevision()) return;
+        try {
+            this.shadowIndex = await this.importer.ensureShadowIndex(this.shadowIndex);
+            this.#syncShadowContainerMapsFromIndex();
+        } catch (error) {
+            this.logger?.warn?.(`${LOG_PREFIX} Unable to refresh shadow mapping index; reloading mappings after any pending failure`, error);
+            this.shadowIndex = null;
+            this.#syncShadowContainerMapsFromIndex();
+        }
     }
 
     /**
@@ -368,7 +391,7 @@ export class LegacyMigrator {
         return null;
     }
 
-    async persistCheckpoint(done) {
+    async persistCheckpoint(done, { preservePendingImport = false } = {}) {
         const checkpoint = {
             completedLegacyFolderIds: [...this.completedLegacyFolderIds],
             done: Boolean(done),
@@ -377,6 +400,13 @@ export class LegacyMigrator {
         };
         const storage = this.chrome.storage.local;
         const payload = { [CHECKPOINT_KEY]: checkpoint };
+        if (preservePendingImport && this.pendingImport) {
+            // Keep the constant-size pending pointer alongside the aggregate progress checkpoint so a paused or failed
+            // retry reuses the exact checkpointed session id instead of losing it.
+            payload[PENDING_CHECKPOINT_KEY] = { ...this.pendingImport };
+            await storage.set(payload);
+            return checkpoint;
+        }
         // Clear the small pending pointer in the same committed storage operation where possible; fake storage
         // implementations without remove() receive an explicit null marker.
         if (typeof storage.remove === 'function') {
@@ -479,53 +509,82 @@ export class LegacyMigrator {
                 if (existing && typeof this.repository.deleteSession === 'function') await this.repository.deleteSession(sessionId);
             }
         } catch (error) {
+            // Cleanup failure is a migration failure: callers keep the pending pointer and checkpointed session id so a
+            // retry can clean/drive the same id instead of orphaning partial rows under a fresh UUID.
             this.logger?.warn?.(`${LOG_PREFIX} Unable to clean partial session ${sessionId} after failed import`, error);
+            throw error;
         }
         this.sessionExistsCache.delete(sessionId);
     }
 
-    /**
-     * Recovers any persisted pendingImport before work starts. A complete pending import (visible session row plus
-     * matching root shadowContainers row) is promoted to completed without re-importing; an incomplete pending import
-     * is cleaned for its explicit session id only and its exact session id is re-driven when that folder imports.
-     */
-    async #recoverPendingImport() {
-        if (!this.pendingImport) return;
-        const pending = { ...this.pendingImport };
+    /** Clears a pending pointer for a folder that resolved without a new import (checkpoint hit, raced mapping, stale). */
+    async #clearPendingIfResolved(key) {
+        const matchesPending = this.pendingImport && String(this.pendingImport.legacyFolderId) === String(key);
+        const hasRecovered = this.recoveredPendingSessionIds.has(String(key));
+        if (!matchesPending && !hasRecovered) return;
+        this.recoveredPendingSessionIds.delete(String(key));
+        this.pendingImport = null;
+        await this.persistPendingImport();
+    }
+
+    /** Read-only completeness inspection for a persisted pending import; requires a loaded shadow index. */
+    async #isPendingImportComplete(pending) {
+        if (!this.shadowIndex) return false;
         const existingSession = await this.repository.getSession(pending.sessionId).catch(error => {
             if (error instanceof TypeError) return null;
             throw error;
         });
+        if (!existingSession) return false;
         const rootContainer = (this.containersByBookmark.get(String(pending.bookmarkFolderId)) ?? [])
             .find(row => String(row.containerId) === String(pending.sessionId));
-        let completeShadowMappings = false;
-        if (existingSession && rootContainer && this.shadowIndex) {
-            let pendingNodes = null;
-            const store = this.repository.store;
-            if (store && typeof store.getAllByIndex === 'function') {
-                try { pendingNodes = await store.getAllByIndex('nodes', 'bySessionId', pending.sessionId); } catch { pendingNodes = null; }
-            }
-            if (Array.isArray(pendingNodes)) {
-                const linkedLogicalIds = new Set();
-                for (const link of this.shadowIndex.linksByBookmark.values()) {
-                    if (link && typeof link.logicalId === 'string' && link.logicalId.length > 0) linkedLogicalIds.add(link.logicalId);
-                }
-                const mappedContainerIds = new Set([...this.shadowIndex.containersByContainerId.keys()].map(String));
-                completeShadowMappings = pendingNodes.every(node => {
-                    if (!node || typeof node.logicalId !== 'string') return false;
-                    if (!linkedLogicalIds.has(node.logicalId)) return false;
-                    if (node.kind === 'group' && !mappedContainerIds.has(String(node.logicalId))) return false;
-                    return true;
-                });
+        if (!rootContainer) return false;
+        let pendingNodes = null;
+        const store = this.repository.store;
+        if (store && typeof store.getAllByIndex === 'function') {
+            try { pendingNodes = await store.getAllByIndex('nodes', 'bySessionId', pending.sessionId); } catch { pendingNodes = null; }
+        }
+        if (!Array.isArray(pendingNodes)) return false;
+        const linkedLogicalIds = new Set();
+        for (const link of this.shadowIndex.linksByBookmark.values()) {
+            if (link && typeof link.logicalId === 'string' && link.logicalId.length > 0) linkedLogicalIds.add(link.logicalId);
+        }
+        const mappedContainerIds = new Set([...this.shadowIndex.containersByContainerId.keys()].map(String));
+        return pendingNodes.every(node => {
+            if (!node || typeof node.logicalId !== 'string') return false;
+            if (!linkedLogicalIds.has(node.logicalId)) return false;
+            if (node.kind === 'group' && !mappedContainerIds.has(String(node.logicalId))) return false;
+            return true;
+        });
+    }
+
+    /**
+     * Recovers any persisted pendingImport before work starts. A complete pending import (visible session row plus
+     * matching root shadowContainers row and all node/group mappings) is promoted to completed without re-importing.
+     * An incomplete pending import is cleaned only for its explicit session id when work may proceed; cancellation or
+     * an unavailable shadow index leaves the pointer, partial rows and checkpointed session id untouched for retry.
+     */
+    async #recoverPendingImport({ cancellationRequested = false } = {}) {
+        if (!this.pendingImport) return;
+        const pending = { ...this.pendingImport };
+        if (!this.shadowIndex && this.shadowIndexLoadFailure) {
+            // The shadow index write existed but could not be read: never treat the pending import as incomplete.
+            if (cancellationRequested) return;
+            const error = new Error('Unable to verify pending legacy import because shadow mappings could not be read; retry later.');
+            error.code = 'SHADOW_INDEX_UNAVAILABLE';
+            throw error;
+        }
+        if (this.shadowIndex) {
+            const complete = await this.#isPendingImportComplete(pending);
+            if (complete) {
+                this.sessionMap[pending.legacyFolderId] = pending.sessionId;
+                this.completedLegacyFolderIds.add(pending.legacyFolderId);
+                this.sessionExistsCache.set(pending.sessionId, true);
+                this.pendingImport = null;
+                return;
             }
         }
-        if (existingSession && rootContainer && completeShadowMappings) {
-            this.sessionMap[pending.legacyFolderId] = pending.sessionId;
-            this.completedLegacyFolderIds.add(pending.legacyFolderId);
-            this.sessionExistsCache.set(pending.sessionId, true);
-            this.pendingImport = null;
-            return;
-        }
+        if (cancellationRequested) return;
+        // Cleanup failure propagates with pendingImport and the durable pointer untouched (migration failure).
         await this.cleanupFailedImportSessions({
             sessionId: pending.sessionId,
             legacyFolderId: pending.legacyFolderId,
@@ -534,7 +593,7 @@ export class LegacyMigrator {
         delete this.sessionMap[pending.legacyFolderId];
         this.completedLegacyFolderIds.delete(pending.legacyFolderId);
         this.recoveredPendingSessionIds.set(pending.legacyFolderId, pending.sessionId);
-        this.pendingImport = null;
+        // Keep pendingImport/pending pointer until this folder resolves so a pause or failure still re-drives this exact id.
         // Reload the shadow index after cleanup so stale partial mappings are not mistaken for existing bindings.
         this.shadowIndex = null;
         await this.#ensureShadowIndex();
@@ -552,6 +611,7 @@ export class LegacyMigrator {
         if (Object.prototype.hasOwnProperty.call(this.sessionMap, key)) {
             const mapped = this.sessionMap[key];
             if (typeof mapped === 'string' && await this.isExistingSession(mapped)) {
+                await this.#clearPendingIfResolved(key);
                 this.completedLegacyFolderIds.add(key);
                 return { sessionId: mapped, outcome: 'reused' };
             }
@@ -559,8 +619,11 @@ export class LegacyMigrator {
             delete this.sessionMap[key];
         }
 
+        // Explicit restores or other admin writers may have bound this folder since the shared index was loaded.
+        await this.#refreshShadowIndexIfStale();
         const containerSessionId = await this.resolveShadowContainerSession(key);
         if (containerSessionId) {
+            await this.#clearPendingIfResolved(key);
             this.sessionMap[key] = containerSessionId;
             this.completedLegacyFolderIds.add(key);
             return { sessionId: containerSessionId, outcome: 'reused' };
@@ -572,9 +635,19 @@ export class LegacyMigrator {
         }
 
         await this.discoverBookmarkRootCatalog();
-        const rootBookmarkId = this.rootFolderIdByFolder.get(key) ?? await this.resolveRootBookmarkId();
+        // Production importers enumerate direct session folders under every matching root. Treat catalog membership as
+        // authoritative when that enumeration is available so a legacy reference to an unrelated user bookmark folder
+        // outside the InfiniTabs roots is stale instead of being read and adopted as a session.
+        const catalogEnforced = typeof this.importer.listSessionFolders === 'function';
+        let rootBookmarkId = this.rootFolderIdByFolder.get(key) ?? null;
+        if (!rootBookmarkId && !catalogEnforced) rootBookmarkId = await this.resolveRootBookmarkId();
         if (!rootBookmarkId) {
-            this.addWarning(`Legacy bookmark folder ${key} could not be migrated because bookmark root "${this.rootFolderTitle}" was not found; stale references were removed.`);
+            if (catalogEnforced && this.rootCandidates.length > 0) {
+                this.addWarning(`Legacy bookmark folder ${key} is not a saved session folder under any matching "${this.rootFolderTitle}" bookmark root; stale references were removed.`);
+            } else {
+                this.addWarning(`Legacy bookmark folder ${key} could not be migrated because bookmark root "${this.rootFolderTitle}" was not found; stale references were removed.`);
+            }
+            await this.#clearPendingIfResolved(key);
             return { sessionId: null, stale: true };
         }
 
@@ -587,6 +660,7 @@ export class LegacyMigrator {
             } catch (error) {
                 if (isMissingBookmarkError(error)) {
                     this.addWarning(`Legacy bookmark folder ${key} was not found under bookmark root "${this.rootFolderTitle}"; stale references were removed.`);
+                    await this.#clearPendingIfResolved(key);
                     return { sessionId: null, stale: true };
                 }
                 throw error;
@@ -624,40 +698,67 @@ export class LegacyMigrator {
                 await this.#ensureShadowIndex();
                 const racedSessionId = await this.resolveShadowContainerSession(key);
                 if (racedSessionId) {
-                    await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+                    try {
+                        await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+                    } catch (cleanupError) {
+                        cleanupError.cause = error;
+                        throw cleanupError;
+                    }
                     this.pendingImport = null;
+                    this.recoveredPendingSessionIds.delete(key);
+                    await this.persistPendingImport();
                     this.sessionMap[key] = racedSessionId;
                     this.completedLegacyFolderIds.add(key);
                     return { sessionId: racedSessionId, outcome: 'reused' };
                 }
             }
-            // Clean only this explicit pending session; the caller persists completed progress before propagating the error.
-            await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
-            this.pendingImport = null;
-            await this.persistPendingImport();
+            // Clean only this explicit pending session. A cleanup failure preserves the pending pointer and checkpointed
+            // session id; even after successful cleanup the pointer stays so a same-run or restarted retry re-drives the
+            // exact pending session id instead of generating a new UUID.
+            try {
+                await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+            } catch (cleanupError) {
+                cleanupError.cause = error;
+                throw cleanupError;
+            }
             throw error;
         }
 
         const newSessionId = extractImportedSessionId(mappings, key);
         if (!newSessionId) {
             // The importer only imports folders found under the root; an empty selection means the legacy bookmark folder no longer exists.
-            await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+            try {
+                await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+            } catch (cleanupError) {
+                throw cleanupError;
+            }
             this.pendingImport = null;
+            this.recoveredPendingSessionIds.delete(key);
             await this.persistPendingImport();
             this.addWarning(`Legacy bookmark folder ${key} was not found under bookmark root "${this.rootFolderTitle}"; stale references were removed.`);
             return { sessionId: null, stale: true };
         }
         if (newSessionId !== pendingSessionId) {
-            await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+            try {
+                await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+            } catch (cleanupError) {
+                throw cleanupError;
+            }
             this.pendingImport = null;
+            this.recoveredPendingSessionIds.delete(key);
             await this.persistPendingImport();
             throw new Error(`Importer returned session ${newSessionId} instead of checkpointed pending session ${pendingSessionId}`);
         }
 
         if (!(await this.repository.getSession(newSessionId))) {
             // Defensive: importer reported a session that is not readable. Treat as unresolved rather than writing a dangling UUID.
-            await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+            try {
+                await this.cleanupFailedImportSessions({ sessionId: pendingSessionId, legacyFolderId: key, bookmarkFolderId: key });
+            } catch (cleanupError) {
+                throw cleanupError;
+            }
             this.pendingImport = null;
+            this.recoveredPendingSessionIds.delete(key);
             await this.persistPendingImport();
             this.addWarning(`Imported session ${newSessionId} for legacy bookmark folder ${key} was not readable; reference left unchanged.`);
             return { sessionId: null, unresolved: true };
@@ -666,6 +767,7 @@ export class LegacyMigrator {
         this.sessionMap[key] = newSessionId;
         this.completedLegacyFolderIds.add(key);
         this.pendingImport = null;
+        this.recoveredPendingSessionIds.delete(key);
         if (this.shadowIndex) this.#syncShadowContainerMapsFromIndex();
         return { sessionId: newSessionId, outcome: 'imported' };
     }
@@ -962,13 +1064,14 @@ export class LegacyMigrator {
         return result;
     }
 
-    /** Persists progress and cleans any in-flight pending session when shadow was disabled mid-run; no further bookmark calls occur. */
+    /**
+     * Persists progress when shadow was disabled/cancelled mid-run; no further bookmark calls occur. Pending recovery
+     * already decided whether a pending import is complete/promoted, cleaned with its id preserved, or left untouched,
+     * so pause never deletes a complete or still-unverified pending session and keeps the pending pointer when retry
+     * must re-drive the same session id.
+     */
     async #pauseExecution({ totalFolders, completedFolders, migratedSessions }) {
-        if (this.pendingImport) {
-            await this.cleanupFailedImportSessions(this.pendingImport);
-            this.pendingImport = null;
-        }
-        await this.persistCheckpoint(false);
+        await this.persistCheckpoint(false, { preservePendingImport: Boolean(this.pendingImport) });
         void totalFolders;
         void completedFolders;
         this.#emitProgress({ phase: 'idle', totalFolders: 0, completedFolders: 0, currentFolderTitle: null, migratedSessions, error: null });
@@ -993,13 +1096,20 @@ export class LegacyMigrator {
 
         this.#emitProgress({ phase: 'checking', totalFolders: 0, completedFolders: 0, currentFolderTitle: null, migratedSessions: 0, error: null });
         await this.#pauseOperation();
-        if (await this.#cancelled()) {
+        const cancelledAtStart = await this.#cancelled();
+        if (!this.pendingImport && cancelledAtStart) {
             return this.#pauseExecution({ totalFolders: 0, completedFolders: 0, migratedSessions: 0 });
         }
         await this.#yield();
 
         await this.#ensureShadowIndex();
-        await this.#recoverPendingImport();
+        // Pending recovery runs before the pre-loop cancellation return so a complete pending import is promoted
+        // instead of deleted; incomplete/cancelled or index-unavailable recovery stays non-destructive and preserves
+        // the pending pointer and checkpointed session id for retry.
+        await this.#recoverPendingImport({ cancellationRequested: cancelledAtStart });
+        if (cancelledAtStart) {
+            return this.#pauseExecution({ totalFolders: 0, completedFolders: 0, migratedSessions: 0 });
+        }
         await this.#yield();
 
         // Enumerate every saved session folder under all matching bookmark roots so folders never referenced by old
@@ -1009,7 +1119,13 @@ export class LegacyMigrator {
         }
         const orderedFolderKeys = [];
         const seenFolderKeys = new Set();
-        for (const key of [...this.legacyKeysInOrder, ...(this.bookmarkCatalogFolderIds ?? [])]) {
+        // Process a pending folder recovered from an incomplete import first so its preserved checkpointed session id
+        // is re-driven before any other folder can overwrite the constant-size pending pointer.
+        for (const key of [
+            ...this.recoveredPendingSessionIds.keys(),
+            ...this.legacyKeysInOrder,
+            ...(this.bookmarkCatalogFolderIds ?? [])
+        ]) {
             if (seenFolderKeys.has(key)) continue;
             seenFolderKeys.add(key);
             orderedFolderKeys.push(key);
@@ -1052,14 +1168,10 @@ export class LegacyMigrator {
                 await this.#pauseOperation();
             }
         } catch (error) {
-            // Scoped cleanup for any pending session not already handled inside resolveLegacyFolder, then persist completed progress.
-            if (this.pendingImport) {
-                const pending = this.pendingImport;
-                this.pendingImport = null;
-                await this.cleanupFailedImportSessions(pending);
-            }
+            // resolveLegacyFolder already performed scoped cleanup and preserved the pending pointer on cleanup failure
+            // or success. Persist completed progress without dropping that pointer so retry re-drives the exact id.
             try {
-                await this.persistCheckpoint(false);
+                await this.persistCheckpoint(false, { preservePendingImport: Boolean(this.pendingImport) });
             } catch (persistError) {
                 this.logger?.warn?.(`${LOG_PREFIX} Unable to persist checkpoint after failure`, persistError);
             }

@@ -41,6 +41,11 @@ SEED_PAGE = """<!doctype html>
 # Test-only deterministic pacing key consumed by BackgroundRuntime/LegacyMigrator; absent in production profiles.
 TEST_MIGRATION_DELAY_KEY = "__infinitabsTestLegacyMigrationDelayMs"
 TEST_MIGRATION_DELAY_MS = 3000
+# Test-only startup barrier: BackgroundRuntime waits while this key exists so phase 2 can inject the open-window legacy
+# binding before init reads preferences/storage, making the guarded-CAS collision check deterministic instead of racy.
+TEST_STARTUP_GATE_KEY = "__infinitabsTestStartupGate"
+TEST_STARTUP_GATE_VALUE = "phase2-injection"
+TEST_STARTUP_GATE_PHASE4 = "phase4-reload"
 
 LEGACY_WINDOW_MAP = {
     "101": "work-session-folder",
@@ -164,7 +169,7 @@ def seed_legacy_profile(context, extension_id):
     page = context.new_page()
     try:
         page.goto(f"chrome-extension://{extension_id}/seed.html")
-        return page.evaluate("""async ({ delayKey, delayMs }) => {
+        return page.evaluate("""async ({ delayKey, delayMs, gateKey, gateValue }) => {
             // Old InfiniTabs called chrome.bookmarks.create({ title }) without parentId, landing in Other Bookmarks.
             const root = await chrome.bookmarks.create({ title: 'InfiniTabs Sessions' });
             const work = await chrome.bookmarks.create({ parentId: root.id, title: 'Work Session' });
@@ -176,7 +181,8 @@ def seed_legacy_profile(context, extension_id):
             await chrome.storage.local.set({
                 windowToSession: { '101': work.id, '102': personal.id, '103': work.id },
                 historySize: 50,
-                [delayKey]: delayMs
+                [delayKey]: delayMs,
+                [gateKey]: gateValue
             });
             await chrome.storage.local.remove('legacyMigration.v1');
             return {
@@ -189,7 +195,12 @@ def seed_legacy_profile(context, extension_id):
                 personalTab: { id: personalTab.id, title: personalTab.title, url: personalTab.url },
                 tree: await chrome.bookmarks.getTree()
             };
-        }""", {"delayKey": TEST_MIGRATION_DELAY_KEY, "delayMs": TEST_MIGRATION_DELAY_MS})
+        }""", {
+            "delayKey": TEST_MIGRATION_DELAY_KEY,
+            "delayMs": TEST_MIGRATION_DELAY_MS,
+            "gateKey": TEST_STARTUP_GATE_KEY,
+            "gateValue": TEST_STARTUP_GATE_VALUE
+        })
     finally:
         page.close()
 
@@ -237,18 +248,35 @@ def get_status(page):
 
 def phase_two_sidebar_and_live_usage(context, extension_id, seeded):
     # Exercise the guarded storage compare-and-set in a real profile: bind a currently open window's stored legacy
-    # reference to the Work folder id before background init runs; startup must bind that window fresh and migration
-    # must never overwrite that fresh UUID when it rewrites legacy windowToSession entries later.
+    # reference to the Work folder id before background init reads storage. The test-only startup gate seeded in
+    # phase 1 holds background initialization before its preference read until this injection is written, so the
+    # CAS collision key is guaranteed to be part of prepare()'s captured legacy entries instead of racing startup.
     worker = context.service_workers[0] if context.service_workers else context.wait_for_event("serviceworker", timeout=30000)
-    injected = worker.evaluate("""async (workFolderId) => {
+    injected = worker.evaluate("""async ({ workFolderId, gateKey, gateValue }) => {
+        const gateBefore = await chrome.storage.local.get(gateKey);
+        const startupGateHeld = Boolean(gateBefore && gateBefore[gateKey] === gateValue);
         const windows = await chrome.windows.getAll();
         const target = windows.find(win => win.type === 'normal') || windows[0];
         const stored = await chrome.storage.local.get('windowToSession');
         const map = { ...(stored.windowToSession || {}) };
         map[String(target.id)] = workFolderId;
         await chrome.storage.local.set({ windowToSession: map });
-        return { windowId: target.id, windowToSession: map };
-    }""", decoded_work_id(seeded))
+        const gateAfterWrite = await chrome.storage.local.get(gateKey);
+        const gateHeldThroughInjection = Boolean(gateAfterWrite && gateAfterWrite[gateKey] === gateValue);
+        await chrome.storage.local.remove(gateKey);
+        const gateAfterRelease = await chrome.storage.local.get(gateKey);
+        return {
+            windowId: target.id,
+            windowToSession: map,
+            startupGateHeld,
+            gateHeldThroughInjection,
+            startupGateCleared: !(gateKey in gateAfterRelease)
+        };
+    }""", {
+        "workFolderId": decoded_work_id(seeded),
+        "gateKey": TEST_STARTUP_GATE_KEY,
+        "gateValue": TEST_STARTUP_GATE_VALUE
+    })
     page = open_sidebar_with_observer(context, extension_id)
     evidence = {"injectedLegacyWindow": injected}
     # Wait until the sidebar has observed the determinate importing phase (it may pass through checking first).
@@ -441,6 +469,161 @@ def phase_three_resume(context, extension_id, seeded, phase_two_evidence):
     return evidence
 
 
+def seed_phase_four_reload_state(context, seeded):
+    worker = context.service_workers[0] if context.service_workers else context.wait_for_event("serviceworker", timeout=30000)
+    return worker.evaluate("""async ({ workFolderId, personalFolderId, delayKey, gateKey, gateValue }) => {
+        const lastKnownWorkspace = {
+            id: 'legacy-reload-workspace',
+            timestamp: Date.now(),
+            sessions: [
+                { sessionId: workFolderId, windowId: 101 },
+                { sessionId: personalFolderId, windowId: 102 }
+            ],
+            windowCount: 2,
+            sessionCount: 2,
+            isTrivial: false
+        };
+        await chrome.storage.local.remove(delayKey);
+        await chrome.storage.session.remove('infinitabs.workspaceReady');
+        await chrome.storage.local.set({
+            reloadOnRestart: true,
+            lastKnownWorkspace,
+            [gateKey]: gateValue
+        });
+        return { reloadOnRestart: true, lastKnownWorkspace, startupGateSeeded: true };
+    }""", {
+        "workFolderId": str(seeded["work"]["id"]),
+        "personalFolderId": str(seeded["personal"]["id"]),
+        "delayKey": TEST_MIGRATION_DELAY_KEY,
+        "gateKey": TEST_STARTUP_GATE_KEY,
+        "gateValue": TEST_STARTUP_GATE_PHASE4
+    })
+
+
+def phase_four_reload_legacy_workspace(context, extension_id, seeded, phase_three_evidence):
+    """Reload with reloadOnRestart and a lastKnownWorkspace containing raw legacy folder IDs.
+
+    The startup gate holds init before it reads storage until the extension page records initial windows and starts an
+    init-triggering status message; releasing the gate must not reject init with SESSION_NOT_FOUND, must translate the
+    workspace through background migration and then run the deferred restore to two UUID-bound windows.
+    """
+    worker = context.service_workers[0] if context.service_workers else context.wait_for_event("serviceworker", timeout=30000)
+    page = context.pages[0] if context.pages else context.new_page()
+    page.goto(f"chrome-extension://{extension_id}/seed.html")
+    initial = page.evaluate("""async ({ gateKey, gateValue }) => {
+        const windows = await chrome.windows.getAll();
+        const stored = await chrome.storage.local.get(['reloadOnRestart', 'lastKnownWorkspace', gateKey]);
+        const sessionStored = await chrome.storage.session.get(null);
+        return {
+            windowIds: windows.map(win => win.id),
+            stored,
+            sessionStored,
+            startupGateHeld: stored[gateKey] === gateValue
+        };
+    }""", {"gateKey": TEST_STARTUP_GATE_KEY, "gateValue": TEST_STARTUP_GATE_PHASE4})
+    record_initial = page.evaluate("""() => {
+        window.__phase4InitResponse = null;
+        window.__phase4InitError = null;
+        chrome.runtime.sendMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })
+            .then(response => {
+                window.__phase4InitResponse = response;
+                chrome.storage.session.set({ __phase4InitResponse: response }).catch(() => {});
+            })
+            .catch(error => {
+                window.__phase4InitError = String(error);
+                chrome.storage.session.set({ __phase4InitError: String(error) }).catch(() => {});
+            });
+        return true;
+    }""")
+    released = worker.evaluate("""async ({ gateKey }) => {
+        await chrome.storage.local.remove(gateKey);
+        const after = await chrome.storage.local.get(gateKey);
+        return !(gateKey in after);
+    }""", {"gateKey": TEST_STARTUP_GATE_KEY})
+
+    def read_final_state():
+        return worker.evaluate("""async () => {
+            const [windows, stored, sessionStored] = await Promise.all([
+                chrome.windows.getAll(),
+                chrome.storage.local.get(['windowToSession', 'lastKnownWorkspace', 'reloadOnRestart', 'legacyMigration.v1', 'legacyMigration.v1.pendingImport']),
+                chrome.storage.session.get(['__phase4InitResponse', '__phase4InitError'])
+            ]);
+            const openDb = () => new Promise((resolve, reject) => {
+                const request = indexedDB.open('infinitabs-core');
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error || new Error('indexedDB open failed'));
+            });
+            const db = await openDb();
+            const sessions = await new Promise((resolve, reject) => {
+                const tx = db.transaction('sessions', 'readonly');
+                const request = tx.objectStore('sessions').getAll();
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error || new Error('sessions getAll failed'));
+            });
+            db.close();
+            return {
+                windowIds: windows.map(win => win.id),
+                windowTypes: windows.map(win => win.type),
+                stored,
+                sessions: sessions.map(session => ({ sessionId: session.sessionId, name: session.name })),
+                initResponse: sessionStored.__phase4InitResponse || null,
+                initError: sessionStored.__phase4InitError || null
+            };
+        }""")
+
+    session_map = ((phase_three_evidence.get("dbState") or {}).get("stored", {}).get("legacyMigration.v1", {}) or {}).get("sessionMap", {}) or {}
+    work_uuid = session_map.get(str(seeded["work"]["id"]))
+    personal_uuid = session_map.get(str(seeded["personal"]["id"]))
+    raw_folder_ids = {str(seeded["work"]["id"]), str(seeded["personal"]["id"]), str(seeded["root"]["id"]), str(seeded["root"]["parentId"])} if seeded.get("root", {}).get("parentId") is not None else {str(seeded["work"]["id"]), str(seeded["personal"]["id"]), str(seeded["root"]["id"])}
+
+    initial_window_ids = {str(window_id) for window_id in initial.get("windowIds", [])}
+
+    def ready_state():
+        state = read_final_state()
+        if not state or state.get("initError") or not state.get("initResponse"):
+            return None
+        last_known = state["stored"].get("lastKnownWorkspace") or {}
+        workspace_entries = last_known.get("sessions", [])
+        workspace_ids = [entry.get("sessionId") for entry in workspace_entries]
+        workspace_window_ids = {str(entry.get("windowId")) for entry in workspace_entries}
+        final_window_ids = {str(window_id) for window_id in state["windowIds"]}
+        window_map = state["stored"].get("windowToSession") or {}
+        bound_ids = [window_map.get(str(window_id)) for window_id in state["windowIds"]]
+        # Wait for restoreWorkspace's final serialized persistence: replacement window IDs in lastKnownWorkspace,
+        # removed old bindings, and replaced windows all visible together (not just the intermediate creation phase).
+        if (len(state["windowIds"]) == 2
+                and workspace_window_ids == final_window_ids
+                and set(workspace_ids) == {work_uuid, personal_uuid}
+                and all(window_id not in window_map for window_id in initial_window_ids)
+                and all(bound_id in {work_uuid, personal_uuid} for bound_id in bound_ids)
+                and set(bound_ids) == {work_uuid, personal_uuid}):
+            return state
+        return None
+
+    try:
+        final_state = wait_for(ready_state, "reloadOnRestart legacy workspace deferred restore completion", timeout=25, interval=0.1)
+    except Exception as error:
+        return {
+            "initial": initial,
+            "recordInitialDispatched": record_initial,
+            "startupGateReleased": released,
+            "finalState": read_final_state(),
+            "expectedWorkSessionId": work_uuid,
+            "expectedPersonalSessionId": personal_uuid,
+            "rawFolderIds": sorted(raw_folder_ids),
+            "error": str(error)
+        }
+    return {
+        "initial": initial,
+        "recordInitialDispatched": record_initial,
+        "startupGateReleased": released,
+        "finalState": final_state,
+        "expectedWorkSessionId": work_uuid,
+        "expectedPersonalSessionId": personal_uuid,
+        "rawFolderIds": sorted(raw_folder_ids)
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts-dir", type=Path, default=None)
@@ -507,6 +690,34 @@ def main():
                 evidence["resumed_extension_id"] = resumed_id
                 phase_three = phase_three_resume(context, resumed_id, seeded, phase_two_evidence)
                 evidence["phaseThree"] = phase_three
+                evidence["phaseFourSeed"] = seed_phase_four_reload_state(context, seeded)
+            finally:
+                close_context(context)
+            time.sleep(0.5)
+            clear_worker_caches(profile)
+
+            # Playwright launches unpacked extensions with --load-extension and reports runtime.onInstalled on each
+            # profile relaunch, which a normal installed-extension browser restart does not do. Suppress only that
+            # listener in the disposable extension copy so phase 4 exercises the real onStartup/message startup path.
+            startup_runtime_copy = extension / "core" / "background-runtime.js"
+            installed_listener_line = "        chromeApi.runtime.onInstalled?.addListener(details => report(this.handleInstalled(details), 'onInstalled'));"
+            startup_runtime_source = startup_runtime_copy.read_text(encoding="utf-8")
+            if installed_listener_line in startup_runtime_source:
+                startup_runtime_copy.write_text(
+                    startup_runtime_source.replace(
+                        installed_listener_line,
+                        "        // Disposable phase-4 verifier copy: ignore Playwright unpacked-reload onInstalled so normal startup restore is exercised."
+                    ),
+                    encoding="utf-8"
+                )
+            # Phase 4: relaunch with reloadOnRestart and a legacy raw-ID lastKnownWorkspace. Init must stay responsive
+            # (never reject with SESSION_NOT_FOUND), migration must translate the workspace, then deferred restore runs.
+            context = launch_context(playwright, profile, extension, args.executable, args.headed)
+            try:
+                reload_id = get_extension_id(context)
+                evidence["reload_extension_id"] = reload_id
+                phase_four = phase_four_reload_legacy_workspace(context, reload_id, seeded, phase_three)
+                evidence["phaseFour"] = phase_four
             finally:
                 close_context(context)
 
@@ -581,6 +792,12 @@ def main():
             phase_two_window_map.get(str(phase_two_window_id)) == phase_two_fresh_session
             and phase_two_fresh_session != (phase_two_work_sessions[0].get("sessionId") if phase_two_work_sessions else None)
             and (not injected_collision_active or str((injected_two.get("windowToSession") or {}).get(str(phase_two_window_id))) == work_folder_id)
+        )
+        checks["phase2_legacy_binding_injection_synchronized_before_worker_storage_read"] = (
+            injected_two.get("startupGateHeld") is True
+            and injected_two.get("gateHeldThroughInjection") is True
+            and injected_two.get("startupGateCleared") is True
+            and injected_collision_active
         )
         phase_two_stored = phase_two_state.get("stored") or {}
         phase_two_checkpoint = phase_two_stored.get("legacyMigration.v1") or {}
@@ -723,6 +940,61 @@ def main():
         checks["phase3_sessions_list_contains_imported_and_live_sessions"] = (
             {"Work Session", "Personal"}.issubset({session.get("name") for session in ((phase_three.get("sessionsResponse") or {}).get("sessions") or [])})
             and any(session.get("sessionId") == phase_three_fresh for session in ((phase_three.get("sessionsResponse") or {}).get("sessions") or []))
+        )
+        # ------------------------------------------------------------------
+        # Phase 4 observations: reloadOnRestart legacy workspace does not brick init and restores translated UUIDs.
+        # ------------------------------------------------------------------
+        phase_four = evidence.get("phaseFour") or {}
+        pf_initial = phase_four.get("initial") or {}
+        pf_final = phase_four.get("finalState") or {}
+        pf_initial_stored = pf_initial.get("stored") or {}
+        pf_initial_workspace = pf_initial_stored.get("lastKnownWorkspace") or {}
+        pf_final_stored = pf_final.get("stored") or {}
+        pf_final_workspace = pf_final_stored.get("lastKnownWorkspace") or {}
+        pf_expected_work = phase_four.get("expectedWorkSessionId")
+        pf_expected_personal = phase_four.get("expectedPersonalSessionId")
+        pf_raw_ids = {str(item) for item in (phase_four.get("rawFolderIds") or [])}
+        pf_initial_workspace_ids = [str(entry.get("sessionId")) for entry in pf_initial_workspace.get("sessions", [])]
+        pf_final_workspace_ids = [str(entry.get("sessionId")) for entry in pf_final_workspace.get("sessions", [])]
+        pf_final_window_ids = [str(window_id) for window_id in pf_final.get("windowIds", [])]
+        pf_initial_window_ids = [str(window_id) for window_id in pf_initial.get("windowIds", [])]
+        pf_window_map = pf_final_stored.get("windowToSession") or {}
+        pf_bound_values = [pf_window_map.get(window_id) for window_id in pf_final_window_ids]
+        pf_init_response = pf_final.get("initResponse") or {}
+        checks["reload_on_restart_legacy_workspace_startup_gate_held_raw_workspace"] = (
+            pf_initial.get("startupGateHeld") is True
+            and pf_initial_stored.get("reloadOnRestart") is True
+            and set(pf_initial_workspace_ids) == {work_folder_id, personal_folder_id}
+            and phase_four.get("startupGateReleased") is True
+        )
+        checks["reload_on_restart_legacy_workspace_init_succeeds_without_session_not_found"] = (
+            pf_final.get("initError") is None
+            and isinstance(pf_init_response, dict)
+            and pf_init_response.get("ok") is True
+            and isinstance(pf_init_response.get("status"), dict)
+        )
+        checks["reload_on_restart_translates_legacy_workspace_to_uuid_sessions"] = (
+            isinstance(pf_expected_work, str)
+            and isinstance(pf_expected_personal, str)
+            and set(pf_final_workspace_ids) == {pf_expected_work, pf_expected_personal}
+            and not (set(pf_final_workspace_ids) & pf_raw_ids)
+            and len(pf_final_workspace.get("sessions", [])) == 2
+        )
+        checks["reload_on_restart_deferred_restore_replaces_window_with_two_uuid_bound_windows"] = (
+            len(pf_initial_window_ids) >= 1
+            and len(pf_final_window_ids) == 2
+            and set(pf_initial_window_ids).isdisjoint(set(pf_final_window_ids))
+            and all(window_id not in pf_window_map for window_id in pf_initial_window_ids)
+            and set(pf_bound_values) == {pf_expected_work, pf_expected_personal}
+            and all(str(value) not in pf_raw_ids for value in pf_window_map.values())
+            and pf_final_stored.get("reloadOnRestart") is True
+            and bool((pf_final_stored.get("legacyMigration.v1") or {}).get("done") is True)
+            and not pf_final_stored.get("legacyMigration.v1.pendingImport")
+        )
+        pf_final_sessions = pf_final.get("sessions") or []
+        checks["reload_on_restart_restore_keeps_single_imported_work_and_personal_sessions"] = (
+            len([session for session in pf_final_sessions if session.get("name") == "Work Session"]) == 1
+            and len([session for session in pf_final_sessions if session.get("name") == "Personal"]) == 1
         )
         evidence["checks"] = checks
         failed = [name for name, passed in checks.items() if not passed]

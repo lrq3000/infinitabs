@@ -1480,6 +1480,503 @@ test('guarded migration apply storage failure rejects without marking done and r
     assert.equal(harness.instrumentation.writes().length, 0);
 });
 
+test('explicit restore of a not-yet-reached legacy folder between migration folders is reused without duplicate sessions', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBookmarkTree(simulator);
+    const harness = await createHarness({
+        simulator,
+        storageData: { windowToSession: { '101': seeded.work.id, '102': seeded.personal.id } }
+    });
+    const restoreTarget = await harness.repo.createSession({ name: 'Restore Target' });
+    await restoreTarget.materialized;
+    const targetSessionId = restoreTarget.value.sessionId;
+    const importCalls = [];
+    const spyImporter = new Proxy(harness.importer, {
+        get(target, property) {
+            if (property === 'importInitialFromBookmarks') {
+                return async args => {
+                    importCalls.push(structuredClone(args));
+                    return target.importInitialFromBookmarks(args);
+                };
+            }
+            const value = Reflect.get(target, property, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+        }
+    });
+    let restoredBetweenFolders = false;
+    const result = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: spyImporter,
+        logger: harness.logger,
+        yieldToEventLoop: async () => {
+            if (!restoredBetweenFolders && importCalls.length === 1) {
+                restoredBetweenFolders = true;
+                await harness.importer.restoreSession({
+                    sessionId: targetSessionId,
+                    bookmarkFolderId: seeded.personal.id,
+                    confirmed: true
+                });
+            }
+            await new Promise(resolve => setTimeout(resolve, 0));
+        }
+    });
+
+    assert.equal(restoredBetweenFolders, true, 'test restored Personal after Work finished and before Personal was resolved');
+    assert.equal(result.ran, true);
+    assert.equal(result.migratedSessions, 2);
+    assert.deepEqual(
+        importCalls.map(args => args.sessionFolderIds[0]),
+        [seeded.work.id],
+        'Personal was already restored, so migration must reuse the restored binding without a second import'
+    );
+    assert.equal(harness.storage.data.windowToSession['102'], targetSessionId, 'legacy Personal reference maps to the restored session');
+    const workSessionId = harness.storage.data.windowToSession['101'];
+    assert.ok(workSessionId && workSessionId !== targetSessionId);
+    const sessions = await harness.repo.listSessions();
+    assert.equal(sessions.length, 2, 'no duplicate session is created for the concurrently restored folder');
+    assert.equal(sessions.filter(session => session.name === 'Personal').length, 1);
+    assert.equal(sessions.filter(session => session.name === 'Work Session').length, 1);
+    const personalNodes = await harness.driver.getAllByIndex('nodes', 'bySessionId', targetSessionId);
+    assert.equal(personalNodes.length, 1);
+    assert.equal(personalNodes[0].url, 'https://news.example/');
+    const personalContainers = (await harness.driver.readAll('shadowContainers'))
+        .filter(container => container.bookmarkContainerId === seeded.personal.id);
+    assert.equal(personalContainers.length, 1);
+    assert.equal(personalContainers[0].containerId, targetSessionId);
+    assert.equal(harness.storage.data['legacyMigration.v1'].done, true);
+    assert.equal(harness.instrumentation.writes().length, 0);
+});
+
+test('direct raw store admin writer between migration folders invalidates the shared shadow index without duplicate sessions', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBookmarkTree(simulator);
+    const harness = await createHarness({
+        simulator,
+        storageData: { windowToSession: { '101': seeded.work.id, '102': seeded.personal.id } }
+    });
+    const targetSessionId = await createExistingSession(harness.repo, 'Direct Admin Restore Target');
+    const importCalls = [];
+    const spyImporter = new Proxy(harness.importer, {
+        get(target, property) {
+            if (property === 'importInitialFromBookmarks') {
+                return async args => {
+                    importCalls.push(structuredClone(args));
+                    return target.importInitialFromBookmarks(args);
+                };
+            }
+            const value = Reflect.get(target, property, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+        }
+    });
+    let wroteAdminMapping = false;
+    const result = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: spyImporter,
+        logger: harness.logger,
+        yieldToEventLoop: async () => {
+            if (!wroteAdminMapping && importCalls.length === 1) {
+                wroteAdminMapping = true;
+                await harness.driver.runTransaction(['shadowContainers'], 'readwrite', tx => {
+                    tx.put('shadowContainers', {
+                        containerId: targetSessionId,
+                        bookmarkContainerId: seeded.personal.id,
+                        baseOrderHash: null,
+                        status: 'ok',
+                        updatedAt: 2
+                    });
+                });
+            }
+            await new Promise(resolve => setTimeout(resolve, 0));
+        }
+    });
+    assert.equal(wroteAdminMapping, true);
+    assert.equal(result.migratedSessions, 2);
+    assert.deepEqual(importCalls.map(args => args.sessionFolderIds[0]), [seeded.work.id]);
+    assert.equal(harness.storage.data.windowToSession['102'], targetSessionId);
+    const sessions = await harness.repo.listSessions();
+    assert.equal(sessions.length, 2, 'direct admin mapping is reused without creating a second folder session');
+    assert.ok(sessions.some(session => session.sessionId === targetSessionId));
+    assert.equal(sessions.filter(session => session.name === 'Personal').length, 0, 'no duplicate folder import session is created');
+    assert.equal(harness.instrumentation.writes().length, 0);
+});
+
+test('cancellation before pending recovery promotes a complete pending import instead of deleting it', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBookmarkTree(simulator);
+    const harness = await createHarness({ simulator, storageData: {} });
+    const mappings = await harness.importer.importInitialFromBookmarks({
+        rootBookmarkId: seeded.root.id,
+        sessionFolderIds: [seeded.personal.id],
+        forceNewSession: true,
+        allowTakeover: false
+    });
+    const completeSessionId = mappings[0].sessionId;
+    harness.storage.data.windowToSession = { '101': seeded.work.id, '102': seeded.personal.id };
+    harness.storage.data['legacyMigration.v1.pendingImport'] = {
+        legacyFolderId: seeded.personal.id,
+        bookmarkFolderId: seeded.personal.id,
+        sessionId: completeSessionId,
+        startedAt: 4321
+    };
+    let cleanupCalls = 0;
+    const originalCleanup = harness.repo.cleanupPendingImportSession.bind(harness.repo);
+    harness.repo.cleanupPendingImportSession = async (...args) => {
+        cleanupCalls += 1;
+        return originalCleanup(...args);
+    };
+
+    const result = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: harness.importer,
+        logger: harness.logger,
+        shouldContinue: async () => false
+    });
+
+    assert.equal(result.paused, true);
+    assert.equal(cleanupCalls, 0, 'a complete pending import must never be deleted before completeness checking');
+    assert.ok(await harness.repo.getSession(completeSessionId), 'complete pending session is preserved');
+    const stored = harness.storage.data;
+    assert.equal(Boolean(stored['legacyMigration.v1.pendingImport']), false, 'promoted pending folder clears its pointer');
+    assert.equal(stored['legacyMigration.v1'].sessionMap[seeded.personal.id], completeSessionId);
+    assert.equal(stored['legacyMigration.v1'].completedLegacyFolderIds.includes(seeded.personal.id), true);
+    assert.equal(stored['legacyMigration.v1'].done, false);
+    assert.equal(harness.instrumentation.writes().length, 0);
+});
+
+test('cancellation before incomplete pending recovery preserves pending pointer and re-drives the same session id on retry', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBookmarkTree(simulator);
+    const pendingId = '71000000-0000-4000-8000-000000000001';
+    const harness = await createHarness({
+        simulator,
+        storageData: {
+            windowToSession: { '101': seeded.work.id, '102': seeded.personal.id },
+            'legacyMigration.v1.pendingImport': {
+                legacyFolderId: seeded.work.id,
+                bookmarkFolderId: seeded.work.id,
+                sessionId: pendingId,
+                startedAt: 4321
+            }
+        }
+    });
+    await harness.driver.runTransaction(['nodes', 'shadowContainers'], 'readwrite', tx => {
+        tx.put('nodes', {
+            logicalId: 'partial-cancel-node',
+            sessionId: pendingId,
+            kind: 'tab',
+            containerId: pendingId,
+            label: 1048576,
+            revision: 0,
+            url: 'https://partial-cancel.example/',
+            title: 'Partial Cancel Tab'
+        });
+        tx.put('shadowContainers', {
+            containerId: pendingId,
+            bookmarkContainerId: seeded.work.id,
+            baseOrderHash: null,
+            status: 'ok',
+            updatedAt: 1
+        });
+    });
+    let cleanupCalls = 0;
+    const originalCleanup = harness.repo.cleanupPendingImportSession.bind(harness.repo);
+    harness.repo.cleanupPendingImportSession = async (...args) => {
+        cleanupCalls += 1;
+        return originalCleanup(...args);
+    };
+
+    const pausedRun = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: harness.importer,
+        logger: harness.logger,
+        shouldContinue: async () => false
+    });
+    assert.equal(pausedRun.paused, true);
+    assert.equal(cleanupCalls, 0, 'cancelled pause must not run destructive recovery cleanup');
+    const preservedPending = harness.storage.data['legacyMigration.v1.pendingImport'];
+    assert.ok(preservedPending && preservedPending.sessionId === pendingId, 'pending pointer keeps the checkpointed session id');
+    assert.equal(preservedPending.legacyFolderId, seeded.work.id);
+    assert.ok(await harness.driver.read('nodes', 'partial-cancel-node'), 'cancelled pause leaves partial rows for next recovery');
+
+    const importCalls = [];
+    const spyImporter = new Proxy(harness.importer, {
+        get(target, property) {
+            if (property === 'importInitialFromBookmarks') {
+                return async args => {
+                    importCalls.push(structuredClone(args));
+                    return target.importInitialFromBookmarks(args);
+                };
+            }
+            const value = Reflect.get(target, property, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+        }
+    });
+    const retry = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: spyImporter,
+        logger: harness.logger
+    });
+    assert.equal(retry.ran, true);
+    assert.equal(retry.migratedSessions, 2);
+    assert.ok(cleanupCalls >= 1, 'retry recovery cleaned the incomplete pending session');
+    const workImport = importCalls.find(args => args.sessionFolderIds?.[0] === seeded.work.id);
+    assert.ok(workImport);
+    assert.equal(workImport.sessionId, pendingId, 'retry re-drives the preserved checkpointed session id');
+    assert.equal(harness.storage.data.windowToSession['101'], pendingId);
+    assert.equal(await harness.driver.read('nodes', 'partial-cancel-node'), undefined);
+    assert.equal(harness.storage.data['legacyMigration.v1'].done, true);
+    assert.equal(Boolean(harness.storage.data['legacyMigration.v1.pendingImport']), false);
+    assert.deepEqual((await harness.repo.listSessions()).map(session => session.name).sort(), ['Personal', 'Work Session']);
+    assert.equal(harness.instrumentation.writes().length, 0);
+});
+
+test('complete pending import is preserved without destructive cleanup when shadow index cannot be loaded', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBookmarkTree(simulator);
+    const harness = await createHarness({ simulator, storageData: {} });
+    const mappings = await harness.importer.importInitialFromBookmarks({
+        rootBookmarkId: seeded.root.id,
+        sessionFolderIds: [seeded.personal.id],
+        forceNewSession: true,
+        allowTakeover: false
+    });
+    const completeSessionId = mappings[0].sessionId;
+    harness.storage.data.windowToSession = { '101': seeded.work.id, '102': seeded.personal.id };
+    harness.storage.data['legacyMigration.v1.pendingImport'] = {
+        legacyFolderId: seeded.personal.id,
+        bookmarkFolderId: seeded.personal.id,
+        sessionId: completeSessionId,
+        startedAt: 4321
+    };
+    let cleanupCalls = 0;
+    const originalCleanup = harness.repo.cleanupPendingImportSession.bind(harness.repo);
+    harness.repo.cleanupPendingImportSession = async (...args) => {
+        cleanupCalls += 1;
+        return originalCleanup(...args);
+    };
+    let failIndex = true;
+    const originalEnsureIndex = harness.importer.ensureShadowIndex.bind(harness.importer);
+    harness.importer.ensureShadowIndex = async (...args) => {
+        if (failIndex) throw new Error('simulated shadow index read failure');
+        return originalEnsureIndex(...args);
+    };
+
+    await assert.rejects(
+        () => runLegacyMigration({
+            repository: harness.repo,
+            chrome: harness.chrome,
+            importer: harness.importer,
+            logger: harness.logger
+        }),
+        error => error?.code === 'SHADOW_INDEX_UNAVAILABLE'
+    );
+    assert.equal(cleanupCalls, 0, 'unverified pending import must not be deleted when shadow mappings cannot be read');
+    assert.ok(await harness.repo.getSession(completeSessionId), 'complete pending session survives index failure');
+    const preservedPending = harness.storage.data['legacyMigration.v1.pendingImport'];
+    assert.ok(preservedPending && preservedPending.sessionId === completeSessionId, 'pending pointer survives index failure');
+    assert.equal(harness.storage.data['legacyMigration.v1']?.done ?? false, false);
+
+    failIndex = false;
+    const retry = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: harness.importer,
+        logger: harness.logger
+    });
+    assert.equal(retry.ran, true);
+    assert.equal(harness.storage.data.windowToSession['102'], completeSessionId);
+    assert.equal((await harness.repo.listSessions()).length, 2);
+    assert.equal(harness.storage.data['legacyMigration.v1'].done, true);
+});
+
+test('cleanup failure during a failed import preserves pending pointer and checkpointed session id for retry', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBookmarkTree(simulator);
+    const harness = await createHarness({ simulator, storageData: { windowToSession: { '101': seeded.work.id } } });
+    let capturedPendingId = null;
+    const importCalls = [];
+    let failWorkOnce = true;
+    const faultImporter = new Proxy(harness.importer, {
+        get(target, property) {
+            if (property === 'importInitialFromBookmarks') {
+                return async args => {
+                    importCalls.push(structuredClone(args));
+                    if (failWorkOnce && args.sessionFolderIds?.[0] === seeded.work.id) {
+                        failWorkOnce = false;
+                        capturedPendingId = args.sessionId;
+                        await harness.driver.runTransaction(['nodes'], 'readwrite', tx => {
+                            tx.put('nodes', {
+                                logicalId: 'partial-cleanup-node',
+                                sessionId: capturedPendingId,
+                                kind: 'tab',
+                                containerId: capturedPendingId,
+                                label: 1048576,
+                                revision: 0,
+                                url: 'https://partial-cleanup.example/',
+                                title: 'Partial Cleanup Tab'
+                            });
+                        });
+                        throw new Error('injected work import failure');
+                    }
+                    return target.importInitialFromBookmarks(args);
+                };
+            }
+            const value = Reflect.get(target, property, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+        }
+    });
+    let cleanupFailures = 0;
+    const originalCleanup = harness.repo.cleanupPendingImportSession.bind(harness.repo);
+    harness.repo.cleanupPendingImportSession = async (...args) => {
+        if (cleanupFailures === 0) {
+            cleanupFailures += 1;
+            throw new Error('injected cleanup failure');
+        }
+        return originalCleanup(...args);
+    };
+
+    await assert.rejects(
+        () => runLegacyMigration({
+            repository: harness.repo,
+            chrome: harness.chrome,
+            importer: faultImporter,
+            logger: harness.logger
+        }),
+        /injected cleanup failure/
+    );
+    assert.ok(capturedPendingId);
+    const pending = harness.storage.data['legacyMigration.v1.pendingImport'];
+    assert.ok(pending && pending.sessionId === capturedPendingId, 'cleanup failure preserves the pending pointer and session id');
+    assert.equal(pending.legacyFolderId, seeded.work.id);
+    assert.ok(await harness.driver.read('nodes', 'partial-cleanup-node'), 'partial rows remain until cleanup succeeds');
+    assert.equal(harness.storage.data['legacyMigration.v1']?.done ?? false, false);
+
+    const retry = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: faultImporter,
+        logger: harness.logger
+    });
+    assert.equal(retry.ran, true);
+    assert.equal(cleanupFailures, 1);
+    assert.equal(harness.storage.data.windowToSession['101'], capturedPendingId, 'retry re-drives the preserved pending session id');
+    assert.equal(await harness.driver.read('nodes', 'partial-cleanup-node'), undefined);
+    assert.equal(harness.storage.data['legacyMigration.v1'].done, true);
+    assert.equal(Boolean(harness.storage.data['legacyMigration.v1.pendingImport']), false);
+    assert.deepEqual((await harness.repo.listSessions()).map(session => session.name).sort(), ['Personal', 'Work Session']);
+    assert.equal(harness.instrumentation.writes().length, 0);
+});
+
+test('failed folder import with successful cleanup preserves pending pointer so retry re-drives the exact pending session id', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBookmarkTree(simulator);
+    const harness = await createHarness({ simulator, storageData: { windowToSession: { '101': seeded.work.id } } });
+    let capturedPendingId = null;
+    let failWorkOnce = true;
+    const faultImporter = new Proxy(harness.importer, {
+        get(target, property) {
+            if (property === 'importInitialFromBookmarks') {
+                return async args => {
+                    if (failWorkOnce && args.sessionFolderIds?.[0] === seeded.work.id) {
+                        failWorkOnce = false;
+                        capturedPendingId = args.sessionId;
+                        await harness.driver.runTransaction(['nodes'], 'readwrite', tx => {
+                            tx.put('nodes', {
+                                logicalId: 'partial-success-cleanup-node',
+                                sessionId: capturedPendingId,
+                                kind: 'tab',
+                                containerId: capturedPendingId,
+                                label: 1048576,
+                                revision: 0,
+                                url: 'https://partial-success-cleanup.example/',
+                                title: 'Partial Success Cleanup Tab'
+                            });
+                        });
+                        throw new Error('injected work import failure for cleanup success');
+                    }
+                    return target.importInitialFromBookmarks(args);
+                };
+            }
+            const value = Reflect.get(target, property, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+        }
+    });
+
+    await assert.rejects(
+        () => runLegacyMigration({
+            repository: harness.repo,
+            chrome: harness.chrome,
+            importer: faultImporter,
+            logger: harness.logger
+        }),
+        /injected work import failure for cleanup success/
+    );
+    assert.ok(capturedPendingId);
+    const pending = harness.storage.data['legacyMigration.v1.pendingImport'];
+    assert.ok(pending && pending.sessionId === capturedPendingId, 'cleanup success still preserves pending pointer for exact-id retry');
+    assert.equal(await harness.driver.read('nodes', 'partial-success-cleanup-node'), undefined);
+    assert.equal(await harness.repo.getSession(capturedPendingId), null);
+
+    const retry = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: faultImporter,
+        logger: harness.logger
+    });
+    assert.equal(retry.ran, true);
+    assert.equal(harness.storage.data.windowToSession['101'], capturedPendingId, 'retry re-drives the exact pending session id after cleanup success');
+    assert.equal(harness.storage.data['legacyMigration.v1'].done, true);
+    assert.equal(Boolean(harness.storage.data['legacyMigration.v1.pendingImport']), false);
+    assert.deepEqual((await harness.repo.listSessions()).map(session => session.name).sort(), ['Personal', 'Work Session']);
+    assert.equal(harness.instrumentation.writes().length, 0);
+});
+
+test('legacy reference to a bookmark folder outside matching roots is treated as stale without reading its subtree', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const root = await simulator.create({ parentId: '1', title: 'InfiniTabs Sessions' });
+    const work = await simulator.create({ parentId: root.id, title: 'Work Session' });
+    await simulator.create({ parentId: work.id, title: 'Work tab', url: 'https://work.example/' });
+    const personal = await simulator.create({ parentId: root.id, title: 'Personal' });
+    await simulator.create({ parentId: personal.id, title: 'Personal tab', url: 'https://personal.example/' });
+    const unrelated = await simulator.create({ parentId: '1', title: 'Unrelated User Folder' });
+    await simulator.create({ parentId: unrelated.id, title: 'User Bookmark', url: 'https://unrelated.example/' });
+    const harness = await createHarness({
+        simulator,
+        storageData: { windowToSession: { '101': work.id, '102': unrelated.id } }
+    });
+    harness.instrumentation.calls.length = 0;
+    const result = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: harness.importer,
+        logger: harness.logger
+    });
+    assert.equal(result.ran, true);
+    assert.equal(result.migratedSessions, 2);
+    assert.equal(result.warnings.length, 1);
+    assert.match(result.warnings[0], new RegExp(String(unrelated.id)));
+    const subtreeIds = harness.instrumentation.calls
+        .filter(call => call.method === 'getSubTree')
+        .map(call => String(call.args[0]))
+        .sort();
+    assert.deepEqual(subtreeIds, [String(work.id), String(personal.id)].sort(), 'outside-root folder subtree is never read');
+    assert.equal(harness.storage.data.windowToSession['101'] && harness.storage.data.windowToSession['101'] !== work.id, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(harness.storage.data.windowToSession, '102'), false);
+    const checkpoint = harness.storage.data['legacyMigration.v1'];
+    assert.equal(Object.prototype.hasOwnProperty.call(checkpoint.sessionMap, unrelated.id), false);
+    const sessions = await harness.repo.listSessions();
+    assert.deepEqual(sessions.map(session => session.name).sort(), ['Personal', 'Work Session']);
+    const nodes = await harness.driver.readAll('nodes');
+    assert.equal(nodes.some(node => node.url === 'https://unrelated.example/'), false);
+    assert.equal(harness.storage.data['legacyMigration.v1'].done, true);
+    assert.equal(harness.instrumentation.writes().length, 0);
+});
+
 test('importBookmarkPlan writes the session row last and cleanupPendingImportSession removes only the explicit session', async () => {
     const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
     const seeded = await seedBookmarkTree(simulator);

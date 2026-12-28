@@ -351,6 +351,30 @@ export class BookmarkImporter {
                 if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
                 throw new Error('BookmarkImporter requires an injected createUuid function when crypto.randomUUID is unavailable');
             };
+        // Serializes complete admin import/restore operations (including mapping replacement) on this importer so an
+        // explicit restore cannot interleave with a background migration folder import.
+        this._adminTail = Promise.resolve();
+        // Local mapping-write counter combined with the shadow store's committed-transaction revision (when exposed)
+        // so shared shadow indexes can be invalidated by any importer or direct admin mapping writer.
+        this._mappingRevision = 0;
+    }
+
+    _runAdminExclusive(task) {
+        const run = this._adminTail.then(task, task);
+        this._adminTail = run.then(() => undefined, () => undefined);
+        return run;
+    }
+
+    _markShadowMappingsChanged() {
+        this._mappingRevision += 1;
+    }
+
+    /** Current token identifying the committed shadow mapping state observed through this importer and its store. */
+    getShadowMappingRevision() {
+        const storeRevision = Number.isFinite(this._shadowStore?.shadowMappingRevision)
+            ? this._shadowStore.shadowMappingRevision
+            : 0;
+        return `${this._mappingRevision}:${storeRevision}`;
     }
 
     /**
@@ -388,16 +412,27 @@ export class BookmarkImporter {
         };
     }
 
-    /** Loads shadowContainers and shadowLinks into a shared index once per migration/import batch. */
+    /**
+     * Loads shadowContainers and shadowLinks into a shared index once per migration/import batch, and reloads it when
+     * the mapping revision token changes (for example after an explicit restore or another admin writer commits).
+     */
     async ensureShadowIndex(index = null) {
         const target = index ?? this.createShadowIndex();
-        if (target.loaded) return target;
+        const revisionAtLoadStart = this.getShadowMappingRevision();
+        if (target.loaded && target.mappingRevision === revisionAtLoadStart) return target;
+        target.containersByBookmark.clear();
+        target.containersByContainerId.clear();
+        target.linksByBookmark.clear();
+        target.loaded = false;
         const [containers, links] = await Promise.all([
             this._shadowStore.readAll('shadowContainers'),
             this._shadowStore.readAll('shadowLinks')
         ]);
         for (const container of Array.isArray(containers) ? containers : []) this._indexShadowContainer(target, container);
         for (const link of Array.isArray(links) ? links : []) this._indexShadowLink(target, link);
+        // Record the token captured before reading; a concurrent mapping write during the reads leaves the index stale
+        // and forces a fresh reload on the next ensureShadowIndex call.
+        target.mappingRevision = revisionAtLoadStart;
         target.loaded = true;
         return target;
     }
@@ -539,6 +574,7 @@ export class BookmarkImporter {
         if (shadowIndex) for (const link of mapping.links) this._indexShadowLink(shadowIndex, link);
         await this._putRecordsInBatches('shadowContainers', containers, batchSize);
         if (shadowIndex) for (const container of containers) this._indexShadowContainer(shadowIndex, container);
+        this._markShadowMappingsChanged();
         return { links: mapping.links, containers };
     }
 
@@ -651,6 +687,7 @@ export class BookmarkImporter {
                 for (const bookmarkId of linkSlice) this._unindexShadowLink(shadowIndex, bookmarkId);
                 for (const containerId of containerSlice) this._unindexShadowContainerById(shadowIndex, containerId);
             }
+            this._markShadowMappingsChanged();
         }
         if (cleanupOutbox) {
             const newLogicalIds = new Set([
@@ -700,7 +737,12 @@ export class BookmarkImporter {
      * already bound in shadowContainers to an existing session requires explicit allowTakeover: true and replaces the
      * old session mapping/outbox rows without leaving two sessions bound to one folder.
      */
-    async importInitialFromBookmarks({
+    async importInitialFromBookmarks(options = {}) {
+        // Serialize complete admin imports/restores so mapping replacements never interleave with background migration.
+        return this._runAdminExclusive(() => this._importInitialFromBookmarksCore(options));
+    }
+
+    async _importInitialFromBookmarksCore({
         rootBookmarkId,
         sessionFolderIds = null,
         forceNewSession = false,
@@ -810,13 +852,21 @@ export class BookmarkImporter {
                         tx.delete('shadowContainers', existingContainer.containerId);
                     }
                 });
-                if (existingContainer.containerId !== plan.sessionPlan.sessionId) this._unindexShadowContainer(index, existingContainer);
+                if (existingContainer.containerId !== plan.sessionPlan.sessionId) {
+                    this._unindexShadowContainer(index, existingContainer);
+                    this._markShadowMappingsChanged();
+                }
             }
             mappings.push({
                 sessionId: plan.sessionPlan.sessionId,
                 bookmarkFolderId: plan.sessionPlan.bookmarkContainerId,
                 nodeCount: result?.nodeCount ?? (plan.groupNodes.length + plan.tabNodes.length)
             });
+        }
+        if (index) {
+            // Shared index was updated incrementally for this operation's own writes; align its token to the current
+            // revision so only external admin/restore writes trigger a full reload before the next folder.
+            index.mappingRevision = this.getShadowMappingRevision();
         }
         return mappings;
     }
@@ -825,7 +875,11 @@ export class BookmarkImporter {
      * Explicit confirmed restore of one bookmark session folder. Replaces only the target sessionId's logical nodes
      * and shadow mappings, then conditionally clears exportOutbox rows for that session's previous logicalIds only.
      */
-    async restoreSession({ sessionId, bookmarkFolderId, confirmed = false, allowTakeover = false } = {}) {
+    async restoreSession(options = {}) {
+        return this._runAdminExclusive(() => this._restoreSessionCore(options));
+    }
+
+    async _restoreSessionCore({ sessionId, bookmarkFolderId, confirmed = false, allowTakeover = false } = {}) {
         if (confirmed !== true) {
             const error = new Error('restoreSession requires confirmed: true before replacing a session');
             error.code = 'CONFIRMATION_REQUIRED';
