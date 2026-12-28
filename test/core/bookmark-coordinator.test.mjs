@@ -3663,3 +3663,24 @@ test('resolveConflict rejects with retryable BOOKMARK_SHADOW_BUSY while external
     const resolved = await coordinator.resolveConflict('fenced-conflict', 'dismiss-keep-detached');
     assert.equal(resolved.status, 'resolved');
 });
+
+test('setEnabled(true) rejects with retryable BOOKMARK_SHADOW_BUSY while external maintenance fence is active without changing settings', async () => {
+    const harness = await createHarness({ settings: { enabled: false } });
+    const { coordinator } = harness;
+    await coordinator.init();
+    const before = coordinator.getSettings();
+    await coordinator.beginExternalMaintenance('legacy-migration');
+    try {
+        await assert.rejects(
+            () => coordinator.setEnabled(true),
+            error => error?.code === 'BOOKMARK_SHADOW_BUSY' && error?.retryable === true
+        );
+        assert.deepEqual(coordinator.getSettings(), before, 'busy rejection leaves settings unchanged');
+        assert.equal(coordinator.getSettings().enabled, false);
+    } finally {
+        coordinator.endExternalMaintenance();
+    }
+    await coordinator.setEnabled(true);
+    assert.equal(coordinator.getSettings().enabled, true);
+    await coordinator.dispose();
+});

@@ -365,8 +365,9 @@ export class BookmarkImporter {
         return run;
     }
 
-    _markShadowMappingsChanged() {
+    _markShadowMappingsChanged(writeTracker = null) {
         this._mappingRevision += 1;
+        if (writeTracker) writeTracker.mappingMarks += 1;
     }
 
     /** Current token identifying the committed shadow mapping state observed through this importer and its store. */
@@ -375,6 +376,34 @@ export class BookmarkImporter {
             ? this._shadowStore.shadowMappingRevision
             : 0;
         return `${this._mappingRevision}:${storeRevision}`;
+    }
+
+    _parseShadowMappingRevision(token) {
+        const [mappingPart, storePart] = String(token ?? '').split(':');
+        const mappingRevision = Number(mappingPart);
+        const storeRevision = Number(storePart);
+        return {
+            mappingRevision: Number.isFinite(mappingRevision) ? mappingRevision : this._mappingRevision,
+            storeRevision: Number.isFinite(storeRevision) ? storeRevision : 0
+        };
+    }
+
+    /**
+     * Aligns a shared index token only when this operation's own expected counter increments account for every
+     * committed mapping change since the index was loaded. If an external admin/raw writer advanced the store
+     * revision in flight, the token stays at its stale baseline so the next ensureShadowIndex reloads all mappings
+     * instead of trusting an incrementally updated index that never observed the external row.
+     */
+    _reconcileShadowIndexRevision(index, baselineRevision, writeTracker) {
+        if (!index || !baselineRevision) return;
+        const current = this._parseShadowMappingRevision(this.getShadowMappingRevision());
+        const storeRevisionExposed = Number.isFinite(this._shadowStore?.shadowMappingRevision);
+        const expectedMappingRevision = baselineRevision.mappingRevision + writeTracker.mappingMarks;
+        const expectedStoreRevision = baselineRevision.storeRevision
+            + (storeRevisionExposed ? writeTracker.storeTransactions : 0);
+        if (current.mappingRevision === expectedMappingRevision && current.storeRevision === expectedStoreRevision) {
+            index.mappingRevision = this.getShadowMappingRevision();
+        }
     }
 
     /**
@@ -554,27 +583,29 @@ export class BookmarkImporter {
         return hashes;
     }
 
-    async _putRecordsInBatches(storeName, records, batchSize = 200) {
+    async _putRecordsInBatches(storeName, records, batchSize = 200, writeTracker = null) {
+        const touchesMapping = storeName === 'shadowLinks' || storeName === 'shadowContainers';
         for (let offset = 0; offset < records.length; offset += batchSize) {
             const slice = records.slice(offset, offset + batchSize);
             await this._shadowStore.runTransaction([storeName], 'readwrite', tx => {
                 for (const record of slice) tx.put(storeName, record);
             });
+            if (writeTracker && touchesMapping) writeTracker.storeTransactions += 1;
         }
     }
 
-    async _writeSessionShadowMappings(plan, batchSize = 200, { shadowIndex = null } = {}) {
+    async _writeSessionShadowMappings(plan, batchSize = 200, { shadowIndex = null, writeTracker = null } = {}) {
         const mapping = collectSessionLinksForShadowContainers(plan, { now: this._now(), validated: true });
         const orderHashes = await this._deriveContainerOrderHashes(plan);
         const containers = mapping.containers.map(container => ({
             ...container,
             baseOrderHash: orderHashes.get(container.containerId) ?? null
         }));
-        await this._putRecordsInBatches('shadowLinks', mapping.links, batchSize);
+        await this._putRecordsInBatches('shadowLinks', mapping.links, batchSize, writeTracker);
         if (shadowIndex) for (const link of mapping.links) this._indexShadowLink(shadowIndex, link);
-        await this._putRecordsInBatches('shadowContainers', containers, batchSize);
+        await this._putRecordsInBatches('shadowContainers', containers, batchSize, writeTracker);
         if (shadowIndex) for (const container of containers) this._indexShadowContainer(shadowIndex, container);
-        this._markShadowMappingsChanged();
+        this._markShadowMappingsChanged(writeTracker);
         return { links: mapping.links, containers };
     }
 
@@ -667,8 +698,8 @@ export class BookmarkImporter {
     }
 
     /** Removes stale target-session shadowLinks/shadowContainers and conditionally clears superseded old outbox rows. */
-    async _replaceSessionShadowMappings(plan, previousState, { cleanupOutbox = true, batchSize = 200, shadowIndex = null } = {}) {
-        const written = await this._writeSessionShadowMappings(plan, batchSize, { shadowIndex });
+    async _replaceSessionShadowMappings(plan, previousState, { cleanupOutbox = true, batchSize = 200, shadowIndex = null, writeTracker = null } = {}) {
+        const written = await this._writeSessionShadowMappings(plan, batchSize, { shadowIndex, writeTracker });
         const newLinkBookmarkIds = new Set(written.links.map(link => link.bookmarkId));
         const newContainerIds = new Set(written.containers.map(container => container.containerId));
         const staleLinkBookmarkIds = [...new Set(previousState.oldLinks.map(link => link.bookmarkId))]
@@ -683,11 +714,12 @@ export class BookmarkImporter {
                 for (const bookmarkId of linkSlice) tx.delete('shadowLinks', bookmarkId);
                 for (const containerId of containerSlice) tx.delete('shadowContainers', containerId);
             });
+            if (writeTracker) writeTracker.storeTransactions += 1;
             if (shadowIndex) {
                 for (const bookmarkId of linkSlice) this._unindexShadowLink(shadowIndex, bookmarkId);
                 for (const containerId of containerSlice) this._unindexShadowContainerById(shadowIndex, containerId);
             }
-            this._markShadowMappingsChanged();
+            this._markShadowMappingsChanged(writeTracker);
         }
         if (cleanupOutbox) {
             const newLogicalIds = new Set([
@@ -766,6 +798,10 @@ export class BookmarkImporter {
         }
         // One shared index makes shadowContainers/shadowLinks lookups O(1) across folders and across batches.
         const index = await this.ensureShadowIndex(shadowIndex ?? this.createShadowIndex());
+        const indexBaselineRevision = index ? this._parseShadowMappingRevision(index.mappingRevision) : null;
+        // Counts only this import operation's own mapping transactions/marks so end-of-import token alignment can
+        // distinguish our incremental index updates from external writes committed while this operation was awaiting.
+        const writeTracker = { mappingMarks: 0, storeTransactions: 0 };
 
         // Resolve the selected session folders and their subtrees exactly once. Callers that already read folder
         // subtrees (legacy migration) pass sessionFolderSubtrees to avoid a whole-root scan and duplicate reads.
@@ -844,7 +880,7 @@ export class BookmarkImporter {
             // Always clear superseded target/takeover-session outbox rows (conditionally on captured seq inside
             // domain.runExclusive): forceNewSession reassigns reused bookmarkIds to fresh logical nodes, so retaining the
             // old session's pending upsert rows could later export old nodes into bookmarks now owned by the new session.
-            await this._replaceSessionShadowMappings(plan, previousState, { cleanupOutbox: true, shadowIndex: index });
+            await this._replaceSessionShadowMappings(plan, previousState, { cleanupOutbox: true, shadowIndex: index, writeTracker });
             if (forceNewSession && existingContainer) {
                 // Explicit forceNewSession takeover replaces the old folder binding record; old session nodes remain saved but detached.
                 await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => {
@@ -852,9 +888,10 @@ export class BookmarkImporter {
                         tx.delete('shadowContainers', existingContainer.containerId);
                     }
                 });
+                writeTracker.storeTransactions += 1;
                 if (existingContainer.containerId !== plan.sessionPlan.sessionId) {
                     this._unindexShadowContainer(index, existingContainer);
-                    this._markShadowMappingsChanged();
+                    this._markShadowMappingsChanged(writeTracker);
                 }
             }
             mappings.push({
@@ -864,9 +901,10 @@ export class BookmarkImporter {
             });
         }
         if (index) {
-            // Shared index was updated incrementally for this operation's own writes; align its token to the current
-            // revision so only external admin/restore writes trigger a full reload before the next folder.
-            index.mappingRevision = this.getShadowMappingRevision();
+            // Shared index was updated incrementally for this operation's own writes. Align its token only when own
+            // increments account for the committed revision; an external in-flight write leaves the token stale so
+            // the next ensureShadowIndex reloads rather than hiding that writer and importing a duplicate folder.
+            this._reconcileShadowIndexRevision(index, indexBaselineRevision, writeTracker);
         }
         return mappings;
     }

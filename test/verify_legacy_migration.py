@@ -535,6 +535,18 @@ def phase_four_reload_legacy_workspace(context, extension_id, seeded, phase_thre
             });
         return true;
     }""")
+    # The message listener awaits runtime init, which is blocked on the startup gate key. Give the worker wake/message
+    # delivery time to reach that wait and record that the request is still unanswered while the gate is demonstrably
+    # present; this complements the deterministic Node startup-gate blocking test.
+    page.wait_for_timeout(200)
+    pending_while_gate_held = page.evaluate("""async ({ gateKey, gateValue }) => {
+        const stored = await chrome.storage.local.get([gateKey]);
+        return {
+            startupGateStillHeld: stored[gateKey] === gateValue,
+            initResponse: window.__phase4InitResponse,
+            initError: window.__phase4InitError
+        };
+    }""", {"gateKey": TEST_STARTUP_GATE_KEY, "gateValue": TEST_STARTUP_GATE_PHASE4})
     released = worker.evaluate("""async ({ gateKey }) => {
         await chrome.storage.local.remove(gateKey);
         const after = await chrome.storage.local.get(gateKey);
@@ -606,6 +618,7 @@ def phase_four_reload_legacy_workspace(context, extension_id, seeded, phase_thre
         return {
             "initial": initial,
             "recordInitialDispatched": record_initial,
+            "pendingWhileGateHeld": pending_while_gate_held,
             "startupGateReleased": released,
             "finalState": read_final_state(),
             "expectedWorkSessionId": work_uuid,
@@ -616,6 +629,7 @@ def phase_four_reload_legacy_workspace(context, extension_id, seeded, phase_thre
     return {
         "initial": initial,
         "recordInitialDispatched": record_initial,
+        "pendingWhileGateHeld": pending_while_gate_held,
         "startupGateReleased": released,
         "finalState": final_state,
         "expectedWorkSessionId": work_uuid,
@@ -966,6 +980,12 @@ def main():
             and pf_initial_stored.get("reloadOnRestart") is True
             and set(pf_initial_workspace_ids) == {work_folder_id, personal_folder_id}
             and phase_four.get("startupGateReleased") is True
+        )
+        pf_pending = phase_four.get("pendingWhileGateHeld") or {}
+        checks["reload_on_restart_init_request_stays_pending_while_gate_held"] = (
+            pf_pending.get("startupGateStillHeld") is True
+            and pf_pending.get("initResponse") is None
+            and pf_pending.get("initError") is None
         )
         checks["reload_on_restart_legacy_workspace_init_succeeds_without_session_not_found"] = (
             pf_final.get("initError") is None

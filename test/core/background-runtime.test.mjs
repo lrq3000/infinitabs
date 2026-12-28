@@ -9,7 +9,7 @@ import { ChromeBookmarkSimulator } from '../helpers/chrome-bookmark-simulator.js
 import { BookmarkGateway } from '../../src/core/bookmark-gateway.js';
 import { LogicalRepository } from '../../src/core/logical-repository.js';
 import { RecencyStore } from '../../src/mru/store.js';
-import { createShadowLinkBookmarkResolver } from '../../src/mru/wiring.js';
+import { createShadowLinkBookmarkResolver, createMruChromeAdapter } from '../../src/mru/wiring.js';
 import * as realLegacyMigrationModule from '../../src/core/legacy-migration.js';
 import {
     BackgroundRuntime,
@@ -3306,4 +3306,308 @@ test('legacy reloadOnRestart migration failure keeps fresh windows usable and re
     }, 5000);
     assert.equal(chrome._windows.size, 2);
     assert.equal(chrome._windows.has(1), false);
+});
+
+test('deferred reloadOnRestart restore keeps the captured legacy snapshot when background workspace tracking overwrites lastKnownWorkspace', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBackgroundLegacyBookmarks(simulator);
+    const gateway = new BookmarkGateway({ chrome: { bookmarks: simulator } });
+    const originalGetSubTree = gateway.getSubTree.bind(gateway);
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseGate;
+    const gate = new Promise(resolve => { releaseGate = resolve; });
+    let gateHit = false;
+    gateway.getSubTree = async id => {
+        if (!gateHit) {
+            gateHit = true;
+            enteredResolve();
+            await gate;
+        }
+        return originalGetSubTree(id);
+    };
+    const lastKnownWorkspace = {
+        id: 'legacy-last-workspace-race',
+        timestamp: 84,
+        sessions: [
+            { sessionId: seeded.work.id, windowId: 1 },
+            { sessionId: seeded.personal.id, windowId: 2 }
+        ],
+        windowCount: 2,
+        sessionCount: 2,
+        isTrivial: false
+    };
+    const chrome = new FakeChrome({
+        windows: [{ id: 1 }],
+        tabs: [{ id: 12, windowId: 1, url: 'https://legacy-reload-race.example/', title: 'Legacy Reload Race', active: true }],
+        storage: {
+            reloadOnRestart: true,
+            windowToSession: { '1': seeded.work.id },
+            lastKnownWorkspace,
+            bookmarkShadow: { enabled: true }
+        }
+    });
+    const coordinator = createFakeShadowCoordinator({ enabled: true });
+    const { runtime } = createRuntime({
+        chrome,
+        gateway,
+        bookmarkShadow: coordinator,
+        legacyMigration: realLegacyMigrationModule
+    });
+    try {
+        await settleWithin(runtime.init({ isStartup: true }), 1500, 'runtime.init() with deferred legacy workspace race');
+        await settleWithin(entered, 1500, 'background legacy migration to pause before tracking race');
+        const freshSessionId = runtime.sessionService.getWindowSession(1);
+        assert.ok(freshSessionId && freshSessionId !== seeded.work.id);
+
+        // A bounds change schedules real workspace tracking while the deferred legacy snapshot is still waiting for translation.
+        runtime.handleBoundsChanged({ id: 1 });
+        await waitUntil(() => {
+            const stored = chrome.localStorage.dump().lastKnownWorkspace;
+            return stored?.sessions?.length === 1 && stored.sessions[0].sessionId === freshSessionId;
+        }, 3000);
+
+        releaseGate();
+        await waitUntil(async () => (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status.phase === 'done', 5000);
+        const checkpoint = chrome.localStorage.dump()['legacyMigration.v1'];
+        const workSessionId = checkpoint.sessionMap[seeded.work.id];
+        const personalSessionId = checkpoint.sessionMap[seeded.personal.id];
+        assert.ok(workSessionId && personalSessionId);
+        await waitUntil(() => {
+            const values = Object.values(runtime.sessionService.windowToSession);
+            return values.includes(workSessionId) && values.includes(personalSessionId) && !values.includes(freshSessionId);
+        }, 5000);
+
+        assert.equal(chrome._windows.size, 2, 'deferred restore restores the original two-session legacy workspace despite later tracking');
+        assert.equal(chrome._windows.has(1), false);
+        assert.deepEqual(
+            Object.values(runtime.sessionService.windowToSession).sort(),
+            [workSessionId, personalSessionId].sort()
+        );
+        const finalWorkspace = chrome.localStorage.dump().lastKnownWorkspace;
+        assert.deepEqual(
+            finalWorkspace.sessions.map(entry => entry.sessionId).sort(),
+            [workSessionId, personalSessionId].sort()
+        );
+        assert.equal(finalWorkspace.sessions.some(entry => entry.sessionId === freshSessionId), false);
+    } finally {
+        releaseGate?.();
+    }
+});
+
+test('RESOLVE_BOOKMARK_CONFLICT leaves no MRU recovery entries when fenced before or during capture', async () => {
+    const chrome = new FakeChrome({
+        windows: [],
+        storage: {
+            bookmarkShadow: { enabled: false },
+            'mru.v1.recoveryEnabled': true
+        }
+    });
+    const { runtime } = createRuntime({
+        chrome,
+        mruWiring: { createMruChromeAdapter }
+    });
+    await runtime.init({ isInstallation: true });
+    await runtime.mru.recoveryStore.ready();
+    runtime.liveSync.stop();
+
+    const sessionReceipt = await runtime.repository.createSession({ name: 'Recovery Conflict Session' });
+    await sessionReceipt.materialized;
+    const sessionId = sessionReceipt.value.sessionId;
+    const tabReceipt = await runtime.repository.createTab({
+        sessionId,
+        containerId: sessionId,
+        url: 'https://recovery-conflict.example/',
+        title: 'Recovery Conflict Tab'
+    });
+    await tabReceipt.materialized;
+    const logicalId = tabReceipt.value.logicalId;
+    chrome.addWindow({ id: 1 });
+    chrome.addTab({ id: 901, windowId: 1, url: 'https://recovery-conflict.example/', title: 'Recovery Conflict Tab', active: true });
+    const linkReceipt = await runtime.repository.attachLive({
+        nativeTabId: 901,
+        windowId: 1,
+        nativeGroupId: -1,
+        lastKnownIndex: 0,
+        lastKnownUrl: 'https://recovery-conflict.example/',
+        lastKnownTitle: 'Recovery Conflict Tab'
+    }, logicalId);
+    await linkReceipt.materialized;
+    await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+        tx.put('shadowConflicts', {
+            conflictId: 'recovery-fenced-conflict',
+            type: 'delete',
+            logicalId,
+            bookmarkId: 'bm-recovery-fenced',
+            status: 'pending',
+            createdAt: 1
+        });
+    });
+    const recoveryStorageEntries = () => Object.entries(chrome.localStorage.dump())
+        .filter(([key]) => key.startsWith('mru.v1.deleted.'));
+
+    const realCapture = runtime.mru.captureLogicalDeletion.bind(runtime.mru);
+    const captures = [];
+    runtime.mru.captureLogicalDeletion = async (...args) => {
+        captures.push(args);
+        return realCapture(...args);
+    };
+
+    // A fence already active before the message must reject before collecting or capturing any recovery snapshot.
+    await runtime.shadowCoordinator.beginExternalMaintenance('pre-existing-fence');
+    let response = await runtime.handleMessage({
+        type: 'RESOLVE_BOOKMARK_CONFLICT',
+        conflictId: 'recovery-fenced-conflict',
+        choice: 'delete-logical',
+        confirmed: true
+    });
+    assert.equal(response.ok, false);
+    assert.equal(response.code, 'BOOKMARK_SHADOW_BUSY');
+    assert.equal(response.retryable, true);
+    assert.equal(captures.length, 0, 'fenced conflict resolution performs no recovery capture work');
+    assert.deepEqual(await recoveryStorageEntries(), []);
+    runtime.shadowCoordinator.endExternalMaintenance();
+
+    // A fence that starts while an asynchronous capture is in flight must roll back entries when resolution becomes busy.
+    runtime.mru.captureLogicalDeletion = async (...args) => {
+        captures.push(args);
+        const records = await realCapture(...args);
+        await runtime.shadowCoordinator.beginExternalMaintenance('racing-fence');
+        return records;
+    };
+    response = await runtime.handleMessage({
+        type: 'RESOLVE_BOOKMARK_CONFLICT',
+        conflictId: 'recovery-fenced-conflict',
+        choice: 'delete-logical',
+        confirmed: true
+    });
+    assert.equal(response.ok, false);
+    assert.equal(response.code, 'BOOKMARK_SHADOW_BUSY');
+    assert.equal(response.retryable, true);
+    assert.equal(captures.length, 1);
+    assert.deepEqual(await runtime.mru.recoveryStore.list(), [], 'busy rejection rolls back entries captured during the racing fence');
+    assert.deepEqual(await recoveryStorageEntries(), [], 'no recovery storage keys survive the busy rejection');
+    assert.ok(await runtime.repository.getNode(logicalId), 'logical node remains intact after the busy rejection');
+    runtime.shadowCoordinator.endExternalMaintenance();
+
+    runtime.mru.captureLogicalDeletion = realCapture;
+    response = await runtime.handleMessage({
+        type: 'RESOLVE_BOOKMARK_CONFLICT',
+        conflictId: 'recovery-fenced-conflict',
+        choice: 'delete-logical',
+        confirmed: true
+    });
+    assert.equal(response.ok, true);
+    assert.equal(response.result.status, 'resolved');
+    const recoveryEntries = await runtime.mru.recoveryStore.list();
+    assert.equal(recoveryEntries.length, 1, 'successful conflict deletion captures one recovery entry');
+    assert.equal(recoveryEntries[0].url, 'https://recovery-conflict.example/');
+    assert.equal(recoveryEntries[0].title, 'Recovery Conflict Tab');
+    assert.equal(await runtime.repository.getNode(logicalId), null);
+});
+
+async function assertShadowEnableRejectedDuringMigrationFence(mode) {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBackgroundLegacyBookmarks(simulator);
+    const gateway = new BookmarkGateway({ chrome: { bookmarks: simulator } });
+    const originalGetSubTree = gateway.getSubTree.bind(gateway);
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseGate = null;
+    if (mode === 'active') {
+        const gate = new Promise(resolve => { releaseGate = resolve; });
+        let gateHit = false;
+        gateway.getSubTree = async id => {
+            if (!gateHit) {
+                gateHit = true;
+                enteredResolve();
+                await gate;
+            }
+            return originalGetSubTree(id);
+        };
+    } else {
+        let failOnce = true;
+        gateway.getSubTree = async id => {
+            if (failOnce) {
+                failOnce = false;
+                throw new Error('injected migration error fence');
+            }
+            return originalGetSubTree(id);
+        };
+    }
+    const initialShadowSettings = {
+        ...DEFAULT_BOOKMARK_SHADOW_SETTINGS,
+        enabled: true,
+        batchSize: 100,
+        quietDelayMs: 120000,
+        maxDelayMs: 600000
+    };
+    const chrome = new FakeChrome({
+        windows: [],
+        storage: {
+            bookmarkShadow: initialShadowSettings,
+            windowToSession: { '101': seeded.work.id }
+        }
+    });
+    const { runtime } = createRuntime({
+        chrome,
+        gateway,
+        legacyMigration: realLegacyMigrationModule
+    });
+    try {
+        await settleWithin(runtime.init({ isInstallation: true }), 1500, `runtime.init during ${mode} migration fence`);
+        if (mode === 'active') {
+            await settleWithin(entered, 1500, 'active migration to pause behind fence');
+        } else {
+            await waitUntil(async () => (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status.phase === 'error', 3000);
+        }
+        assert.equal(runtime.shadowCoordinator.isMaintenanceFenced(), true, `${mode} migration fence is active`);
+
+        const mutationCalls = [];
+        const coordinator = runtime.shadowCoordinator;
+        const originalSetSettings = coordinator.setSettings.bind(coordinator);
+        const originalSetEnabled = coordinator.setEnabled.bind(coordinator);
+        coordinator.setSettings = partial => {
+            mutationCalls.push(['setSettings', clone(partial)]);
+            return originalSetSettings(partial);
+        };
+        coordinator.setEnabled = async enabled => {
+            mutationCalls.push(['setEnabled', enabled]);
+            return originalSetEnabled(enabled);
+        };
+        const settingsBefore = clone(coordinator.getSettings());
+        const storedBefore = clone(chrome.localStorage.dump().bookmarkShadow);
+
+        for (const message of [
+            { type: 'SET_BOOKMARK_SHADOW_ENABLED', enabled: true },
+            { type: 'SET_BOOKMARK_SHADOW_SETTINGS', settings: { enabled: true, batchSize: 25, quietDelayMs: 20000 } }
+        ]) {
+            const response = await runtime.handleMessage(message);
+            assert.equal(response.ok, false, `${mode}: ${message.type} does not enable shadow under an active fence`);
+            assert.equal(response.code, 'BOOKMARK_SHADOW_BUSY');
+            assert.equal(response.retryable, true);
+        }
+        assert.deepEqual(coordinator.getSettings(), settingsBefore, `${mode}: in-memory settings stay unchanged`);
+        assert.deepEqual(chrome.localStorage.dump().bookmarkShadow, storedBefore, `${mode}: stored settings stay unchanged`);
+        assert.deepEqual(mutationCalls, [], `${mode}: coordinator mutation APIs are not invoked while fenced`);
+        if (mode === 'error') {
+            const status = (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status;
+            assert.equal(status.phase, 'error', 'error-fenced enabling does not restart migration');
+        }
+        if (mode === 'active' && releaseGate) {
+            releaseGate();
+            releaseGate = null;
+            await waitUntil(async () => (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status.phase === 'done', 5000);
+        }
+    } finally {
+        releaseGate?.();
+    }
+}
+
+test('shadow enable messages return retryable BOOKMARK_SHADOW_BUSY without mutating settings during an active migration fence', async () => {
+    await assertShadowEnableRejectedDuringMigrationFence('active');
+});
+
+test('shadow enable messages return retryable BOOKMARK_SHADOW_BUSY without mutating settings or restarting during an error migration fence', async () => {
+    await assertShadowEnableRejectedDuringMigrationFence('error');
 });

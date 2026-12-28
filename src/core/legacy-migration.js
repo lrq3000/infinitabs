@@ -162,7 +162,8 @@ export class LegacyMigrator {
         yieldToEventLoop = null,
         shouldContinue = null,
         operationDelayMs = 0,
-        clock = () => Date.now()
+        clock = () => Date.now(),
+        additionalWorkspaceSnapshots = []
     } = {}) {
         if (!repository || typeof repository.getSession !== 'function' || typeof repository.listSessions !== 'function') {
             throw new TypeError('runLegacyMigration requires a LogicalRepository-compatible repository');
@@ -186,6 +187,12 @@ export class LegacyMigrator {
         this.shouldContinue = typeof shouldContinue === 'function' ? shouldContinue : null;
         this.operationDelayMs = Number.isFinite(operationDelayMs) && operationDelayMs > 0 ? operationDelayMs : 0;
         this.clock = typeof clock === 'function' ? clock : () => Date.now();
+        // Startup snapshots captured before a deferred reloadOnRestart restore may no longer be present in storage by
+        // retry/enable time if workspace tracking overwrote lastKnownWorkspace; include their raw references here so
+        // migration resolves every referenced folder and can translate that captured snapshot explicitly.
+        this.additionalWorkspaceSnapshots = Array.isArray(additionalWorkspaceSnapshots)
+            ? additionalWorkspaceSnapshots.filter(isPlainObject)
+            : [];
 
         this.sessionMap = {};
         this.completedLegacyFolderIds = new Set();
@@ -527,6 +534,13 @@ export class LegacyMigrator {
         await this.persistPendingImport();
     }
 
+    #makeShadowIndexUnavailableError(message, cause = null) {
+        const error = new Error(message);
+        error.code = 'SHADOW_INDEX_UNAVAILABLE';
+        if (cause) error.cause = cause;
+        return error;
+    }
+
     /** Read-only completeness inspection for a persisted pending import; requires a loaded shadow index. */
     async #isPendingImportComplete(pending) {
         if (!this.shadowIndex) return false;
@@ -538,12 +552,22 @@ export class LegacyMigrator {
         const rootContainer = (this.containersByBookmark.get(String(pending.bookmarkFolderId)) ?? [])
             .find(row => String(row.containerId) === String(pending.sessionId));
         if (!rootContainer) return false;
-        let pendingNodes = null;
         const store = this.repository.store;
-        if (store && typeof store.getAllByIndex === 'function') {
-            try { pendingNodes = await store.getAllByIndex('nodes', 'bySessionId', pending.sessionId); } catch { pendingNodes = null; }
+        // Only a successfully read node array can prove a pending import incomplete and eligible for scoped cleanup.
+        // A missing index API, read rejection (including transient storage errors) or non-array result is unverified,
+        // so propagate a non-destructive SHADOW_INDEX_UNAVAILABLE and keep the pending pointer/session intact.
+        if (!store || typeof store.getAllByIndex !== 'function') {
+            throw this.#makeShadowIndexUnavailableError('Unable to verify pending legacy import because node rows could not be read; retry later.');
         }
-        if (!Array.isArray(pendingNodes)) return false;
+        let pendingNodes;
+        try {
+            pendingNodes = await store.getAllByIndex('nodes', 'bySessionId', pending.sessionId);
+        } catch (error) {
+            throw this.#makeShadowIndexUnavailableError('Unable to verify pending legacy import because node rows could not be read; retry later.', error);
+        }
+        if (!Array.isArray(pendingNodes)) {
+            throw this.#makeShadowIndexUnavailableError('Unable to verify pending legacy import because node rows could not be read; retry later.');
+        }
         const linkedLogicalIds = new Set();
         for (const link of this.shadowIndex.linksByBookmark.values()) {
             if (link && typeof link.logicalId === 'string' && link.logicalId.length > 0) linkedLogicalIds.add(link.logicalId);
@@ -569,9 +593,7 @@ export class LegacyMigrator {
         if (!this.shadowIndex && this.shadowIndexLoadFailure) {
             // The shadow index write existed but could not be read: never treat the pending import as incomplete.
             if (cancellationRequested) return;
-            const error = new Error('Unable to verify pending legacy import because shadow mappings could not be read; retry later.');
-            error.code = 'SHADOW_INDEX_UNAVAILABLE';
-            throw error;
+            throw this.#makeShadowIndexUnavailableError('Unable to verify pending legacy import because shadow mappings could not be read; retry later.');
         }
         if (this.shadowIndex) {
             const complete = await this.#isPendingImportComplete(pending);
@@ -806,6 +828,9 @@ export class LegacyMigrator {
             forEachWorkspaceSnapshot(stored[field], snapshot => collectSnapshotSessionReferences(snapshot, captureReference));
         }
         collectSnapshotSessionReferences(stored.lastKnownWorkspace, captureReference);
+        for (const snapshot of this.additionalWorkspaceSnapshots) {
+            collectSnapshotSessionReferences(snapshot, captureReference);
+        }
         this.capturedLegacyRefs = capturedLegacyRefs;
 
         const legacyKeysInOrder = [];
@@ -861,22 +886,37 @@ export class LegacyMigrator {
         return this.prepared;
     }
 
+    /** Shared guarded decision for one raw legacy reference captured during prepare(). */
+    #legacyReferenceDecision(rawValue) {
+        if (rawValue === null || rawValue === undefined || rawValue === '') return null;
+        const key = String(rawValue);
+        const capturedValues = this.capturedLegacyRefs.get(key);
+        if (!capturedValues || !capturedValues.has(rawValue)) return null;
+        if (this.resolvedSessions.has(key)) return { action: 'replace', sessionId: this.resolvedSessions.get(key) };
+        if (this.staleLegacyKeys.has(key)) return { action: 'drop' };
+        if (this.unresolvedLegacyKeys.has(key)) return { action: 'keep' };
+        return null;
+    }
+
+    /**
+     * Translates an already-captured startup workspace snapshot with this migration's resolved/stale decisions without
+     * reading or mutating live storage. BackgroundRuntime holds the snapshot classified at startup so concurrent
+     * workspace tracking cannot replace it before deferred reloadOnRestart translation and restore complete.
+     */
+    async translateWorkspaceSnapshot(snapshot) {
+        if (!isPlainObject(snapshot)) return snapshot;
+        const decisionFor = rawValue => this.#legacyReferenceDecision(rawValue);
+        const result = await this.#applyGuardedWorkspaceSnapshot(snapshot, 'deferredStartupWorkspace', decisionFor);
+        return result.snapshot;
+    }
+
     /**
      * Applies legacy references to a cloned storage draft. Every decision is guarded by the exact raw legacy value
      * captured during prepare(): concurrently rebound windows or edited/added workspace snapshots are preserved, and
      * only untouched legacy references (or legacy references still present in concurrently created snapshots) migrate.
      */
     async #applyGuardedDraft(draft) {
-        const decisionFor = rawValue => {
-            if (rawValue === null || rawValue === undefined || rawValue === '') return null;
-            const key = String(rawValue);
-            const capturedValues = this.capturedLegacyRefs.get(key);
-            if (!capturedValues || !capturedValues.has(rawValue)) return null;
-            if (this.resolvedSessions.has(key)) return { action: 'replace', sessionId: this.resolvedSessions.get(key) };
-            if (this.staleLegacyKeys.has(key)) return { action: 'drop' };
-            if (this.unresolvedLegacyKeys.has(key)) return { action: 'keep' };
-            return null;
-        };
+        const decisionFor = rawValue => this.#legacyReferenceDecision(rawValue);
         const changedKeys = [];
         const appliedSessionBindings = [];
         let migratedWorkspaces = 0;

@@ -570,15 +570,16 @@ export class MruChromeAdapter {
     async captureLogicalDeletion(nodesOrSnapshots, { consent = null } = {}) {
         const receipt = consent ?? this.recoveryStore.consentAtReceipt();
         const snapshots = Array.isArray(nodesOrSnapshots) ? nodesOrSnapshots : [nodesOrSnapshots];
+        const capturedRecords = [];
         // Resolve captured consent at receipt time before touching recency hydration or repository node metadata:
         // deletion is the hot path and recovery is off by default, so disabled/stale consent must return immediately.
         const resolvedConsent = await this.recoveryStore.authorizeCapture(receipt);
-        if (!resolvedConsent) return;
+        if (!resolvedConsent) return capturedRecords;
         await this.recencyStore.ready();
         // Awaiting hydration may race an opt-out/opt-in epoch; re-check before reading any visit or node record.
-        if (!this.recoveryStore.permits(resolvedConsent)) return;
+        if (!this.recoveryStore.permits(resolvedConsent)) return capturedRecords;
         for (const input of snapshots) {
-            if (!this.recoveryStore.permits(resolvedConsent)) return;
+            if (!this.recoveryStore.permits(resolvedConsent)) return capturedRecords;
             if (!input || typeof input !== 'object' || input.kind === 'group') continue;
             const snapshot = { ...input };
             const logicalId = isNonEmptyString(snapshot.logicalId) ? snapshot.logicalId : null;
@@ -594,19 +595,37 @@ export class MruChromeAdapter {
                 } catch (error) {
                     this.logger?.warn?.('InfiniTabs MRU: recovery snapshot lookup failed:', error?.message || error);
                 }
-                if (!this.recoveryStore.permits(resolvedConsent)) return;
+                if (!this.recoveryStore.permits(resolvedConsent)) return capturedRecords;
             }
             if (typeof snapshot.url !== 'string' || snapshot.url.length === 0) continue;
             const sourceSessionId = snapshot.sourceSessionId ?? snapshot.sessionId ?? null;
             // O(1) single-visit lookup replaces copying/reversing all H recency rows into a Map for every deletion.
             const lastViewedAt = snapshot.lastViewedAt ?? this.recencyStore.lastViewedAt(logicalId) ?? this.recencyStore.clock();
-            await this.recoveryStore.capture({
+            const record = await this.recoveryStore.capture({
                 title: snapshot.title ?? snapshot.name ?? '',
                 url: snapshot.url,
                 sourceSessionId,
                 lastViewedAt,
                 logicalId
             }, resolvedConsent);
+            if (record) capturedRecords.push(record);
+        }
+        return capturedRecords;
+    }
+
+    /** Removes exact recovery records captured by a caller whose deletion was rejected before any logical mutation. */
+    async discardCapturedRecoveryEntries(records) {
+        const entries = Array.isArray(records) ? records : [];
+        const seen = new Set();
+        for (const entry of entries) {
+            const recoveryId = entry?.recoveryId;
+            if (typeof recoveryId !== 'string' || recoveryId.length === 0 || seen.has(recoveryId)) continue;
+            seen.add(recoveryId);
+            try {
+                await this.recoveryStore.remove(recoveryId);
+            } catch (error) {
+                this.logger?.warn?.('InfiniTabs MRU: failed to remove rolled-back recovery entry:', error?.message || error);
+            }
         }
     }
 

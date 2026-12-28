@@ -2092,3 +2092,134 @@ test('isWorkspaceTrivial descends nested groups and tolerates invalid session id
     assert.equal(await service.isWorkspaceTrivial({ sessions: [{ sessionId: { invalid: true } }] }), true);
     assert.equal(await service.isWorkspaceTrivial({ sessions: [{ sessionId: null }] }), true);
 });
+
+test('trackCurrentWorkspace snapshots and persists after a paused binding commits on the shared queue', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo } = harness;
+    const sessionA = await createSession(harness, 'Track A');
+    const sessionB = await createSession(harness, 'Track B');
+    await createTabs(repo, sessionA.sessionId, [{ url: 'https://track-a.test/', title: 'Track A' }]);
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://track-b.test/', title: 'Track B' }]);
+    await service.bindWindowToSession(1, sessionA.sessionId, { syncLive: false, scheduleShadow: false });
+
+    const originalSet = chromeMock.storage.set;
+    let pausedResolve;
+    const paused = new Promise(resolve => { pausedResolve = resolve; });
+    let releaseResolve;
+    const release = new Promise(resolve => { releaseResolve = resolve; });
+    let intercepted = false;
+    chromeMock.storage.set = async items => {
+        if (!intercepted && items?.windowToSession?.['2'] === sessionB.sessionId) {
+            intercepted = true;
+            pausedResolve();
+            await release;
+        }
+        return originalSet(items);
+    };
+
+    const bindPromise = service.bindWindowToSession(2, sessionB.sessionId, { syncLive: false, scheduleShadow: false });
+    await paused;
+    const trackPromise = service.trackCurrentWorkspace();
+    releaseResolve();
+    const [tracked] = await Promise.all([trackPromise, bindPromise]);
+
+    assert.equal(intercepted, true);
+    assert.ok(tracked, 'non-trivial workspace is tracked');
+    assert.deepEqual(tracked.sessions.map(entry => entry.windowId), [1, 2], 'snapshot sees the binding committed on the serialized queue');
+    assert.deepEqual(service.lastKnownWorkspace.sessions.map(entry => entry.windowId), [1, 2]);
+    assert.deepEqual(chromeMock.storageData.lastKnownWorkspace.sessions.map(entry => entry.windowId), [1, 2]);
+    assert.deepEqual(service.workspaceHistory.at(-1).sessions.map(entry => entry.windowId), [1, 2]);
+});
+
+test('saveFavoriteWorkspace snapshots the serialized draft after a paused binding commits', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo } = harness;
+    const sessionA = await createSession(harness, 'Favorite A');
+    const sessionB = await createSession(harness, 'Favorite B');
+    await createTabs(repo, sessionA.sessionId, [{ url: 'https://favorite-a.test/', title: 'Favorite A' }]);
+    await service.bindWindowToSession(1, sessionA.sessionId, { syncLive: false, scheduleShadow: false });
+
+    const originalSet = chromeMock.storage.set;
+    let pausedResolve;
+    const paused = new Promise(resolve => { pausedResolve = resolve; });
+    let releaseResolve;
+    const release = new Promise(resolve => { releaseResolve = resolve; });
+    let intercepted = false;
+    chromeMock.storage.set = async items => {
+        if (!intercepted && items?.windowToSession?.['2'] === sessionB.sessionId) {
+            intercepted = true;
+            pausedResolve();
+            await release;
+        }
+        return originalSet(items);
+    };
+
+    const bindPromise = service.bindWindowToSession(2, sessionB.sessionId, { syncLive: false, scheduleShadow: false });
+    await paused;
+    const favoritePromise = service.saveFavoriteWorkspace('Queued Favorite');
+    releaseResolve();
+    const [favorite] = await Promise.all([favoritePromise, bindPromise]);
+
+    assert.equal(intercepted, true);
+    assert.equal(favorite.name, 'Queued Favorite');
+    assert.deepEqual(favorite.sessions.map(entry => entry.windowId), [1, 2], 'favorite snapshot includes the just-committed binding');
+    assert.deepEqual(service.favoriteWorkspaces[0].sessions.map(entry => entry.windowId), [1, 2]);
+    assert.deepEqual(chromeMock.storageData.favoriteWorkspaces[0].sessions.map(entry => entry.windowId), [1, 2]);
+});
+
+test('restoreWorkspace rollback merges only restore-owned window bindings and preserves a concurrent unrelated bind', async () => {
+    const harness = await createHarness();
+    const { chromeMock, service, repo } = harness;
+    const sessionA = await createSession(harness, 'Rollback A');
+    const sessionB = await createSession(harness, 'Rollback B');
+    const sessionC = await createSession(harness, 'Rollback C');
+    await createTabs(repo, sessionA.sessionId, [{ url: 'https://rollback-a.test/', title: 'Rollback A' }]);
+    await createTabs(repo, sessionB.sessionId, [{ url: 'https://rollback-b.test/', title: 'Rollback B' }]);
+    await createTabs(repo, sessionC.sessionId, [{ url: 'https://rollback-c.test/', title: 'Rollback C' }]);
+    for (const windowId of [701, 702, 703]) chromeMock.addWindow({ id: windowId, tabs: [] });
+    await service.bindWindowToSession(701, sessionA.sessionId, { syncLive: false, scheduleShadow: false });
+    await service.bindWindowToSession(702, sessionB.sessionId, { syncLive: false, scheduleShadow: false });
+
+    let concurrentBindPromise = null;
+    service.windowRuntime = {
+        getAll: async () => chromeMock.api.windows.getAll(),
+        create: async data => chromeMock.api.windows.create(data),
+        remove: async id => {
+            if (id === 701) {
+                // A concurrent bind on another window commits while restore is closing originals and before rollback persistence.
+                // The old window stays open because removal fails, so rollback must restore both originals and remove replacements.
+                concurrentBindPromise = service.bindWindowToSession(703, sessionC.sessionId, { syncLive: false, scheduleShadow: false });
+                await concurrentBindPromise;
+                throw new Error('injected restore rollback trigger');
+            }
+            return chromeMock.api.windows.remove(id);
+        },
+        update: async (id, info) => chromeMock.api.windows.update(id, info)
+    };
+
+    await assert.rejects(
+        () => service.restoreWorkspace({
+            id: 'rollback-concurrent-bind',
+            sessions: [
+                { sessionId: sessionA.sessionId, windowId: 701 },
+                { sessionId: sessionB.sessionId, windowId: 702 }
+            ]
+        }),
+        /injected restore rollback trigger/
+    );
+    assert.ok(concurrentBindPromise, 'restore reached the concurrent bind point');
+    await concurrentBindPromise;
+
+    assert.deepEqual(service.windowToSession, {
+        '701': sessionA.sessionId,
+        '702': sessionB.sessionId,
+        '703': sessionC.sessionId
+    });
+    assert.deepEqual(chromeMock.storageData.windowToSession, {
+        '701': sessionA.sessionId,
+        '702': sessionB.sessionId,
+        '703': sessionC.sessionId
+    });
+    assert.deepEqual(Object.keys(service.windowToSession).sort(), ['701', '702', '703'], 'rolled-back replacement bindings are removed without erasing unrelated windows');
+    assert.equal((await repo.getSession(sessionC.sessionId)).lastBoundWindowId, 703);
+});
