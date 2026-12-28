@@ -1397,6 +1397,89 @@ test('guarded storage updates preserve live window bindings and workspace edits 
     assert.equal(harness.instrumentation.writes().length, 0);
 });
 
+test('guarded migration apply storage failure rejects without marking done and retry completes without duplicates', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBookmarkTree(simulator);
+    const initialStorage = {
+        windowToSession: { '101': seeded.work.id },
+        workspaceHistory: [{
+            id: 'ws-fail',
+            timestamp: 1,
+            sessions: [{ sessionId: seeded.work.id, windowId: 101 }],
+            windowCount: 1,
+            sessionCount: 1
+        }],
+        favoriteWorkspaces: [],
+        lastKnownWorkspace: {
+            id: 'last-fail',
+            timestamp: 2,
+            sessions: [{ sessionId: seeded.work.id, windowId: 101 }],
+            windowCount: 1,
+            sessionCount: 1,
+            isTrivial: false
+        }
+    };
+    const harness = await createHarness({ simulator, storageData: initialStorage });
+    const sessionService = new SessionService({
+        chrome: { storage: { local: harness.storage } },
+        repository: harness.repo,
+        storage: harness.storage,
+        createUuid: createUuidFactory('41000000-0000-4000-8000-fail')
+    });
+    await sessionService.init();
+
+    const originalSet = harness.storage.set.bind(harness.storage);
+    let failApplyOnce = true;
+    harness.storage.set = async items => {
+        const migratingWindowMap = items?.windowToSession
+            && Object.values(items.windowToSession).some(value => value !== seeded.work.id && value !== seeded.personal.id);
+        if (failApplyOnce && migratingWindowMap) {
+            failApplyOnce = false;
+            throw new Error('injected apply storage failure');
+        }
+        return originalSet(items);
+    };
+
+    await assert.rejects(
+        () => runLegacyMigration({
+            repository: harness.repo,
+            chrome: harness.chrome,
+            importer: harness.importer,
+            sessionService,
+            logger: harness.logger
+        }),
+        /injected apply storage failure/
+    );
+    assert.equal(harness.storage.data.windowToSession['101'], seeded.work.id, 'failed apply leaves raw legacy binding in storage');
+    assert.equal(harness.storage.data.workspaceHistory[0].sessions[0].sessionId, seeded.work.id);
+    assert.equal(harness.storage.data.lastKnownWorkspace.sessions[0].sessionId, seeded.work.id);
+    assert.deepEqual(sessionService.windowToSession, { '101': seeded.work.id }, 'failed apply leaves in-memory bindings at the last committed state');
+    assert.equal(sessionService.workspaceHistory[0].sessions[0].sessionId, seeded.work.id);
+    assert.equal(sessionService.lastKnownWorkspace.sessions[0].sessionId, seeded.work.id);
+    const checkpointAfterFailure = harness.storage.data['legacyMigration.v1'] ?? null;
+    assert.equal(checkpointAfterFailure?.done ?? false, false, 'completion checkpoint is not persisted after a failed apply');
+    assert.equal(checkpointAfterFailure?.bookmarkRootScanDone ?? false, false);
+
+    harness.storage.set = originalSet;
+    const retry = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: harness.importer,
+        sessionService,
+        logger: harness.logger
+    });
+    assert.equal(retry.ran, true);
+    assert.equal(retry.migratedSessions, 2);
+    const migratedWork = harness.storage.data.windowToSession['101'];
+    assert.notEqual(migratedWork, seeded.work.id);
+    assert.ok(await harness.repo.getSession(migratedWork));
+    assert.equal(harness.storage.data.lastKnownWorkspace.sessions[0].sessionId, migratedWork);
+    assert.equal(sessionService.getWindowSession(101), migratedWork);
+    assert.deepEqual((await harness.repo.listSessions()).map(session => session.name).sort(), ['Personal', 'Work Session']);
+    assert.equal(harness.storage.data['legacyMigration.v1'].done, true);
+    assert.equal(harness.instrumentation.writes().length, 0);
+});
+
 test('importBookmarkPlan writes the session row last and cleanupPendingImportSession removes only the explicit session', async () => {
     const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
     const seeded = await seedBookmarkTree(simulator);

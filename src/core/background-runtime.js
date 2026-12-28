@@ -13,7 +13,8 @@
 //     import() in ServiceWorkerGlobalScope, so the production path must not rely on it; the optional
 //     injected loader remains for failure-path tests and null-safe fallbacks.
 //   - Legacy migration: `loadLegacyMigrationModule()` returns the statically imported `./legacy-migration.js`
-//     module for the same reason; `runLegacyMigration` runs before hot-path session switches/restores.
+//     module for the same reason; prepared migration runs in the background after core startup binds windows,
+//     and a legacy `lastKnownWorkspace` reloadOnRestart restore is deferred until translation completes.
 //
 // Bookmark hot-path invariant: ordinary tab/session/move/group operations in this module never
 // load a session from bookmark folders and never read bookmark subtrees. Explicit restore/import
@@ -287,6 +288,7 @@ export class BackgroundRuntime {
         this.tabHistory = new Map();
         this.mountedState = new Map();
         this.#startupRestorePending = false;
+        this.#startupRestoreDeferred = false;
         this.#mruStarted = false;
         this.#shadowInitialized = false;
         this.#workspaceTimer = null;
@@ -296,6 +298,7 @@ export class BackgroundRuntime {
     #injectedServices = new Set();
     #listenersAttached = false;
     #startupRestorePending;
+    #startupRestoreDeferred;
     #mruStarted;
     #shadowInitialized = false;
     #repositoryEventListener = null;
@@ -646,6 +649,7 @@ export class BackgroundRuntime {
                     migratedSessions,
                     error: null
                 });
+                await this.#runDeferredStartupRestoreIfNeeded();
             } catch (error) {
                 this.logger.warn('[InfiniTabs] Legacy migration deferred:', error);
                 const progress = this.#legacyMigrationProgress;
@@ -706,6 +710,7 @@ export class BackgroundRuntime {
             await this.#settleLegacyMruVisits({ dropUnmapped: true });
             this.#legacyMigrationProgress = normalizeLegacyMigrationStatus({ phase: 'idle' });
             this.#setLegacyMigrationStatus({ phase: 'idle' });
+            await this.#runDeferredStartupRestoreIfNeeded();
             return { ok: true, status: this.getLegacyMigrationStatus() };
         }
         await this.#beginShadowMigrationFence();
@@ -957,6 +962,23 @@ export class BackgroundRuntime {
             }
             const isStartup = !options.isInstallation && (webSessionStorage ? !browserSession?.['infinitabs.workspaceReady'] : options.isStartup === true);
             this.#startupRestorePending = this.#shouldRestoreWorkspaceOnStartup({ ...options, isStartup }, stored);
+            this.#startupRestoreDeferred = false;
+            if (this.#startupRestorePending) {
+                // Legacy profiles store bookmark-folder IDs in lastKnownWorkspace. Restoring that raw snapshot before
+                // background translation would fail SESSION_NOT_FOUND and brick init() forever. Classify the snapshot
+                // with bounded repository reads: valid UUID sessions keep the existing immediate restore path, while
+                // unresolved legacy references defer restoration until background migration translates storage. Open
+                // windows are bound to independent fresh sessions in the interim so the sidebar stays usable.
+                const decision = await this.#decideStartupWorkspaceRestore(stored?.lastKnownWorkspace, { legacyMigrationPending });
+                if (decision === 'defer') {
+                    this.#startupRestorePending = false;
+                    this.#startupRestoreDeferred = true;
+                    this.logger.warn('InfiniTabs: Startup workspace restore deferred until legacy bookmark translation completes; current windows stay usable with fresh sessions');
+                } else if (decision === 'skip') {
+                    this.#startupRestorePending = false;
+                    this.logger.warn('InfiniTabs: Startup workspace snapshot references unavailable sessions and was not restored; current windows stay usable with fresh sessions');
+                }
+            }
             if (!this.#startupRestorePending) {
                 await this.#bindAndReconcileWindows();
             }
@@ -1008,6 +1030,8 @@ export class BackgroundRuntime {
         this.mru = clearIfInternal('mru', this.mru);
         this.logicalSearch = null;
         this.#mruStarted = false;
+        this.#startupRestorePending = false;
+        this.#startupRestoreDeferred = false;
         this.#shadowInitialized = false;
         this.#legacyMigrationModule = null;
         this.#legacyMigrationModuleLoaded = false;
@@ -1100,6 +1124,61 @@ export class BackgroundRuntime {
         const lastKnown = stored?.lastKnownWorkspace;
         if (!lastKnown || !Array.isArray(lastKnown.sessions) || lastKnown.sessions.length === 0) return false;
         return true;
+    }
+
+    /**
+     * Classifies a reloadOnRestart snapshot using bounded getSession checks per referenced window (never N logical nodes).
+     * 'immediate' preserves normal UUID reloadOnRestart behavior; 'defer' holds a snapshot containing unresolved legacy
+     * references until migration rewrites it; 'skip' drops a permanently unresolved snapshot after migration settled so
+     * startup never rejects on raw or missing session references.
+     */
+    async #decideStartupWorkspaceRestore(snapshot, { legacyMigrationPending = false } = {}) {
+        if (!snapshot || !Array.isArray(snapshot.sessions) || snapshot.sessions.length === 0) return 'immediate';
+        let unresolved = false;
+        for (const entry of snapshot.sessions) {
+            const rawSessionId = entry?.sessionId;
+            if (typeof rawSessionId !== 'string' || rawSessionId.length === 0) {
+                unresolved = true;
+                continue;
+            }
+            let session = null;
+            try {
+                session = await this.repository.getSession(rawSessionId);
+            } catch (error) {
+                if (!(error instanceof TypeError)) throw error;
+                session = null;
+            }
+            if (!session) {
+                unresolved = true;
+                break;
+            }
+        }
+        if (!unresolved) return 'immediate';
+        if (legacyMigrationPending || !this.#shadowEnabled()) return 'defer';
+        return 'skip';
+    }
+
+    /** Runs a deferred startup workspace restore once migration has translated lastKnownWorkspace into UUID sessions. */
+    async #runDeferredStartupRestoreIfNeeded() {
+        if (!this.#startupRestoreDeferred) return;
+        this.#startupRestoreDeferred = false;
+        try {
+            const storage = this.chrome.storage?.local;
+            const stored = (await storage?.get?.('lastKnownWorkspace')) ?? {};
+            const lastKnown = stored.lastKnownWorkspace ?? null;
+            if (!lastKnown || !Array.isArray(lastKnown.sessions) || lastKnown.sessions.length === 0) return;
+            for (const entry of lastKnown.sessions) {
+                const sessionId = entry?.sessionId;
+                if (typeof sessionId !== 'string' || sessionId.length === 0 || !(await this.repository.getSession(sessionId).catch(() => null))) {
+                    this.logger.warn('InfiniTabs: Deferred startup workspace restore skipped because the translated snapshot still references an unavailable session');
+                    return;
+                }
+            }
+            await this.sessionService.restoreWorkspace(lastKnown);
+        } catch (error) {
+            // Never turn a translated restore failure into a startup/migration rejection; current fresh windows stay usable.
+            this.logger.warn('InfiniTabs: Deferred startup workspace restore failed; current windows remain usable', error);
+        }
     }
 
     async #restoreStartupWorkspace() {
@@ -1289,10 +1368,18 @@ export class BackgroundRuntime {
         const remainingBindings = Object.values(this.sessionService.windowToSession ?? {});
         if (remainingBindings.length === 0) {
             if (!this.preferences.reloadOnRestart) {
-                // Clean shutdown clears crash recovery state unless automatic reload is enabled.
-                this.sessionService.lastKnownWorkspace = null;
+                // Clean shutdown clears crash recovery state unless automatic reload is enabled. Route the clear through
+                // SessionService's serialized state queue so it cannot interleave with or be overwritten by migration.
                 try {
-                    await this.chrome.storage?.local?.set?.({ lastKnownWorkspace: null });
+                    if (typeof this.sessionService.mutatePersistedState === 'function') {
+                        await this.sessionService.mutatePersistedState(draft => {
+                            draft.lastKnownWorkspace = null;
+                            return { changedKeys: ['lastKnownWorkspace'] };
+                        });
+                    } else {
+                        this.sessionService.lastKnownWorkspace = null;
+                        await this.chrome.storage?.local?.set?.({ lastKnownWorkspace: null });
+                    }
                 } catch { /* Clearing recovery state is best effort during teardown. */ }
             }
             return;
@@ -2887,43 +2974,81 @@ export class BackgroundRuntime {
 
     async #clearDeletedSessionBindings(sessionId) {
         if (typeof sessionId !== 'string' || sessionId.length === 0) return;
-        const updates = {};
-        const map = this.sessionService?.windowToSession;
         const clearedWindowIds = [];
-        if (map && typeof map === 'object') {
-            for (const [key, value] of Object.entries(map)) {
-                if (String(value) !== String(sessionId)) continue;
-                delete map[key];
-                const numeric = Number(key);
-                clearedWindowIds.push(Number.isSafeInteger(numeric) ? numeric : key);
+        // Runs on the same serialized SessionService state queue as live bindings and guarded legacy migration updates,
+        // so pruning a deleted session can never be overwritten by a stale migration draft (or erase concurrent edits).
+        const applyPrune = draft => {
+            const changedKeys = [];
+            const map = draft.windowToSession && typeof draft.windowToSession === 'object' ? draft.windowToSession : null;
+            if (map) {
+                let mapChanged = false;
+                for (const [key, value] of Object.entries(map)) {
+                    if (String(value) !== String(sessionId)) continue;
+                    delete map[key];
+                    mapChanged = true;
+                    const numeric = Number(key);
+                    clearedWindowIds.push(Number.isSafeInteger(numeric) ? numeric : key);
+                }
+                if (mapChanged) changedKeys.push('windowToSession');
             }
-            if (clearedWindowIds.length > 0) updates.windowToSession = { ...map };
-        }
-        if (this.sessionService) {
-            const history = this.#pruneDeletedSessionFromWorkspaceArray(sessionId, this.sessionService.workspaceHistory);
+            const history = this.#pruneDeletedSessionFromWorkspaceArray(sessionId, draft.workspaceHistory);
             if (history.changed) {
-                this.sessionService.workspaceHistory = history.value;
-                updates.workspaceHistory = clone(history.value);
+                draft.workspaceHistory = history.value;
+                changedKeys.push('workspaceHistory');
             }
-            const favorites = this.#pruneDeletedSessionFromWorkspaceArray(sessionId, this.sessionService.favoriteWorkspaces);
+            const favorites = this.#pruneDeletedSessionFromWorkspaceArray(sessionId, draft.favoriteWorkspaces);
             if (favorites.changed) {
-                this.sessionService.favoriteWorkspaces = favorites.value;
-                updates.favoriteWorkspaces = clone(favorites.value);
+                draft.favoriteWorkspaces = favorites.value;
+                changedKeys.push('favoriteWorkspaces');
             }
-            const lastKnown = this.#pruneDeletedSessionFromWorkspaceSnapshot(sessionId, this.sessionService.lastKnownWorkspace);
+            const lastKnown = this.#pruneDeletedSessionFromWorkspaceSnapshot(sessionId, draft.lastKnownWorkspace);
             if (lastKnown.changed) {
-                this.sessionService.lastKnownWorkspace = lastKnown.value;
-                updates.lastKnownWorkspace = clone(lastKnown.value);
+                draft.lastKnownWorkspace = lastKnown.value;
+                changedKeys.push('lastKnownWorkspace');
             }
-        }
-        if (Object.keys(updates).length > 0) {
+            return { changedKeys };
+        };
+        if (this.sessionService && typeof this.sessionService.mutatePersistedState === 'function') {
             try {
-                const persist = this.sessionService?.storage?.set
-                    ? this.sessionService.storage.set.bind(this.sessionService.storage)
-                    : this.chrome.storage?.local?.set?.bind(this.chrome.storage.local);
-                await persist?.(updates);
+                await this.sessionService.mutatePersistedState(draft => applyPrune(draft));
             } catch (error) {
                 this.logger.warn('[InfiniTabs] Failed to persist cleared deleted-session bindings/workspaces', error);
+            }
+        } else if (this.sessionService) {
+            // Fallback for injected SessionService doubles without the serialized state mutation API.
+            const updates = {};
+            const draft = {
+                windowToSession: { ...(this.sessionService.windowToSession ?? {}) },
+                workspaceHistory: this.sessionService.workspaceHistory,
+                favoriteWorkspaces: this.sessionService.favoriteWorkspaces,
+                lastKnownWorkspace: this.sessionService.lastKnownWorkspace
+            };
+            const result = applyPrune(draft);
+            if (result.changedKeys.includes('windowToSession')) {
+                this.sessionService.windowToSession = draft.windowToSession;
+                updates.windowToSession = { ...draft.windowToSession };
+            }
+            if (result.changedKeys.includes('workspaceHistory')) {
+                this.sessionService.workspaceHistory = draft.workspaceHistory;
+                updates.workspaceHistory = clone(draft.workspaceHistory);
+            }
+            if (result.changedKeys.includes('favoriteWorkspaces')) {
+                this.sessionService.favoriteWorkspaces = draft.favoriteWorkspaces;
+                updates.favoriteWorkspaces = clone(draft.favoriteWorkspaces);
+            }
+            if (result.changedKeys.includes('lastKnownWorkspace')) {
+                this.sessionService.lastKnownWorkspace = draft.lastKnownWorkspace;
+                updates.lastKnownWorkspace = clone(draft.lastKnownWorkspace);
+            }
+            if (Object.keys(updates).length > 0) {
+                try {
+                    const persist = this.sessionService?.storage?.set
+                        ? this.sessionService.storage.set.bind(this.sessionService.storage)
+                        : this.chrome.storage?.local?.set?.bind(this.chrome.storage.local);
+                    await persist?.(updates);
+                } catch (error) {
+                    this.logger.warn('[InfiniTabs] Failed to persist cleared deleted-session bindings/workspaces', error);
+                }
             }
         }
         try {

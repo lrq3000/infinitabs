@@ -359,7 +359,8 @@ class FakeChrome {
                 return clone(win);
             },
             create: async (data = {}) => {
-                const win = self.addWindow({ ...data, id: data.id });
+                const { id: requestedId, ...rest } = data;
+                const win = self.addWindow(requestedId === undefined ? rest : { ...rest, id: requestedId });
                 const tab = self.addTab({ windowId: win.id, url: data.url ?? 'chrome://newtab/', active: true });
                 self.events.windowsOnCreated.dispatch(clone(win));
                 self.events.tabsOnCreated.dispatch(clone(tab));
@@ -2354,6 +2355,163 @@ test('RESOLVE_BOOKMARK_CONFLICT session-folder deletion prunes deleted session f
     assert.equal(JSON.stringify(stored).includes(sessionId), false, 'stored workspace snapshots no longer reference deleted session');
 });
 
+test('deleted-session binding/workspace pruning serializes behind an in-flight migration state update without losing either change', async () => {
+    const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { enabled: false } } });
+    const { runtime } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    runtime.liveSync.stop();
+    const seedSession = async name => {
+        const receipt = await runtime.repository.createSession({ name });
+        await receipt.materialized;
+        return receipt.value.sessionId;
+    };
+    const deletedSessionId = await seedSession('Deleted During Migration');
+    const otherSessionId = await seedSession('Kept Session');
+    chrome.addWindow({ id: 1 });
+    chrome.addWindow({ id: 2 });
+    await runtime.sessionService.bindWindowToSession(1, deletedSessionId, { syncLive: false, scheduleShadow: false });
+    await runtime.sessionService.bindWindowToSession(2, otherSessionId, { syncLive: false, scheduleShadow: false });
+    await chrome.storage.local.set({
+        workspaceHistory: [{
+            id: 'ws-mixed',
+            timestamp: 1,
+            sessions: [{ sessionId: deletedSessionId, windowId: 1 }, { sessionId: otherSessionId, windowId: 2 }],
+            windowCount: 2,
+            sessionCount: 2
+        }],
+        favoriteWorkspaces: [],
+        lastKnownWorkspace: {
+            id: 'last-mixed',
+            timestamp: 2,
+            sessions: [{ sessionId: deletedSessionId, windowId: 1 }, { sessionId: otherSessionId, windowId: 2 }],
+            windowCount: 2,
+            sessionCount: 2,
+            isTrivial: false
+        }
+    });
+    await runtime.sessionService.init();
+    await runtime.repository.store.runTransaction(['shadowConflicts'], 'readwrite', tx => {
+        tx.put('shadowConflicts', {
+            conflictId: 'session-interleave',
+            type: 'session-folder',
+            logicalId: deletedSessionId,
+            bookmarkId: 'bm-interleave',
+            status: 'pending',
+            createdAt: 1
+        });
+    });
+    runtime.mru.captureLogicalDeletion = async () => {};
+
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseResolve;
+    const release = new Promise(resolve => { releaseResolve = resolve; });
+    const applyPromise = runtime.sessionService.applyLegacyMigrationState(async draft => {
+        enteredResolve();
+        await release;
+        draft.windowToSession['99'] = 'migrated-session-99';
+        const baseSessions = Array.isArray(draft.lastKnownWorkspace?.sessions) ? draft.lastKnownWorkspace.sessions : [];
+        const nextSessions = [...baseSessions, { sessionId: 'migrated-session-99', windowId: 99 }];
+        draft.lastKnownWorkspace = {
+            ...(draft.lastKnownWorkspace ?? {}),
+            id: draft.lastKnownWorkspace?.id ?? 'last-interleave',
+            sessions: nextSessions,
+            windowCount: nextSessions.length,
+            sessionCount: nextSessions.length
+        };
+        return { changedKeys: ['windowToSession', 'lastKnownWorkspace'] };
+    });
+    await entered;
+    let resolveSettled = false;
+    const resolvePromise = runtime.handleMessage({
+        type: 'RESOLVE_BOOKMARK_CONFLICT',
+        conflictId: 'session-interleave',
+        choice: 'delete-logical',
+        confirmed: true
+    }).then(response => {
+        resolveSettled = true;
+        return response;
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(resolveSettled, false, 'deleted-session pruning waits behind the serialized state queue');
+    assert.equal(runtime.sessionService.windowToSession['1'], deletedSessionId, 'pruning must not mutate memory while migration draft is paused');
+    assert.equal(runtime.sessionService.lastKnownWorkspace.sessions.some(entry => entry.sessionId === deletedSessionId), true, 'workspace pruning waits for the serialized queue instead of racing the migration draft');
+
+    releaseResolve();
+    const [applyResult, response] = await Promise.all([applyPromise, resolvePromise]);
+    assert.deepEqual(applyResult.changedKeys, ['windowToSession', 'lastKnownWorkspace']);
+    assert.equal(response.ok, true);
+    assert.deepEqual(Object.keys(runtime.sessionService.windowToSession).sort(), ['2', '99']);
+    const stored = await chrome.storage.local.get(['windowToSession', 'workspaceHistory', 'favoriteWorkspaces', 'lastKnownWorkspace']);
+    assert.deepEqual(stored.windowToSession, { 2: otherSessionId, 99: 'migrated-session-99' });
+    assert.equal(stored.windowToSession['1'], undefined, 'deleted-session binding is not resurrected by the migration draft');
+    assert.deepEqual(stored.workspaceHistory[0].sessions, [{ sessionId: otherSessionId, windowId: 2 }]);
+    assert.deepEqual(
+        stored.lastKnownWorkspace.sessions.map(entry => entry.sessionId).sort(),
+        [otherSessionId, 'migrated-session-99'].sort()
+    );
+    assert.deepEqual(runtime.sessionService.lastKnownWorkspace, stored.lastKnownWorkspace);
+});
+
+test('window close lastKnownWorkspace clear serializes behind migration state updates and preserves migrated additions', async () => {
+    const chrome = new FakeChrome({ windows: [], storage: { bookmarkShadow: { enabled: false } } });
+    const { runtime } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    runtime.liveSync.stop();
+    const receipt = await runtime.repository.createSession({ name: 'Last Window Session' });
+    await receipt.materialized;
+    const sessionId = receipt.value.sessionId;
+    chrome.addWindow({ id: 1 });
+    await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false, scheduleShadow: false });
+    await chrome.storage.local.set({
+        favoriteWorkspaces: [],
+        lastKnownWorkspace: {
+            id: 'last-before-close',
+            timestamp: 3,
+            sessions: [{ sessionId, windowId: 1 }],
+            windowCount: 1,
+            sessionCount: 1,
+            isTrivial: false
+        }
+    });
+    await runtime.sessionService.init();
+
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseResolve;
+    const release = new Promise(resolve => { releaseResolve = resolve; });
+    const applyPromise = runtime.sessionService.applyLegacyMigrationState(async draft => {
+        enteredResolve();
+        await release;
+        const favorites = Array.isArray(draft.favoriteWorkspaces) ? draft.favoriteWorkspaces : [];
+        draft.favoriteWorkspaces = [{
+            id: 'migrated-favorite',
+            name: 'Migrated Favorite',
+            timestamp: 4,
+            sessions: [{ sessionId: 'migrated-session-99', windowId: 99 }],
+            windowCount: 1,
+            sessionCount: 1
+        }, ...favorites];
+        return { changedKeys: ['favoriteWorkspaces'] };
+    });
+    await entered;
+    let removalSettled = false;
+    const removalPromise = runtime.handleWindowRemoved(1).then(() => { removalSettled = true; });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(removalSettled, false, 'window-close state writes wait behind the in-flight migration state update');
+    assert.equal(runtime.sessionService.windowToSession['1'], sessionId, 'binding deletion is not applied outside the serialized queue');
+
+    releaseResolve();
+    await Promise.all([applyPromise, removalPromise]);
+    const stored = await chrome.storage.local.get(['windowToSession', 'favoriteWorkspaces', 'lastKnownWorkspace']);
+    assert.deepEqual(stored.windowToSession, {}, 'closed-window binding is removed and not resurrected by the migration draft');
+    assert.equal(stored.lastKnownWorkspace, null, 'clean-shutdown clear runs after migration commits instead of being overwritten');
+    assert.equal(stored.favoriteWorkspaces[0].name, 'Migrated Favorite', 'concurrent migrated workspace state survives the clear');
+    assert.deepEqual(runtime.sessionService.windowToSession, {});
+    assert.equal(runtime.sessionService.lastKnownWorkspace, null);
+    assert.equal(runtime.sessionService.favoriteWorkspaces[0].name, 'Migrated Favorite');
+});
+
 test('ADD_NEW_TAB anchor before/after keeps native and logical order aligned', async () => {
     const chrome = new FakeChrome({
         windows: [{ id: 1 }],
@@ -2906,4 +3064,146 @@ test('legacy bookmark-keyed MRU visits survive background import until shadowLin
     } finally {
         releaseGate?.();
     }
+});
+
+test('reloadOnRestart with legacy lastKnownWorkspace defers startup restore until migration completes without bricking init', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBackgroundLegacyBookmarks(simulator);
+    const gateway = new BookmarkGateway({ chrome: { bookmarks: simulator } });
+    const originalGetSubTree = gateway.getSubTree.bind(gateway);
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseGate;
+    const gate = new Promise(resolve => { releaseGate = resolve; });
+    let gateHit = false;
+    gateway.getSubTree = async id => {
+        if (!gateHit) {
+            gateHit = true;
+            enteredResolve();
+            await gate;
+        }
+        return originalGetSubTree(id);
+    };
+    const lastKnownWorkspace = {
+        id: 'legacy-last-workspace',
+        timestamp: 42,
+        sessions: [
+            { sessionId: seeded.work.id, windowId: 1 },
+            { sessionId: seeded.personal.id, windowId: 2 }
+        ],
+        windowCount: 2,
+        sessionCount: 2,
+        isTrivial: false
+    };
+    const chrome = new FakeChrome({
+        windows: [{ id: 1 }],
+        tabs: [{ id: 10, windowId: 1, url: 'https://legacy-reload-live.example/', title: 'Legacy Reload Live', active: true }],
+        storage: {
+            reloadOnRestart: true,
+            windowToSession: { '1': seeded.work.id },
+            lastKnownWorkspace,
+            bookmarkShadow: { enabled: true }
+        }
+    });
+    const coordinator = createFakeShadowCoordinator({ enabled: true });
+    const { runtime, logs } = createRuntime({
+        chrome,
+        gateway,
+        bookmarkShadow: coordinator,
+        legacyMigration: realLegacyMigrationModule
+    });
+    try {
+        await settleWithin(runtime.init({ isStartup: true }), 1500, 'runtime.init() with legacy reloadOnRestart snapshot');
+        assert.equal(runtime.initialized, true, 'legacy reloadOnRestart must not brick init before background translation');
+        await settleWithin(entered, 1500, 'background legacy migration to start');
+        const freshSessionId = runtime.sessionService.getWindowSession(1);
+        assert.ok(freshSessionId);
+        assert.notEqual(freshSessionId, seeded.work.id, 'current window is bound to a fresh session while the legacy snapshot waits for translation');
+        assert.ok(chrome._windows.has(1), 'old window remains open while legacy restore is deferred');
+        assert.equal(chrome._windows.size, 1);
+
+        releaseGate();
+        await waitUntil(async () => (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status.phase === 'done', 5000);
+        const checkpoint = chrome.localStorage.dump()['legacyMigration.v1'];
+        const workSessionId = checkpoint.sessionMap[seeded.work.id];
+        const personalSessionId = checkpoint.sessionMap[seeded.personal.id];
+        assert.ok(workSessionId && personalSessionId && workSessionId !== personalSessionId);
+        await waitUntil(async () => {
+            const bound = runtime.sessionService.windowToSession;
+            const values = Object.values(bound);
+            return values.includes(workSessionId) && values.includes(personalSessionId) && !values.includes(freshSessionId);
+        }, 5000);
+        const restoredWindows = [...chrome._windows.values()];
+        assert.equal(restoredWindows.length, 2, 'deferred restore creates one replacement window per translated session');
+        assert.equal(chrome._windows.has(1), false, 'pre-restore window is closed only after translated restore succeeds');
+        const boundValues = Object.values(runtime.sessionService.windowToSession);
+        assert.deepEqual([...boundValues].sort(), [workSessionId, personalSessionId].sort());
+        assert.equal(logs.some(([level, message]) => level === 'warn' && /startup workspace restore deferred/i.test(String(message))), true);
+    } finally {
+        releaseGate?.();
+    }
+});
+
+test('legacy reloadOnRestart migration failure keeps fresh windows usable and retry completion runs deferred workspace restore', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBackgroundLegacyBookmarks(simulator);
+    const gateway = new BookmarkGateway({ chrome: { bookmarks: simulator } });
+    const originalGetSubTree = gateway.getSubTree.bind(gateway);
+    let failOnce = true;
+    gateway.getSubTree = async id => {
+        if (id === seeded.work.id && failOnce) {
+            failOnce = false;
+            throw new Error('simulated startup migration failure');
+        }
+        return originalGetSubTree(id);
+    };
+    const lastKnownWorkspace = {
+        id: 'legacy-last-workspace-error',
+        timestamp: 43,
+        sessions: [
+            { sessionId: seeded.work.id, windowId: 1 },
+            { sessionId: seeded.personal.id, windowId: 2 }
+        ],
+        windowCount: 2,
+        sessionCount: 2,
+        isTrivial: false
+    };
+    const chrome = new FakeChrome({
+        windows: [{ id: 1 }],
+        tabs: [{ id: 11, windowId: 1, url: 'https://legacy-reload-error.example/', title: 'Legacy Reload Error', active: true }],
+        storage: {
+            reloadOnRestart: true,
+            windowToSession: { '1': seeded.work.id },
+            lastKnownWorkspace,
+            bookmarkShadow: { enabled: true }
+        }
+    });
+    const coordinator = createFakeShadowCoordinator({ enabled: true });
+    const { runtime } = createRuntime({
+        chrome,
+        gateway,
+        bookmarkShadow: coordinator,
+        legacyMigration: realLegacyMigrationModule
+    });
+    await settleWithin(runtime.init({ isStartup: true }), 1500, 'runtime.init() with failing background migration');
+    assert.equal(runtime.initialized, true);
+    const freshSessionId = runtime.sessionService.getWindowSession(1);
+    assert.ok(freshSessionId);
+    assert.notEqual(freshSessionId, seeded.work.id);
+    await waitUntil(async () => (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status.phase === 'error', 3000);
+    assert.equal(chrome._windows.size, 1, 'migration failure leaves the current fresh window open');
+    assert.equal(runtime.sessionService.getWindowSession(1), freshSessionId);
+
+    const retry = await runtime.handleMessage({ type: 'RETRY_LEGACY_MIGRATION' });
+    assert.equal(retry.ok, true);
+    await waitUntil(async () => (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status.phase === 'done', 5000);
+    const checkpoint = chrome.localStorage.dump()['legacyMigration.v1'];
+    const workSessionId = checkpoint.sessionMap[seeded.work.id];
+    const personalSessionId = checkpoint.sessionMap[seeded.personal.id];
+    await waitUntil(async () => {
+        const values = Object.values(runtime.sessionService.windowToSession);
+        return values.includes(workSessionId) && values.includes(personalSessionId);
+    }, 5000);
+    assert.equal(chrome._windows.size, 2);
+    assert.equal(chrome._windows.has(1), false);
 });

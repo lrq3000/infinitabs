@@ -1895,6 +1895,132 @@ test('switchSession releases both protection sets when the bridge tab already va
     assert.equal(chromeMock.zeroTabEvents.length, 0);
 });
 
+test('applyLegacyMigrationState serializes live binding and workspace mutations made while its mutator awaits', async () => {
+    const initialStorage = {
+        windowToSession: { '1': 'legacy-work' },
+        workspaceHistory: [],
+        favoriteWorkspaces: [],
+        lastKnownWorkspace: {
+            id: 'legacy-last',
+            sessions: [{ sessionId: 'legacy-work', windowId: 1 }],
+            windowCount: 1,
+            sessionCount: 1
+        }
+    };
+    const harness = await createHarness({ initialStorage });
+    const { chromeMock, service } = harness;
+    const liveSession = await createSession(harness, 'Live Session');
+
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseResolve;
+    const release = new Promise(resolve => { releaseResolve = resolve; });
+    const applyPromise = service.applyLegacyMigrationState(async draft => {
+        enteredResolve();
+        await release;
+        draft.windowToSession['1'] = 'migrated-work';
+        draft.lastKnownWorkspace = {
+            ...draft.lastKnownWorkspace,
+            sessions: [{ sessionId: 'migrated-work', windowId: 1 }]
+        };
+        return { changedKeys: ['windowToSession', 'lastKnownWorkspace'] };
+    });
+    await entered;
+
+    const bindPromise = service.bindWindowToSession(2, liveSession.sessionId, { syncLive: false, scheduleShadow: false });
+    const favoritePromise = service.saveFavoriteWorkspace('Live Favorite');
+    releaseResolve();
+    await Promise.all([applyPromise, bindPromise, favoritePromise]);
+
+    assert.deepEqual(service.windowToSession, { '1': 'migrated-work', '2': liveSession.sessionId });
+    assert.deepEqual(chromeMock.storageData.windowToSession, { '1': 'migrated-work', '2': liveSession.sessionId });
+    assert.equal(service.lastKnownWorkspace.sessions[0].sessionId, 'migrated-work');
+    assert.equal(chromeMock.storageData.lastKnownWorkspace.sessions[0].sessionId, 'migrated-work');
+    assert.equal(service.favoriteWorkspaces[0].name, 'Live Favorite');
+    assert.equal(chromeMock.storageData.favoriteWorkspaces[0].name, 'Live Favorite');
+});
+
+test('applyLegacyMigrationState paused storage write queues later live binding and workspace writes coherently', async () => {
+    const initialStorage = {
+        windowToSession: { '1': 'legacy-work' },
+        workspaceHistory: [],
+        favoriteWorkspaces: [],
+        lastKnownWorkspace: null
+    };
+    const harness = await createHarness({ initialStorage });
+    const { chromeMock, service } = harness;
+    const liveSession = await createSession(harness, 'Live Paused Storage');
+
+    const originalSet = chromeMock.storage.set;
+    let pausedResolve;
+    const paused = new Promise(resolve => { pausedResolve = resolve; });
+    let releaseResolve;
+    const release = new Promise(resolve => { releaseResolve = resolve; });
+    let intercepted = false;
+    chromeMock.storage.set = async items => {
+        if (!intercepted && items?.windowToSession?.['1'] === 'migrated-work') {
+            intercepted = true;
+            pausedResolve();
+            await release;
+        }
+        return originalSet(items);
+    };
+    const applyPromise = service.applyLegacyMigrationState(draft => {
+        draft.windowToSession['1'] = 'migrated-work';
+        return { changedKeys: ['windowToSession'] };
+    });
+    await paused;
+    const bindPromise = service.bindWindowToSession(2, liveSession.sessionId, { syncLive: false, scheduleShadow: false });
+    const favoritePromise = service.saveFavoriteWorkspace('Paused Favorite');
+    releaseResolve();
+    await Promise.all([applyPromise, bindPromise, favoritePromise]);
+
+    assert.deepEqual(service.windowToSession, { '1': 'migrated-work', '2': liveSession.sessionId });
+    assert.deepEqual(chromeMock.storageData.windowToSession, { '1': 'migrated-work', '2': liveSession.sessionId });
+    assert.equal(service.favoriteWorkspaces[0].name, 'Paused Favorite');
+    assert.equal(chromeMock.storageData.favoriteWorkspaces[0].name, 'Paused Favorite');
+});
+
+test('applyLegacyMigrationState leaves memory and storage unchanged when its storage write fails', async () => {
+    const initialStorage = {
+        windowToSession: { '1': 'legacy-work' },
+        workspaceHistory: [],
+        favoriteWorkspaces: [],
+        lastKnownWorkspace: {
+            id: 'legacy-last-failure',
+            sessions: [{ sessionId: 'legacy-work', windowId: 1 }],
+            windowCount: 1,
+            sessionCount: 1
+        }
+    };
+    const harness = await createHarness({ initialStorage });
+    const { chromeMock, service } = harness;
+    const originalSet = chromeMock.storage.set;
+    let failOnce = true;
+    chromeMock.storage.set = async items => {
+        if (failOnce && items?.windowToSession?.['1'] === 'migrated-work') {
+            failOnce = false;
+            throw new Error('injected migration storage failure');
+        }
+        return originalSet(items);
+    };
+    await assert.rejects(
+        () => service.applyLegacyMigrationState(draft => {
+            draft.windowToSession['1'] = 'migrated-work';
+            draft.lastKnownWorkspace = {
+                ...draft.lastKnownWorkspace,
+                sessions: [{ sessionId: 'migrated-work', windowId: 1 }]
+            };
+            return { changedKeys: ['windowToSession', 'lastKnownWorkspace'] };
+        }),
+        /injected migration storage failure/
+    );
+    assert.deepEqual(service.windowToSession, { '1': 'legacy-work' });
+    assert.deepEqual(chromeMock.storageData.windowToSession, { '1': 'legacy-work' });
+    assert.equal(service.lastKnownWorkspace.sessions[0].sessionId, 'legacy-work');
+    assert.equal(chromeMock.storageData.lastKnownWorkspace.sessions[0].sessionId, 'legacy-work');
+});
+
 test('restoreWorkspace persists lastKnownWorkspace with actual replacement window IDs and only restored sessions', async () => {
     const harness = await createHarness();
     const { chromeMock, service, repo } = harness;
