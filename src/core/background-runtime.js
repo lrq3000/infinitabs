@@ -13,7 +13,8 @@
 //     import() in ServiceWorkerGlobalScope, so the production path must not rely on it; the optional
 //     injected loader remains for failure-path tests and null-safe fallbacks.
 //   - Legacy migration: `loadLegacyMigrationModule()` returns the statically imported `./legacy-migration.js`
-//     module for the same reason; `runLegacyMigration` runs before hot-path session switches/restores.
+//     module for the same reason; prepared migration runs in the background after core startup binds windows,
+//     and a legacy `lastKnownWorkspace` reloadOnRestart restore is deferred until translation completes.
 //
 // Bookmark hot-path invariant: ordinary tab/session/move/group operations in this module never
 // load a session from bookmark folders and never read bookmark subtrees. Explicit restore/import
@@ -28,6 +29,11 @@ import { SessionEventBridge } from './session-event-bridge.js';
 import { SessionService } from './session-service.js';
 import { LiveTabSync, defaultIsInternalTab } from './live-tab-sync.js';
 import { LogicalSearch } from './logical-search.js';
+import {
+    LEGACY_MIGRATION_MESSAGE_TYPES,
+    createIdleLegacyMigrationStatus,
+    normalizeLegacyMigrationStatus
+} from './legacy-migration-status.js';
 import * as staticMruWiringModule from '../mru/wiring.js';
 import * as staticLegacyMigrationModule from './legacy-migration.js';
 import { formatGroupTitle } from '../utils.js';
@@ -67,6 +73,13 @@ const STORAGE_PREFERENCE_KEYS = [
 const MIN_SHADOW_DELAY_MS = 15_000; // 0.25 minute Options UI lower clamp
 const MAX_SHADOW_DELAY_MS = 3_600_000; // 60 minute Options UI upper clamp
 const MAX_GROUP_DEPTH = 64;
+// Explicit test-only deterministic migration pacing hook. Production profiles do not contain this key (zero delay default).
+const LEGACY_MIGRATION_TEST_DELAY_KEY = '__infinitabsTestLegacyMigrationDelayMs';
+const MAX_LEGACY_MIGRATION_TEST_DELAY_MS = 5000;
+// Test-only startup barrier used by the real Chromium legacy verifier to inject an open-window legacy binding before
+// background initialization reads storage preferences; absent in production profiles (no wait) and capped defensively.
+const STARTUP_GATE_TEST_KEY = '__infinitabsTestStartupGate';
+const MAX_STARTUP_GATE_WAIT_MS = 15000;
 
 const clone = value => (value === undefined ? undefined : structuredClone(value));
 
@@ -279,6 +292,7 @@ export class BackgroundRuntime {
         this.tabHistory = new Map();
         this.mountedState = new Map();
         this.#startupRestorePending = false;
+        this.#startupRestoreDeferred = false;
         this.#mruStarted = false;
         this.#shadowInitialized = false;
         this.#workspaceTimer = null;
@@ -288,9 +302,23 @@ export class BackgroundRuntime {
     #injectedServices = new Set();
     #listenersAttached = false;
     #startupRestorePending;
+    #startupRestoreDeferred;
+    #startupRestoreDeferredSnapshot = null;
+    #lastLegacyMigrator = null;
     #mruStarted;
     #shadowInitialized = false;
     #repositoryEventListener = null;
+    #legacyMigrationModule = null;
+    #legacyMigrationModuleLoaded = false;
+    #legacyMigrationChecked = false;
+    #legacyMigrationNeedsRun = false;
+    #legacyMigrationSettled = false;
+    #legacyMigrationPrepared = null;
+    #legacyMigrationTask = null;
+    #legacyMigrationProgress = createIdleLegacyMigrationStatus();
+    #legacyMigrationStatus = createIdleLegacyMigrationStatus();
+    #legacyMigrationTestDelayMs = 0;
+    #shadowMigrationFence = false;
     #workspaceTimer;
     #storageChangeHandler;
     #moveQueue = Promise.resolve();
@@ -302,6 +330,425 @@ export class BackgroundRuntime {
 
     get initialized() {
         return this.#initialized;
+    }
+
+    /** Bounded current legacy-import status for sidebar queries and broadcasts (never contains bookmark/node lists). */
+    getLegacyMigrationStatus() {
+        return { ...this.#legacyMigrationStatus };
+    }
+
+    #broadcastLegacyMigrationStatus() {
+        try {
+            const result = this.chrome.runtime?.sendMessage?.({
+                type: LEGACY_MIGRATION_MESSAGE_TYPES.CHANGED,
+                status: this.getLegacyMigrationStatus()
+            });
+            if (result && typeof result.catch === 'function') result.catch(() => {});
+        } catch { /* no receiver is an expected condition */ }
+    }
+
+    #setLegacyMigrationStatus(rawStatus, { broadcast = true } = {}) {
+        const next = normalizeLegacyMigrationStatus(rawStatus);
+        const changed = JSON.stringify(next) !== JSON.stringify(this.#legacyMigrationStatus);
+        this.#legacyMigrationStatus = next;
+        if (broadcast && changed) this.#broadcastLegacyMigrationStatus();
+        return next;
+    }
+
+    #resetLegacyMigrationProgress(rawStatus) {
+        const next = normalizeLegacyMigrationStatus(rawStatus);
+        this.#legacyMigrationProgress = next;
+        this.#setLegacyMigrationStatus(next);
+    }
+
+    #handleLegacyMigrationProgress(rawStatus) {
+        const previous = this.#legacyMigrationProgress;
+        const next = normalizeLegacyMigrationStatus(rawStatus);
+        this.#legacyMigrationProgress = next;
+        this.#setLegacyMigrationStatus(next);
+        const folderCompleted = next.phase === 'importing'
+            && (next.completedFolders > previous.completedFolders || next.migratedSessions > previous.migratedSessions);
+        if (folderCompleted) {
+            try {
+                const notification = this.eventBridge?.notifySessionListChanged?.();
+                if (notification && typeof notification.catch === 'function') notification.catch(() => {});
+            } catch { /* sidebar refresh is best-effort */ }
+        }
+    }
+
+    #createLegacyMigrator(legacyModule) {
+        if (!legacyModule || typeof legacyModule.LegacyMigrator !== 'function') return null;
+        return new legacyModule.LegacyMigrator({
+            repository: this.repository,
+            sessionService: this.sessionService,
+            chrome: this.chrome,
+            importer: this.importer,
+            mru: this.mru,
+            logger: this.logger,
+            onProgress: status => this.#handleLegacyMigrationProgress(status),
+            createUuid: () => (typeof globalThis.crypto?.randomUUID === 'function'
+                ? globalThis.crypto.randomUUID()
+                : `${this.clock()}-${Math.random()}`),
+            shouldContinue: () => this.#shadowEnabled(),
+            operationDelayMs: this.#legacyMigrationTestDelayMs,
+            clock: this.clock,
+            additionalWorkspaceSnapshots: this.#startupRestoreDeferredSnapshot
+                ? [clone(this.#startupRestoreDeferredSnapshot)]
+                : []
+        });
+    }
+
+    async #loadLegacyMigrationModuleOnce() {
+        if (this.#legacyMigrationModuleLoaded) return this.#legacyMigrationModule;
+        this.#legacyMigrationModuleLoaded = true;
+        const legacyModule = await this.#loadIntegrationModule('legacy migration module', this.importLegacyMigration);
+        this.#legacyMigrationModule = legacyModule ?? null;
+        if (legacyModule && typeof legacyModule.LegacyMigrator !== 'function' && typeof legacyModule.runLegacyMigration !== 'function') {
+            this.logger.warn('[InfiniTabs] Legacy migration module does not export runLegacyMigration; continuing without legacy migration');
+        }
+        return this.#legacyMigrationModule;
+    }
+
+    /**
+     * Bounded local preparation (storage/repository reads only, zero bookmark calls) deciding whether background bookmark
+     * migration is needed. Fast paths settle immediately so fresh/completed profiles keep their zero-bookmark startup.
+     */
+    async #prepareLegacyMigrationForEnabledShadow() {
+        this.#legacyMigrationChecked = true;
+        const legacyModule = await this.#loadLegacyMigrationModuleOnce();
+        if (!legacyModule) {
+            this.#legacyMigrationNeedsRun = false;
+            this.#legacyMigrationSettled = true;
+            this.#legacyMigrationPrepared = null;
+            return false;
+        }
+        if (typeof legacyModule.LegacyMigrator === 'function') {
+            const migrator = this.#createLegacyMigrator(legacyModule);
+            try {
+                const prepared = await migrator.prepare();
+                if (prepared?.shouldRun) {
+                    this.#legacyMigrationNeedsRun = true;
+                    this.#legacyMigrationSettled = false;
+                    this.#legacyMigrationPrepared = { migrator };
+                    return true;
+                }
+                this.#legacyMigrationNeedsRun = false;
+                this.#legacyMigrationSettled = true;
+                this.#legacyMigrationPrepared = null;
+                return false;
+            } catch (error) {
+                this.logger.warn('[InfiniTabs] Legacy migration deferred:', error);
+                this.#legacyMigrationNeedsRun = true;
+                this.#legacyMigrationSettled = false;
+                this.#legacyMigrationPrepared = { migrator, prepareError: error };
+                this.#resetLegacyMigrationProgress({ phase: 'error', error: error?.message ?? String(error) });
+                return true;
+            }
+        }
+        if (typeof legacyModule.runLegacyMigration === 'function') {
+            this.#legacyMigrationNeedsRun = true;
+            this.#legacyMigrationSettled = false;
+            this.#legacyMigrationPrepared = { custom: true };
+            return true;
+        }
+        this.#legacyMigrationNeedsRun = false;
+        this.#legacyMigrationSettled = true;
+        return false;
+    }
+
+    async #prepareLegacyMigrationForRetry() {
+        const legacyModule = await this.#loadLegacyMigrationModuleOnce();
+        if (!legacyModule) throw new Error('Legacy migration module is unavailable');
+        if (typeof legacyModule.LegacyMigrator === 'function') {
+            const migrator = this.#createLegacyMigrator(legacyModule);
+            const prepared = await migrator.prepare();
+            if (prepared?.shouldRun) {
+                this.#legacyMigrationPrepared = { migrator };
+                return true;
+            }
+            this.#legacyMigrationPrepared = null;
+            return false;
+        }
+        if (typeof legacyModule.runLegacyMigration === 'function') {
+            this.#legacyMigrationPrepared = { custom: true };
+            return true;
+        }
+        throw new Error('Legacy migration module is unavailable');
+    }
+
+    async #beginShadowMigrationFence() {
+        if (this.#shadowMigrationFence) return;
+        this.#shadowMigrationFence = true;
+        try {
+            if (this.shadowCoordinator && typeof this.shadowCoordinator.beginExternalMaintenance === 'function') {
+                await this.shadowCoordinator.beginExternalMaintenance('legacy-migration');
+            }
+        } catch (error) {
+            this.logger.warn?.('[InfiniTabs] Failed to fence bookmark shadow during legacy migration', error);
+        }
+    }
+
+    async #releaseShadowMigrationFence() {
+        if (!this.#shadowMigrationFence) return;
+        this.#shadowMigrationFence = false;
+        try {
+            this.shadowCoordinator?.endExternalMaintenance?.();
+        } catch (error) {
+            this.logger.warn?.('[InfiniTabs] Failed to release bookmark shadow migration fence', error);
+        }
+        if (!this.#shadowEnabled()) return;
+        try {
+            await this.#ensureShadowInitialized();
+            if (typeof this.shadowCoordinator?.refreshStatus === 'function') {
+                const status = await this.shadowCoordinator.refreshStatus();
+                if ((status?.pendingOutboxCount ?? 0) > 0 || (status?.pendingInboxCount ?? 0) > 0) {
+                    this.shadowCoordinator.scheduleFlush?.();
+                }
+            }
+        } catch (error) {
+            this.logger.warn?.('[InfiniTabs] Failed to initialize bookmark shadow after legacy migration', error);
+        }
+    }
+
+    async #settleLegacyMruVisits({ dropUnmapped = true } = {}) {
+        const recencyStore = this.mru?.recencyStore ?? null;
+        if (!recencyStore) return;
+        try {
+            let resolution = null;
+            if (typeof recencyStore.resolvePendingLegacyVisits === 'function') {
+                resolution = await recencyStore.resolvePendingLegacyVisits();
+            }
+            // A transient shadowLinks read failure keeps unresolved visits retained for a later retry instead of dropping them.
+            if (resolution?.transientFailures > 0 || recencyStore.lastLegacyTransientFailures > 0) return;
+            if (dropUnmapped && typeof recencyStore.finalizePendingLegacyVisits === 'function') {
+                await recencyStore.finalizePendingLegacyVisits({ dropUnmapped: true });
+            }
+        } catch (error) {
+            this.logger.warn?.('[InfiniTabs] Legacy MRU visit migration deferred:', error);
+        }
+    }
+
+    #settleLegacyMruVisitsWhenDisabled() {
+        void (async () => {
+            try {
+                const stored = (await this.chrome.storage?.local?.get?.('legacyMigration.v1')) ?? {};
+                const checkpoint = stored['legacyMigration.v1'];
+                if (checkpoint?.done === true && checkpoint?.bookmarkRootScanDone === true) {
+                    await this.#settleLegacyMruVisits({ dropUnmapped: true });
+                }
+            } catch { /* best-effort cleanup; pending visits stay retained */ }
+        })();
+    }
+
+    async #handleShadowDisabledDuringMigration() {
+        if (this.#legacyMigrationTask) return; // Active task observes shouldContinue=false and releases the fence when paused.
+        if (!this.#shadowMigrationFence) {
+            if (this.#legacyMigrationNeedsRun && !this.#legacyMigrationSettled) {
+                this.#setLegacyMigrationStatus({
+                    phase: 'idle',
+                    totalFolders: 0,
+                    completedFolders: 0,
+                    currentFolderTitle: null,
+                    migratedSessions: this.#legacyMigrationProgress.migratedSessions,
+                    error: null
+                });
+                this.#legacyMigrationChecked = false;
+                this.#legacyMigrationPrepared = null;
+            }
+            return;
+        }
+        this.#shadowMigrationFence = false;
+        try {
+            this.shadowCoordinator?.endExternalMaintenance?.();
+        } catch { /* best-effort fence release */ }
+        this.#legacyMigrationSettled = false;
+        this.#legacyMigrationNeedsRun = true;
+        this.#legacyMigrationChecked = false;
+        this.#legacyMigrationPrepared = null;
+        const migratedSessions = this.#legacyMigrationProgress.migratedSessions;
+        this.#legacyMigrationProgress = normalizeLegacyMigrationStatus({ phase: 'idle' });
+        this.#setLegacyMigrationStatus({
+            phase: 'idle',
+            totalFolders: 0,
+            completedFolders: 0,
+            currentFolderTitle: null,
+            migratedSessions,
+            error: null
+        });
+    }
+
+    #startPreparedLegacyMigration() {
+        if (this.#legacyMigrationTask) return this.#legacyMigrationTask;
+        const preparedLaunch = this.#legacyMigrationPrepared;
+        if (!preparedLaunch || preparedLaunch.prepareError) return Promise.resolve();
+        this.#legacyMigrationPrepared = null;
+        this.#lastLegacyMigrator = preparedLaunch.migrator ?? null;
+        const task = (async () => {
+            try {
+                let result;
+                if (preparedLaunch.migrator) {
+                    result = await preparedLaunch.migrator.execute();
+                } else {
+                    const legacyModule = await this.#loadLegacyMigrationModuleOnce();
+                    if (!legacyModule || typeof legacyModule.runLegacyMigration !== 'function') {
+                        throw new Error('Legacy migration module is unavailable');
+                    }
+                    result = await legacyModule.runLegacyMigration({
+                        repository: this.repository,
+                        sessionService: this.sessionService,
+                        chrome: this.chrome,
+                        importer: this.importer,
+                        mru: this.mru,
+                        logger: this.logger,
+                        onProgress: status => this.#handleLegacyMigrationProgress(status),
+                        operationDelayMs: this.#legacyMigrationTestDelayMs
+                    });
+                }
+                if (result?.paused) {
+                    const migratedSessions = Number.isSafeInteger(result.migratedSessions)
+                        ? result.migratedSessions
+                        : this.#legacyMigrationProgress.migratedSessions;
+                    await this.#releaseShadowMigrationFence();
+                    this.#legacyMigrationSettled = false;
+                    this.#legacyMigrationNeedsRun = true;
+                    this.#legacyMigrationChecked = false;
+                    this.#legacyMigrationPrepared = null;
+                    this.#legacyMigrationProgress = normalizeLegacyMigrationStatus({ phase: 'idle', migratedSessions });
+                    this.#setLegacyMigrationStatus({
+                        phase: 'idle',
+                        totalFolders: 0,
+                        completedFolders: 0,
+                        currentFolderTitle: null,
+                        migratedSessions,
+                        error: null
+                    });
+                    return;
+                }
+                if (this.#legacyMigrationProgress.phase === 'error') {
+                    // Unresolved folders/warnings: keep the fence and retry path active; never silently mark done.
+                    this.#legacyMigrationSettled = false;
+                    this.#legacyMigrationNeedsRun = true;
+                    this.#legacyMigrationChecked = true;
+                    return;
+                }
+                await this.#settleLegacyMruVisits({ dropUnmapped: true });
+                this.#legacyMigrationSettled = true;
+                this.#legacyMigrationNeedsRun = false;
+                this.#legacyMigrationChecked = true;
+                const progress = this.#legacyMigrationProgress;
+                const migratedSessions = Number.isSafeInteger(result?.migratedSessions)
+                    ? result.migratedSessions
+                    : progress.migratedSessions;
+                if (progress.phase !== 'done') {
+                    // Custom/injected legacy modules may not publish progress; publish a bounded completion status here.
+                    this.#legacyMigrationProgress = normalizeLegacyMigrationStatus({
+                        phase: 'done',
+                        totalFolders: progress.totalFolders,
+                        completedFolders: progress.completedFolders,
+                        currentFolderTitle: null,
+                        migratedSessions,
+                        error: null
+                    });
+                }
+                await this.#releaseShadowMigrationFence();
+                this.#setLegacyMigrationStatus({
+                    phase: 'done',
+                    totalFolders: this.#legacyMigrationProgress.totalFolders,
+                    completedFolders: Math.max(this.#legacyMigrationProgress.completedFolders, this.#legacyMigrationProgress.totalFolders),
+                    currentFolderTitle: null,
+                    migratedSessions,
+                    error: null
+                });
+                await this.#runDeferredStartupRestoreIfNeeded();
+            } catch (error) {
+                const progress = this.#legacyMigrationProgress;
+                if (!this.#shadowEnabled()) {
+                    // Disabling shadow while a task is active pauses the migration; if an error occurs before the task
+                    // reaches its own pause check, still release the fence and return to clean idle state so re-enabling
+                    // or retrying is not administratively blocked until a second disable/worker restart.
+                    this.logger.warn('[InfiniTabs] Stopped legacy migration after error while shadow is disabled; pending state preserved for retry:', error);
+                    await this.#releaseShadowMigrationFence();
+                    const migratedSessions = progress.migratedSessions;
+                    this.#legacyMigrationSettled = false;
+                    this.#legacyMigrationNeedsRun = true;
+                    this.#legacyMigrationChecked = false;
+                    this.#legacyMigrationPrepared = null;
+                    this.#legacyMigrationProgress = normalizeLegacyMigrationStatus({ phase: 'idle', migratedSessions });
+                    this.#setLegacyMigrationStatus({
+                        phase: 'idle',
+                        totalFolders: 0,
+                        completedFolders: 0,
+                        currentFolderTitle: null,
+                        migratedSessions,
+                        error: null
+                    });
+                    return;
+                }
+                this.logger.warn('[InfiniTabs] Legacy migration deferred:', error);
+                this.#legacyMigrationSettled = false;
+                this.#legacyMigrationNeedsRun = true;
+                this.#legacyMigrationChecked = true;
+                this.#legacyMigrationPrepared = null;
+                this.#setLegacyMigrationStatus({
+                    phase: 'error',
+                    totalFolders: progress.totalFolders,
+                    completedFolders: progress.completedFolders,
+                    currentFolderTitle: null,
+                    migratedSessions: progress.migratedSessions,
+                    error: error?.message ?? String(error)
+                });
+                // Keep the shadow migration fence active while migration is incomplete; retry or disabling shadow releases it.
+            } finally {
+                this.#legacyMigrationTask = null;
+            }
+        })();
+        this.#legacyMigrationTask = task;
+        return task;
+    }
+
+    async #handleRetryLegacyMigration() {
+        if (!this.#shadowEnabled()) {
+            return {
+                ok: false,
+                code: 'SHADOW_DISABLED',
+                error: 'Smart Bookmark Shadow is disabled; legacy bookmark import is paused.',
+                status: this.getLegacyMigrationStatus()
+            };
+        }
+        if (this.#legacyMigrationTask) {
+            return { ok: true, status: this.getLegacyMigrationStatus() };
+        }
+        let needsRun = false;
+        try {
+            needsRun = await this.#prepareLegacyMigrationForRetry();
+        } catch (error) {
+            this.logger.warn('[InfiniTabs] Legacy migration retry preparation failed', error);
+            this.#legacyMigrationSettled = false;
+            this.#legacyMigrationNeedsRun = true;
+            this.#legacyMigrationChecked = true;
+            this.#legacyMigrationPrepared = null;
+            const status = this.#setLegacyMigrationStatus({
+                ...this.#legacyMigrationProgress,
+                phase: 'error',
+                error: error?.message ?? String(error)
+            });
+            return { ok: false, code: 'ERROR', error: error?.message ?? String(error), status };
+        }
+        if (!needsRun) {
+            await this.#releaseShadowMigrationFence();
+            this.#legacyMigrationSettled = true;
+            this.#legacyMigrationNeedsRun = false;
+            this.#legacyMigrationChecked = true;
+            await this.#settleLegacyMruVisits({ dropUnmapped: true });
+            this.#legacyMigrationProgress = normalizeLegacyMigrationStatus({ phase: 'idle' });
+            this.#setLegacyMigrationStatus({ phase: 'idle' });
+            await this.#runDeferredStartupRestoreIfNeeded();
+            return { ok: true, status: this.getLegacyMigrationStatus() };
+        }
+        await this.#beginShadowMigrationFence();
+        this.#resetLegacyMigrationProgress({ phase: 'checking', totalFolders: 0, completedFolders: 0, currentFolderTitle: null, migratedSessions: 0, error: null });
+        this.#startPreparedLegacyMigration();
+        return { ok: true, status: this.getLegacyMigrationStatus() };
     }
 
     /** Single shared lifecycle promise: callers await ready() or init() before touching services. */
@@ -332,6 +779,9 @@ export class BackgroundRuntime {
                     this.logger.warn('InfiniTabs: Failed to persist browser workspace marker', error);
                 }
             }
+            // Launch background legacy bookmark import only after core services, live sync, MRU and window
+            // bindings are ready; init() never awaits it so the sidebar and live actions stay responsive.
+            this.#launchPendingLegacyMigration();
             this.#initialized = true;
             return this;
         })();
@@ -350,17 +800,50 @@ export class BackgroundRuntime {
         );
     }
 
+    /**
+     * Reads startup preferences and test-only pacing keys. When the test-only startup gate key is present, waits for
+     * the verifier to inject legacy storage before any configuration is observed; production profiles never set it.
+     */
+    async #readStartupStorageWhileTestGateHeld(storage) {
+        const keys = [...STORAGE_PREFERENCE_KEYS, LEGACY_MIGRATION_TEST_DELAY_KEY, STARTUP_GATE_TEST_KEY];
+        const deadline = Date.now() + MAX_STARTUP_GATE_WAIT_MS;
+        for (;;) {
+            let stored = {};
+            try {
+                stored = (await storage?.get?.(keys)) ?? {};
+            } catch (error) {
+                this.logger.warn('InfiniTabs: Failed to read startup storage', error);
+                return {};
+            }
+            if (!stored?.[STARTUP_GATE_TEST_KEY]) return stored;
+            if (Date.now() >= deadline) {
+                this.logger.warn?.('InfiniTabs: Test startup gate was not released in time; continuing startup');
+                return stored;
+            }
+            await new Promise(resolve => setTimeout(resolve, 15));
+        }
+    }
+
     async #initializeCore(options = {}) {
         try {
             const storage = this.chrome.storage?.local;
-            let stored = {};
-            try {
-                stored = (await storage?.get?.([...STORAGE_PREFERENCE_KEYS])) ?? {};
-            } catch (error) {
-                this.logger.warn('InfiniTabs: Failed to read startup storage', error);
-                stored = {};
-            }
+            const stored = await this.#readStartupStorageWhileTestGateHeld(storage);
             this.#applyPreferences(stored);
+            const requestedLegacyDelay = Number(stored?.[LEGACY_MIGRATION_TEST_DELAY_KEY]);
+            this.#legacyMigrationTestDelayMs = Number.isFinite(requestedLegacyDelay) && requestedLegacyDelay > 0
+                ? Math.min(MAX_LEGACY_MIGRATION_TEST_DELAY_MS, Math.floor(requestedLegacyDelay))
+                : 0;
+            this.#legacyMigrationModule = null;
+            this.#legacyMigrationModuleLoaded = false;
+            this.#legacyMigrationChecked = false;
+            this.#legacyMigrationNeedsRun = false;
+            this.#legacyMigrationSettled = false;
+            this.#legacyMigrationPrepared = null;
+            this.#legacyMigrationTask = null;
+            this.#lastLegacyMigrator = null;
+            this.#shadowMigrationFence = false;
+            this.#legacyMigrationProgress = createIdleLegacyMigrationStatus();
+            this.#legacyMigrationStatus = createIdleLegacyMigrationStatus();
             if (this.chrome.sidePanel && typeof this.chrome.sidePanel.setPanelBehavior === 'function') {
                 try {
                     this.chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(error => {
@@ -438,6 +921,8 @@ export class BackgroundRuntime {
                     sessionService: this.sessionService,
                     windowToSessionRef: () => this.sessionService.windowToSession,
                     getWindowSessionId: windowId => this.sessionService.getWindowSession(windowId),
+                    // Legacy bookmark-keyed MRU visits may become resolvable only after background migration writes shadowLinks.
+                    deferUnmappedLegacyVisits: true,
                     logger: this.logger
                 };
                 let built = null;
@@ -475,39 +960,42 @@ export class BackgroundRuntime {
             }
 
             await this.sessionService.init();
-            // Legacy migration seam: when the migration lane merges, runLegacyMigration converts
-            // legacy bookmark folder bindings/workspaces before hot-path switches are accepted.
-            // A failure logs a warning and never bricks IndexedDB startup for fresh users.
-            try {
-                const legacyModule = await this.#loadIntegrationModule('legacy migration module', this.importLegacyMigration);
-                if (legacyModule && typeof legacyModule.runLegacyMigration === 'function') {
-                    // Legacy migration runs after repository/session init and before startup window
-                    // binding and hot-path session switching are served. It receives sessionService
-                    // and updates/mirrors windowToSession through that service itself (no re-init).
-                    await legacyModule.runLegacyMigration({
-                        repository: this.repository,
-                        sessionService: this.sessionService,
-                        chrome: this.chrome,
-                        importer: this.importer,
-                        mru: this.mru,
-                        logger: this.logger
+
+            // Startup ordering: bounded local legacy-migration preparation runs first (zero bookmark calls); when
+            // legacy bookmark work exists, bookmark shadow is fenced and current windows are bound to independent
+            // fresh sessions immediately, while bookmark scanning/import runs asynchronously after init() resolves.
+            // Fresh/completed profiles keep their zero-bookmark fast path and shadow initializes immediately.
+            let legacyMigrationPending = false;
+            if (this.#shadowEnabled()) {
+                legacyMigrationPending = await this.#prepareLegacyMigrationForEnabledShadow();
+            } else {
+                // Disabled shadow boot makes zero bookmark API calls and performs no legacy checkpoint mutation.
+                this.#settleLegacyMruVisitsWhenDisabled();
+            }
+            this.#shadowInitialized = false;
+            if (legacyMigrationPending) {
+                await this.#beginShadowMigrationFence();
+                if (this.#legacyMigrationPrepared?.prepareError) {
+                    // Preparation itself failed: keep error status and retry path; core remains usable.
+                } else {
+                    this.#resetLegacyMigrationProgress({
+                        phase: 'checking',
+                        totalFolders: 0,
+                        completedFolders: 0,
+                        currentFolderTitle: null,
+                        migratedSessions: 0,
+                        error: null
                     });
-                } else if (legacyModule !== null && legacyModule !== undefined) {
-                    this.logger.warn('[InfiniTabs] Legacy migration module does not export runLegacyMigration; continuing without legacy migration');
                 }
-            } catch (error) {
-                this.logger.warn('[InfiniTabs] Legacy migration deferred:', error);
+            } else if (this.#shadowEnabled()) {
+                await this.#ensureShadowInitialized();
+                void this.#settleLegacyMruVisits({ dropUnmapped: true });
             }
 
             // Start bridge then live sync synchronously back-to-back to minimize the MV3 event gap.
             this.eventBridge.start();
             if (typeof this.liveSync.start === 'function') this.liveSync.start();
 
-            // Shadow coordinator initialization registers bookmark event listeners, so it runs only
-            // when the merged stored settings enable shadow; a disabled boot performs zero bookmark
-            // API calls (including bookmark event subscriptions).
-            this.#shadowInitialized = false;
-            if (this.#shadowEnabled()) await this.#ensureShadowInitialized();
             // Schedule coalesced shadow exports whenever a committed action actually wrote bookmark outbox rows; disabled coordinators no-op without bookmark calls.
             if (!this.#repositoryEventListener && typeof this.repository.onDomainEvent === 'function') {
                 this.#repositoryEventListener = this.repository.onDomainEvent(event => {
@@ -525,6 +1013,27 @@ export class BackgroundRuntime {
             }
             const isStartup = !options.isInstallation && (webSessionStorage ? !browserSession?.['infinitabs.workspaceReady'] : options.isStartup === true);
             this.#startupRestorePending = this.#shouldRestoreWorkspaceOnStartup({ ...options, isStartup }, stored);
+            this.#startupRestoreDeferred = false;
+            this.#startupRestoreDeferredSnapshot = null;
+            if (this.#startupRestorePending) {
+                // Legacy profiles store bookmark-folder IDs in lastKnownWorkspace. Restoring that raw snapshot before
+                // background translation would fail SESSION_NOT_FOUND and brick init() forever. Classify the snapshot
+                // with bounded repository reads: valid UUID sessions keep the existing immediate restore path, while
+                // unresolved legacy references defer restoration until background migration translates storage. Open
+                // windows are bound to independent fresh sessions in the interim so the sidebar stays usable.
+                const decision = await this.#decideStartupWorkspaceRestore(stored?.lastKnownWorkspace, { legacyMigrationPending });
+                if (decision === 'defer') {
+                    this.#startupRestorePending = false;
+                    this.#startupRestoreDeferred = true;
+                    // Preserve the raw snapshot classified here independently of mutable lastKnownWorkspace so later
+                    // workspace tracking cannot replace the startup workspace that must be translated and restored.
+                    this.#startupRestoreDeferredSnapshot = stored?.lastKnownWorkspace ? clone(stored.lastKnownWorkspace) : null;
+                    this.logger.warn('InfiniTabs: Startup workspace restore deferred until legacy bookmark translation completes; current windows stay usable with fresh sessions');
+                } else if (decision === 'skip') {
+                    this.#startupRestorePending = false;
+                    this.logger.warn('InfiniTabs: Startup workspace snapshot references unavailable sessions and was not restored; current windows stay usable with fresh sessions');
+                }
+            }
             if (!this.#startupRestorePending) {
                 await this.#bindAndReconcileWindows();
             }
@@ -532,6 +1041,13 @@ export class BackgroundRuntime {
             await this.#cleanupFailedCore();
             throw error;
         }
+    }
+
+    /** Starts the prepared background migration without blocking init(); called once core/window binding is live. */
+    #launchPendingLegacyMigration() {
+        if (!this.#legacyMigrationNeedsRun || this.#legacyMigrationSettled || this.#legacyMigrationTask) return;
+        if (!this.#legacyMigrationPrepared || this.#legacyMigrationPrepared.prepareError) return;
+        this.#startPreparedLegacyMigration();
     }
 
     async #cleanupFailedCore() {
@@ -569,7 +1085,21 @@ export class BackgroundRuntime {
         this.mru = clearIfInternal('mru', this.mru);
         this.logicalSearch = null;
         this.#mruStarted = false;
+        this.#startupRestorePending = false;
+        this.#startupRestoreDeferred = false;
+        this.#startupRestoreDeferredSnapshot = null;
+        this.#lastLegacyMigrator = null;
         this.#shadowInitialized = false;
+        this.#legacyMigrationModule = null;
+        this.#legacyMigrationModuleLoaded = false;
+        this.#legacyMigrationChecked = false;
+        this.#legacyMigrationNeedsRun = false;
+        this.#legacyMigrationSettled = false;
+        this.#legacyMigrationPrepared = null;
+        this.#legacyMigrationTask = null;
+        this.#legacyMigrationProgress = createIdleLegacyMigrationStatus();
+        this.#legacyMigrationStatus = createIdleLegacyMigrationStatus();
+        this.#shadowMigrationFence = false;
     }
 
     /** Invokes an injected/default module loader and logs rejections instead of swallowing them. */
@@ -597,6 +1127,7 @@ export class BackgroundRuntime {
      */
     async #ensureShadowInitialized() {
         if (this.#shadowInitialized) return;
+        if (this.#shadowMigrationFence) return;
         if (this.shadowCoordinator && typeof this.shadowCoordinator.init === 'function') {
             await this.shadowCoordinator.init();
         }
@@ -652,6 +1183,72 @@ export class BackgroundRuntime {
         return true;
     }
 
+    /**
+     * Classifies a reloadOnRestart snapshot using bounded getSession checks per referenced window (never N logical nodes).
+     * 'immediate' preserves normal UUID reloadOnRestart behavior; 'defer' holds a snapshot containing unresolved legacy
+     * references until migration rewrites it; 'skip' drops a permanently unresolved snapshot after migration settled so
+     * startup never rejects on raw or missing session references.
+     */
+    async #decideStartupWorkspaceRestore(snapshot, { legacyMigrationPending = false } = {}) {
+        if (!snapshot || !Array.isArray(snapshot.sessions) || snapshot.sessions.length === 0) return 'immediate';
+        let unresolved = false;
+        for (const entry of snapshot.sessions) {
+            const rawSessionId = entry?.sessionId;
+            if (typeof rawSessionId !== 'string' || rawSessionId.length === 0) {
+                unresolved = true;
+                continue;
+            }
+            let session = null;
+            try {
+                session = await this.repository.getSession(rawSessionId);
+            } catch (error) {
+                if (!(error instanceof TypeError)) throw error;
+                session = null;
+            }
+            if (!session) {
+                unresolved = true;
+                break;
+            }
+        }
+        if (!unresolved) return 'immediate';
+        if (legacyMigrationPending || !this.#shadowEnabled()) return 'defer';
+        return 'skip';
+    }
+
+    /** Runs a deferred startup workspace restore once migration has translated the captured snapshot into UUID sessions. */
+    async #runDeferredStartupRestoreIfNeeded() {
+        if (!this.#startupRestoreDeferred) return;
+        this.#startupRestoreDeferred = false;
+        const deferredSnapshot = this.#startupRestoreDeferredSnapshot;
+        this.#startupRestoreDeferredSnapshot = null;
+        try {
+            let lastKnown = null;
+            if (deferredSnapshot && this.#lastLegacyMigrator
+                && typeof this.#lastLegacyMigrator.translateWorkspaceSnapshot === 'function') {
+                // Translate the snapshot classified at startup rather than re-reading storage that live workspace
+                // tracking may have overwritten with fresh interim sessions while migration was paused or retrying.
+                lastKnown = await this.#lastLegacyMigrator.translateWorkspaceSnapshot(deferredSnapshot);
+            } else {
+                // Compatibility fallback for custom legacy-migration modules without a LegacyMigrator instance.
+                const storage = this.chrome.storage?.local;
+                const stored = (await storage?.get?.('lastKnownWorkspace')) ?? {};
+                lastKnown = stored.lastKnownWorkspace ?? null;
+            }
+            if (!lastKnown || !Array.isArray(lastKnown.sessions) || lastKnown.sessions.length === 0) return;
+            for (const entry of lastKnown.sessions) {
+                const sessionId = entry?.sessionId;
+                if (typeof sessionId !== 'string' || sessionId.length === 0 || !(await this.repository.getSession(sessionId).catch(() => null))) {
+                    this.logger.warn('InfiniTabs: Deferred startup workspace restore skipped because the translated snapshot still references an unavailable session');
+                    return;
+                }
+            }
+            await this.sessionService.restoreWorkspace(lastKnown);
+        } catch (error) {
+            // Never turn a translated restore failure into a startup/migration rejection; current fresh windows stay usable.
+            this.logger.warn('InfiniTabs: Deferred startup workspace restore failed; current windows remain usable', error);
+        }
+    }
+
     async #restoreStartupWorkspace() {
         const storage = this.chrome.storage?.local;
         let lastKnown = null;
@@ -694,18 +1291,20 @@ export class BackgroundRuntime {
             const existingSessionId = this.sessionService.getWindowSession(windowId);
             if (existingSessionId) {
                 const session = await this.repository.getSession(existingSessionId).catch(() => null);
-                if (!session) {
-                    this.logger.warn(`InfiniTabs: Stored binding for window ${windowId} references missing session ${existingSessionId}`);
+                if (session) {
+                    try {
+                        await this.liveSync.syncWindowToSession(windowId, existingSessionId, {
+                            excludeNativeTabIds: [...(this.sessionService.protectedBridgeTabIds ?? [])]
+                        });
+                    } catch (error) {
+                        this.logger.warn(`[InfiniTabs] Failed to sync live tabs for window ${windowId}`, error);
+                    }
                     continue;
                 }
-                try {
-                    await this.liveSync.syncWindowToSession(windowId, existingSessionId, {
-                        excludeNativeTabIds: [...(this.sessionService.protectedBridgeTabIds ?? [])]
-                    });
-                } catch (error) {
-                    this.logger.warn(`[InfiniTabs] Failed to sync live tabs for window ${windowId}`, error);
-                }
-                continue;
+                // A legacy bookmark-folder id or stale UUID is not a usable binding: bind this open window to its own
+                // fresh session immediately. Background legacy migration may later import the referenced folder as a
+                // separate saved session without hijacking this window's fresh binding.
+                this.logger.warn(`InfiniTabs: Stored binding for window ${windowId} references missing session ${existingSessionId}; binding a fresh session`);
             }
             try {
                 await this.sessionService.createSession({ name: this.generateSessionName(), windowId });
@@ -837,10 +1436,18 @@ export class BackgroundRuntime {
         const remainingBindings = Object.values(this.sessionService.windowToSession ?? {});
         if (remainingBindings.length === 0) {
             if (!this.preferences.reloadOnRestart) {
-                // Clean shutdown clears crash recovery state unless automatic reload is enabled.
-                this.sessionService.lastKnownWorkspace = null;
+                // Clean shutdown clears crash recovery state unless automatic reload is enabled. Route the clear through
+                // SessionService's serialized state queue so it cannot interleave with or be overwritten by migration.
                 try {
-                    await this.chrome.storage?.local?.set?.({ lastKnownWorkspace: null });
+                    if (typeof this.sessionService.mutatePersistedState === 'function') {
+                        await this.sessionService.mutatePersistedState(draft => {
+                            draft.lastKnownWorkspace = null;
+                            return { changedKeys: ['lastKnownWorkspace'] };
+                        });
+                    } else {
+                        this.sessionService.lastKnownWorkspace = null;
+                        await this.chrome.storage?.local?.set?.({ lastKnownWorkspace: null });
+                    }
                 } catch { /* Clearing recovery state is best effort during teardown. */ }
             }
             return;
@@ -936,7 +1543,8 @@ export class BackgroundRuntime {
                 return {
                     ok: false,
                     code: error?.code || 'ERROR',
-                    error: error?.message ?? String(error)
+                    error: error?.message ?? String(error),
+                    ...(error?.retryable === true ? { retryable: true } : {})
                 };
             }
         }
@@ -1016,6 +1624,10 @@ export class BackgroundRuntime {
             }
             case 'CHECK_CRASH_STATUS':
                 return this.#handleCheckCrashStatus();
+            case LEGACY_MIGRATION_MESSAGE_TYPES.GET:
+                return { ok: true, status: this.getLegacyMigrationStatus() };
+            case LEGACY_MIGRATION_MESSAGE_TYPES.RETRY:
+                return this.#handleRetryLegacyMigration();
             default:
                 return undefined;
         }
@@ -1980,24 +2592,83 @@ export class BackgroundRuntime {
         return settings;
     }
 
+    #isShadowMaintenanceFenced() {
+        return this.#shadowMigrationFence || this.shadowCoordinator?.isMaintenanceFenced?.() === true;
+    }
+
+    #makeShadowBusyError(message = 'Bookmark Smart Shadow cannot be enabled while legacy bookmark import maintenance is active; retry after migration completes.') {
+        const busy = makeCodedError('BOOKMARK_SHADOW_BUSY', message);
+        busy.retryable = true;
+        return busy;
+    }
+
     async #applyShadowSettingsPartial(partial = {}) {
         const current = this.shadowCoordinator.getSettings();
         const enabledRequested = partial.enabled;
         const otherPartial = { ...partial };
         delete otherPartial.enabled;
-        if (Object.keys(otherPartial).length > 0) {
-            // Apply non-enabled fields first; setSettings mutates _enabled too, so neither branch
-            // may be touched before setEnabled ordering below.
-            this.shadowCoordinator.setSettings(otherPartial);
+        const hasOtherPartial = Object.keys(otherPartial).length > 0;
+        // Validate non-enabled fields through the same merge rules before any fence transition or in-memory mutation.
+        if (hasOtherPartial) mergeBookmarkShadowSettings(otherPartial, current);
+
+        if (enabledRequested === undefined) {
+            if (hasOtherPartial) this.shadowCoordinator.setSettings(otherPartial);
+            return this.#persistShadowSettings();
         }
-        if (enabledRequested !== undefined) {
-            const nextEnabled = Boolean(enabledRequested);
-            // Boot skips coordinator.init() while disabled so no bookmark subscriptions exist. Any later
-            // enabling transition must establish those subscriptions before invoking setEnabled(true).
-            if (nextEnabled) await this.#ensureShadowInitialized();
+
+        const nextEnabled = Boolean(enabledRequested);
+        if (!nextEnabled) {
+            if (hasOtherPartial) this.shadowCoordinator.setSettings(otherPartial);
+            // Disabling during an error/paused migration releases the fence and keeps the checkpoint for a later enable.
+            await this.#handleShadowDisabledDuringMigration();
             if (nextEnabled !== Boolean(current.enabled)) {
                 await this.shadowCoordinator.setEnabled(nextEnabled);
             }
+            return this.#persistShadowSettings();
+        }
+
+        // Enabling is an admin transition that must fail fast with retryable BOOKMARK_SHADOW_BUSY while any legacy
+        // maintenance fence is active. Check before preparing/retrying migration or mutating any field so combined
+        // messages leave both coordinator settings and persisted settings untouched.
+        if (this.#isShadowMaintenanceFenced() || this.#legacyMigrationTask) {
+            throw this.#makeShadowBusyError();
+        }
+
+        // Enabling shadow on a profile that booted disabled must inspect legacy migration state first
+        // (bounded local reads only). If bookmark migration is needed, fence shadow and run it in the
+        // background before initializing the coordinator or scheduling any bookmark flush.
+        if (!this.#legacyMigrationChecked && !this.#legacyMigrationSettled) {
+            const needsMigration = await this.#prepareLegacyMigrationForEnabledShadow();
+            if (this.#isShadowMaintenanceFenced()) throw this.#makeShadowBusyError();
+            if (needsMigration) {
+                await this.#beginShadowMigrationFence();
+                // This transition owns the new fence: apply the requested fields together (including enabled) after
+                // the fence exists, without calling setEnabled so coordinator init/flush remain deferred until release.
+                this.shadowCoordinator.setSettings({ ...otherPartial, enabled: true });
+                if (!this.#legacyMigrationPrepared?.prepareError) {
+                    this.#resetLegacyMigrationProgress({
+                        phase: 'checking',
+                        totalFolders: 0,
+                        completedFolders: 0,
+                        currentFolderTitle: null,
+                        migratedSessions: 0,
+                        error: null
+                    });
+                    this.#startPreparedLegacyMigration();
+                }
+                return this.#persistShadowSettings();
+            }
+        } else if (this.#legacyMigrationNeedsRun && !this.#legacyMigrationSettled) {
+            // Unsettled migration maintenance always rejects enabling; never restart migration from a settings message.
+            throw this.#makeShadowBusyError();
+        }
+
+        // All gates passed. Apply non-enabled fields first (setSettings validates/merges), establish bookmark
+        // subscriptions when booted disabled, then invoke setEnabled(true) in the required order.
+        if (hasOtherPartial) this.shadowCoordinator.setSettings(otherPartial);
+        await this.#ensureShadowInitialized();
+        if (nextEnabled !== Boolean(current.enabled)) {
+            await this.shadowCoordinator.setEnabled(nextEnabled);
         }
         return this.#persistShadowSettings();
     }
@@ -2329,11 +3000,37 @@ export class BackgroundRuntime {
 
     /** Capture MRU recovery snapshots best-effort; recovery failures must not abort conflict resolution. */
     async #captureConflictDeletionSnapshots(snapshots) {
-        if (!Array.isArray(snapshots) || snapshots.length === 0) return;
+        if (!Array.isArray(snapshots) || snapshots.length === 0) return [];
         try {
-            await this.mru.captureLogicalDeletion?.(snapshots);
+            const captured = await this.mru.captureLogicalDeletion?.(snapshots);
+            return Array.isArray(captured) ? captured : [];
         } catch (error) {
             this.logger.warn('[InfiniTabs] Failed to capture MRU deletion snapshots before bookmark conflict resolution', error);
+            return [];
+        }
+    }
+
+    /** Removes recovery records captured by an attempted conflict resolution that the coordinator rejected as fenced. */
+    async #discardCapturedRecoveryRecords(records) {
+        if (!Array.isArray(records) || records.length === 0) return;
+        try {
+            if (typeof this.mru?.discardCapturedRecoveryEntries === 'function') {
+                await this.mru.discardCapturedRecoveryEntries(records);
+                return;
+            }
+        } catch (error) {
+            this.logger.warn('[InfiniTabs] Failed to discard rolled-back MRU deletion snapshots', error);
+        }
+        const recoveryStore = this.mru?.recoveryStore;
+        if (!recoveryStore || typeof recoveryStore.remove !== 'function') return;
+        for (const record of records) {
+            const recoveryId = record?.recoveryId;
+            if (typeof recoveryId !== 'string' || recoveryId.length === 0) continue;
+            try {
+                await recoveryStore.remove(recoveryId);
+            } catch (error) {
+                this.logger.warn('[InfiniTabs] Failed to remove rolled-back MRU deletion snapshot', error);
+            }
         }
     }
 
@@ -2367,43 +3064,81 @@ export class BackgroundRuntime {
 
     async #clearDeletedSessionBindings(sessionId) {
         if (typeof sessionId !== 'string' || sessionId.length === 0) return;
-        const updates = {};
-        const map = this.sessionService?.windowToSession;
         const clearedWindowIds = [];
-        if (map && typeof map === 'object') {
-            for (const [key, value] of Object.entries(map)) {
-                if (String(value) !== String(sessionId)) continue;
-                delete map[key];
-                const numeric = Number(key);
-                clearedWindowIds.push(Number.isSafeInteger(numeric) ? numeric : key);
+        // Runs on the same serialized SessionService state queue as live bindings and guarded legacy migration updates,
+        // so pruning a deleted session can never be overwritten by a stale migration draft (or erase concurrent edits).
+        const applyPrune = draft => {
+            const changedKeys = [];
+            const map = draft.windowToSession && typeof draft.windowToSession === 'object' ? draft.windowToSession : null;
+            if (map) {
+                let mapChanged = false;
+                for (const [key, value] of Object.entries(map)) {
+                    if (String(value) !== String(sessionId)) continue;
+                    delete map[key];
+                    mapChanged = true;
+                    const numeric = Number(key);
+                    clearedWindowIds.push(Number.isSafeInteger(numeric) ? numeric : key);
+                }
+                if (mapChanged) changedKeys.push('windowToSession');
             }
-            if (clearedWindowIds.length > 0) updates.windowToSession = { ...map };
-        }
-        if (this.sessionService) {
-            const history = this.#pruneDeletedSessionFromWorkspaceArray(sessionId, this.sessionService.workspaceHistory);
+            const history = this.#pruneDeletedSessionFromWorkspaceArray(sessionId, draft.workspaceHistory);
             if (history.changed) {
-                this.sessionService.workspaceHistory = history.value;
-                updates.workspaceHistory = clone(history.value);
+                draft.workspaceHistory = history.value;
+                changedKeys.push('workspaceHistory');
             }
-            const favorites = this.#pruneDeletedSessionFromWorkspaceArray(sessionId, this.sessionService.favoriteWorkspaces);
+            const favorites = this.#pruneDeletedSessionFromWorkspaceArray(sessionId, draft.favoriteWorkspaces);
             if (favorites.changed) {
-                this.sessionService.favoriteWorkspaces = favorites.value;
-                updates.favoriteWorkspaces = clone(favorites.value);
+                draft.favoriteWorkspaces = favorites.value;
+                changedKeys.push('favoriteWorkspaces');
             }
-            const lastKnown = this.#pruneDeletedSessionFromWorkspaceSnapshot(sessionId, this.sessionService.lastKnownWorkspace);
+            const lastKnown = this.#pruneDeletedSessionFromWorkspaceSnapshot(sessionId, draft.lastKnownWorkspace);
             if (lastKnown.changed) {
-                this.sessionService.lastKnownWorkspace = lastKnown.value;
-                updates.lastKnownWorkspace = clone(lastKnown.value);
+                draft.lastKnownWorkspace = lastKnown.value;
+                changedKeys.push('lastKnownWorkspace');
             }
-        }
-        if (Object.keys(updates).length > 0) {
+            return { changedKeys };
+        };
+        if (this.sessionService && typeof this.sessionService.mutatePersistedState === 'function') {
             try {
-                const persist = this.sessionService?.storage?.set
-                    ? this.sessionService.storage.set.bind(this.sessionService.storage)
-                    : this.chrome.storage?.local?.set?.bind(this.chrome.storage.local);
-                await persist?.(updates);
+                await this.sessionService.mutatePersistedState(draft => applyPrune(draft));
             } catch (error) {
                 this.logger.warn('[InfiniTabs] Failed to persist cleared deleted-session bindings/workspaces', error);
+            }
+        } else if (this.sessionService) {
+            // Fallback for injected SessionService doubles without the serialized state mutation API.
+            const updates = {};
+            const draft = {
+                windowToSession: { ...(this.sessionService.windowToSession ?? {}) },
+                workspaceHistory: this.sessionService.workspaceHistory,
+                favoriteWorkspaces: this.sessionService.favoriteWorkspaces,
+                lastKnownWorkspace: this.sessionService.lastKnownWorkspace
+            };
+            const result = applyPrune(draft);
+            if (result.changedKeys.includes('windowToSession')) {
+                this.sessionService.windowToSession = draft.windowToSession;
+                updates.windowToSession = { ...draft.windowToSession };
+            }
+            if (result.changedKeys.includes('workspaceHistory')) {
+                this.sessionService.workspaceHistory = draft.workspaceHistory;
+                updates.workspaceHistory = clone(draft.workspaceHistory);
+            }
+            if (result.changedKeys.includes('favoriteWorkspaces')) {
+                this.sessionService.favoriteWorkspaces = draft.favoriteWorkspaces;
+                updates.favoriteWorkspaces = clone(draft.favoriteWorkspaces);
+            }
+            if (result.changedKeys.includes('lastKnownWorkspace')) {
+                this.sessionService.lastKnownWorkspace = draft.lastKnownWorkspace;
+                updates.lastKnownWorkspace = clone(draft.lastKnownWorkspace);
+            }
+            if (Object.keys(updates).length > 0) {
+                try {
+                    const persist = this.sessionService?.storage?.set
+                        ? this.sessionService.storage.set.bind(this.sessionService.storage)
+                        : this.chrome.storage?.local?.set?.bind(this.chrome.storage.local);
+                    await persist?.(updates);
+                } catch (error) {
+                    this.logger.warn('[InfiniTabs] Failed to persist cleared deleted-session bindings/workspaces', error);
+                }
             }
         }
         try {
@@ -2427,8 +3162,13 @@ export class BackgroundRuntime {
         if (typeof message.choice !== 'string' || message.choice.length === 0) {
             throw makeCodedError('INVALID_ARGUMENT', 'choice must be a non-empty string');
         }
+        const conflictBusyMessage = 'Bookmark conflict resolution is temporarily unavailable while legacy bookmark import is pending; retry after migration completes or disable Smart Bookmark Shadow.';
+        // Fenced conflict resolution must fail before reading/capturing recovery snapshots; checking again around the
+        // async capture below also covers a fence that begins while capture is in flight.
+        if (this.#isShadowMaintenanceFenced()) throw this.#makeShadowBusyError(conflictBusyMessage);
         const deletingLogical = message.choice === 'delete-logical' && message.confirmed === true;
         let details = null;
+        let capturedRecoveryRecords = [];
         if (deletingLogical) {
             // Read conflict metadata and capture MRU snapshots/native tab effects before the coordinator
             // durably deletes logical nodes or the whole session. Unconfirmed delete-logical skips this
@@ -2436,12 +3176,22 @@ export class BackgroundRuntime {
             const conflict = await this.repository.store.read('shadowConflicts', message.conflictId);
             details = await this.#collectConflictResolutionDetails(conflict);
             if (conflict?.status !== 'resolved') {
-                await this.#captureConflictDeletionSnapshots(details.mruSnapshots);
+                if (this.#isShadowMaintenanceFenced()) throw this.#makeShadowBusyError(conflictBusyMessage);
+                capturedRecoveryRecords = await this.#captureConflictDeletionSnapshots(details.mruSnapshots);
             }
         }
-        const result = await this.shadowCoordinator.resolveConflict(message.conflictId, message.choice, {
-            confirmed: message.confirmed === true
-        });
+        let result;
+        try {
+            result = await this.shadowCoordinator.resolveConflict(message.conflictId, message.choice, {
+                confirmed: message.confirmed === true
+            });
+        } catch (error) {
+            if (error?.code === 'BOOKMARK_SHADOW_BUSY') {
+                // The coordinator rejected before any logical mutation; undo recovery rows persisted during a racing capture.
+                await this.#discardCapturedRecoveryRecords(capturedRecoveryRecords);
+            }
+            throw error;
+        }
         if (deletingLogical && result?.alreadyResolved !== true) {
             await this.#closeCapturedNativeTabs(details.nativeTabIds);
             if (details.deletedSessionId) await this.#clearDeletedSessionBindings(details.deletedSessionId);

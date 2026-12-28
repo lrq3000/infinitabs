@@ -46,6 +46,15 @@
         </div>
       </header>
 
+      <div id="legacy-import-status" class="legacy-import-status" role="status" aria-live="polite" hidden>
+        <div class="legacy-import-status-row">
+          <span id="legacy-import-status-text" class="legacy-import-status-text"></span>
+          <button type="button" id="legacy-import-status-retry" class="legacy-import-status-retry" hidden>Retry</button>
+        </div>
+        <div id="legacy-import-status-detail" class="legacy-import-status-detail" hidden></div>
+        <progress id="legacy-import-status-progress" class="legacy-import-status-progress" hidden></progress>
+      </div>
+
       <div id="tabs-container" class="tabs-list virtual-tabs-viewport">
         <div id="tabs-virtual-spacer" class="virtual-tabs-spacer">
           <div id="tabs-virtual-window" class="virtual-tabs-window"></div>

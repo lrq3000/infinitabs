@@ -23,6 +23,11 @@ const tabsContainer = document.getElementById('tabs-container');
 const tabsVirtualSpacer = document.getElementById('tabs-virtual-spacer');
 const tabsVirtualWindow = document.getElementById('tabs-virtual-window');
 const tabsEmptyState = document.getElementById('tabs-empty-state');
+const legacyImportStatusEl = document.getElementById('legacy-import-status');
+const legacyImportStatusTextEl = document.getElementById('legacy-import-status-text');
+const legacyImportStatusDetailEl = document.getElementById('legacy-import-status-detail');
+const legacyImportStatusProgressEl = document.getElementById('legacy-import-status-progress');
+const legacyImportStatusRetryEl = document.getElementById('legacy-import-status-retry');
 
 // Search Elements
 const searchInput = document.getElementById('search-input');
@@ -61,6 +66,8 @@ let serverMatches = [];
 let serverMatchIndex = -1;
 let lastServerSearchQuery = '';
 let lastServerSearchToken = null;
+let legacyImportStatusView = null;
+let legacyImportStatusToken = 0;
 const mruClient = new MruClient(chrome);
 const tabDisplay = new TabDisplaySettings({ chrome, onChange: mode => {
     document.body.dataset.tabDisplay = mode;
@@ -69,6 +76,7 @@ const tabDisplay = new TabDisplaySettings({ chrome, onChange: mode => {
 document.body.dataset.tabDisplay = tabDisplay.mode;
 window.addEventListener('pagehide', () => {
     tabDisplay.dispose();
+    legacyImportStatusView?.dispose?.();
     view?.dispose();
 });
 
@@ -170,6 +178,7 @@ async function init() {
     await buildSessionView();
 
     chrome.runtime.onMessage.addListener(onMessage);
+    await setupLegacyImportStatus();
 
     // Load Theme & Migrate Old Key
     const oldTheme = localStorage.getItem('lazyTabsTheme');
@@ -274,6 +283,57 @@ async function buildSessionView() {
 }
 
 // --- Logic ---
+
+async function setupLegacyImportStatus() {
+    if (!legacyImportStatusEl || !legacyImportStatusTextEl) return;
+    try {
+        const { LegacyImportStatusView } = await import('./legacy-import-status-view.js');
+        legacyImportStatusView = new LegacyImportStatusView({
+            root: legacyImportStatusEl,
+            text: legacyImportStatusTextEl,
+            detail: legacyImportStatusDetailEl,
+            progress: legacyImportStatusProgressEl,
+            retryButton: legacyImportStatusRetryEl,
+            onRetry: retryLegacyMigration
+        });
+    } catch (error) {
+        console.warn('[InfiniTabs] Legacy import status view unavailable:', error?.message ?? error);
+        return;
+    }
+    void refreshLegacyImportStatus();
+}
+
+async function refreshLegacyImportStatus() {
+    if (!legacyImportStatusView) return;
+    const token = ++legacyImportStatusToken;
+    const response = await sendSidebarMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' }).catch(() => null);
+    if (token !== legacyImportStatusToken) return;
+    const status = response?.status ?? response;
+    if (status && typeof status === 'object' && 'phase' in status) legacyImportStatusView.apply(status);
+}
+
+function onLegacyImportStatusChanged(status) {
+    if (!legacyImportStatusView || !status || typeof status !== 'object') return;
+    // Invalidate an older in-flight GET response so a stale snapshot cannot overwrite a newer broadcast.
+    legacyImportStatusToken += 1;
+    legacyImportStatusView.apply(status);
+}
+
+async function retryLegacyMigration() {
+    const response = await sendSidebarMessage({ type: 'RETRY_LEGACY_MIGRATION' }).catch(error => ({
+        ok: false,
+        error: error?.message ?? String(error)
+    }));
+    if (response?.status) {
+        onLegacyImportStatusChanged(response.status);
+    } else if (response?.error && legacyImportStatusView) {
+        legacyImportStatusView.apply({
+            ...(legacyImportStatusView.getStatus?.() ?? {}),
+            phase: 'error',
+            error: response.error
+        });
+    }
+}
 
 function setTheme(dark) {
     isDarkMode = dark;
@@ -629,6 +689,10 @@ function onCrashDismiss() {
 }
 
 function onMessage(message, sender, sendResponse) {
+    if (message?.type === 'LEGACY_MIGRATION_STATUS_CHANGED') {
+        onLegacyImportStatusChanged(message.status);
+        return;
+    }
     if (message?.type === 'MRU_UPDATED') {
         if (mruAvailable) syncMruFilter().then(() => { if (recentActive) recentView?.refresh(); });
         return;

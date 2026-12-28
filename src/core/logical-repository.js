@@ -2608,10 +2608,75 @@ export class LogicalRepository {
     }
 
     /**
-     * Public administrative import. Validates and rejects overlapping imports, then runs the entire admin operation under the repository exclusive mutation lock so no action commit can interleave with its direct store transactions.
+     * Deletes only the explicit pending-import session id (and its nodes, live links, shadow mappings and outbox rows).
+     * Background migration uses this after a failed/interrupted folder import so concurrent live window sessions created
+     * since the migration started are never touched. The session row is deleted first and derived caches reload afterward.
      */
-    async importBookmarkPlan(plan) {
-        validateBookmarkImportPlan(plan);
+    async cleanupPendingImportSession(sessionId, { bookmarkFolderId = null } = {}) {
+        assertNonEmptyString(sessionId, 'sessionId');
+        if (bookmarkFolderId !== null && bookmarkFolderId !== undefined) assertNonEmptyString(bookmarkFolderId, 'bookmarkFolderId');
+        return this.runExclusive(async () => {
+            const [nodes, liveLinks, sessionRow, allContainers, allOutbox] = await Promise.all([
+                this.#store.getAllByIndex('nodes', 'bySessionId', sessionId),
+                this.#store.getAllByIndex('liveLinks', 'bySessionId', sessionId),
+                this.#store.read('sessions', sessionId),
+                this.#store.readAll('shadowContainers'),
+                this.#store.readAll('exportOutbox')
+            ]);
+            const logicalIds = new Set([sessionId, ...(Array.isArray(nodes) ? nodes.map(node => node.logicalId) : [])]);
+            const containerKeys = [...new Set((Array.isArray(allContainers) ? allContainers : [])
+                .filter(container => container && logicalIds.has(String(container.containerId)))
+                .map(container => container.containerId))];
+            const linkKeys = new Set();
+            if (typeof this.#store.getByIndex === 'function') {
+                for (const logicalId of logicalIds) {
+                    let link = null;
+                    try { link = await this.#store.getByIndex('shadowLinks', 'byLogicalId', logicalId); } catch { link = null; }
+                    if (Array.isArray(link)) link = link[0] ?? null;
+                    if (link && link.bookmarkId !== undefined && link.bookmarkId !== null) linkKeys.add(link.bookmarkId);
+                }
+            } else {
+                const allLinks = await this.#store.readAll('shadowLinks');
+                for (const link of Array.isArray(allLinks) ? allLinks : []) {
+                    if (link && logicalIds.has(link.logicalId) && link.bookmarkId !== undefined && link.bookmarkId !== null) linkKeys.add(link.bookmarkId);
+                }
+            }
+            const outboxKeys = (Array.isArray(allOutbox) ? allOutbox : [])
+                .filter(row => row && logicalIds.has(row.logicalId))
+                .map(row => row.logicalId);
+            const hasAny = Boolean(sessionRow) || nodes.length > 0 || liveLinks.length > 0 || containerKeys.length > 0 || linkKeys.size > 0 || outboxKeys.length > 0;
+            if (!hasAny) return { deleted: false, sessionId, removedNodes: 0, removedLiveLinks: 0 };
+            try {
+                // Hide the session first, then remove all rows attributable only to this explicit pending session id.
+                await this.#store.runTransaction(['sessions'], 'readwrite', tx => {
+                    tx.delete('sessions', sessionId);
+                });
+                await this.#deleteKeysInBatches('nodes', nodes.map(node => node.logicalId));
+                await this.#deleteKeysInBatches('liveLinks', liveLinks.map(link => link.nativeTabId));
+                const linkList = [...linkKeys];
+                const maxMappings = Math.max(containerKeys.length, linkList.length);
+                for (let offset = 0; offset < maxMappings; offset += ADMIN_IMPORT_BATCH_SIZE) {
+                    const containerSlice = containerKeys.slice(offset, offset + ADMIN_IMPORT_BATCH_SIZE);
+                    const linkSlice = linkList.slice(offset, offset + ADMIN_IMPORT_BATCH_SIZE);
+                    await this.#store.runTransaction(['shadowLinks', 'shadowContainers'], 'readwrite', tx => {
+                        for (const bookmarkId of linkSlice) tx.delete('shadowLinks', bookmarkId);
+                        for (const containerId of containerSlice) tx.delete('shadowContainers', containerId);
+                    });
+                }
+                await this.#deleteKeysInBatches('exportOutbox', outboxKeys);
+            } finally {
+                await this.#loadStateFromStore();
+            }
+            return { deleted: true, sessionId, removedNodes: nodes.length, removedLiveLinks: liveLinks.length };
+        });
+    }
+
+    /**
+     * Public administrative import. Validates and rejects overlapping imports, then runs the entire admin operation under the repository exclusive mutation lock so no action commit can interleave with its direct store transactions.
+     * Trusted internal callers that just built and validated a plan (BookmarkImporter) may pass { validated: true } to avoid duplicate validation; direct callers remain validated by default.
+     */
+    async importBookmarkPlan(plan, { validated = false } = {}) {
+        if (!validated) validateBookmarkImportPlan(plan);
         if (this.#adminImportActive) throw new Error('Another importBookmarkPlan operation is already in progress');
         this.#adminImportActive = true;
         try {
@@ -2712,17 +2777,18 @@ export class LogicalRepository {
             });
             await this.#deleteKeysInBatches('nodes', replacedLogicalIds);
             await this.#deleteKeysInBatches('liveLinks', previousLiveLinks.map(link => link.nativeTabId));
-            const records = [
-                { store: 'sessions', value: sessionRecord },
-                ...importedGroups.map(value => ({ store: 'nodes', value })),
-                ...importedTabs.map(value => ({ store: 'nodes', value }))
-            ];
-            for (let offset = 0; offset < records.length; offset += ADMIN_IMPORT_BATCH_SIZE) {
-                const chunk = records.slice(offset, offset + ADMIN_IMPORT_BATCH_SIZE);
-                await this.#store.runTransaction(['sessions', 'nodes'], 'readwrite', tx => {
-                    for (const record of chunk) tx.put(record.store, record.value);
+            // Hidden partial import invariant: nodes are written in bounded batches first; the session row is committed
+            // in a final transaction so listSessions/getSession can never observe a half-imported session.
+            const nodeRecords = [...importedGroups, ...importedTabs];
+            for (let offset = 0; offset < nodeRecords.length; offset += ADMIN_IMPORT_BATCH_SIZE) {
+                const chunk = nodeRecords.slice(offset, offset + ADMIN_IMPORT_BATCH_SIZE);
+                await this.#store.runTransaction(['nodes'], 'readwrite', tx => {
+                    for (const record of chunk) tx.put('nodes', record);
                 });
             }
+            await this.#store.runTransaction(['sessions'], 'readwrite', tx => {
+                tx.put('sessions', sessionRecord);
+            });
         } catch (error) {
             // Direct batches may already have committed partial cleanup; reload caches/live maps from committed store before rejecting so no deleted optimistic records remain cached.
             await this.#loadStateFromStore();

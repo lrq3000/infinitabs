@@ -92,6 +92,88 @@ export class SessionService {
         this.protectedBridgeTabIds = new Set();
         this.restoringWorkspace = false;
         this.workspaceUpdateTimer = null;
+        // Serializes storage writes for windowToSession/workspace state with guarded legacy-migration storage updates.
+        this.storageWriteTail = Promise.resolve();
+    }
+
+    #enqueueStorageWrite(task) {
+        const run = this.storageWriteTail.then(task, task);
+        this.storageWriteTail = run.then(() => undefined, () => undefined);
+        return run;
+    }
+
+    /** Persisted keys owned by the serialized state queue; payload and memory commit stay limited to changed keys. */
+    static STATE_KEYS = new Set(['windowToSession', 'workspaceHistory', 'favoriteWorkspaces', 'lastKnownWorkspace', 'historySize']);
+
+    #stateDraft() {
+        return {
+            windowToSession: { ...this.windowToSession },
+            workspaceHistory: clone(this.workspaceHistory ?? []),
+            favoriteWorkspaces: clone(this.favoriteWorkspaces ?? []),
+            lastKnownWorkspace: clone(this.lastKnownWorkspace ?? null),
+            historySize: this.historySize
+        };
+    }
+
+    #buildStatePayload(draft, changedKeys) {
+        const payload = {};
+        if (changedKeys.has('windowToSession')) payload.windowToSession = { ...draft.windowToSession };
+        if (changedKeys.has('workspaceHistory')) {
+            payload.workspaceHistory = Array.isArray(draft.workspaceHistory) ? clone(draft.workspaceHistory) : [];
+        }
+        if (changedKeys.has('favoriteWorkspaces')) {
+            payload.favoriteWorkspaces = Array.isArray(draft.favoriteWorkspaces) ? clone(draft.favoriteWorkspaces) : [];
+        }
+        if (changedKeys.has('lastKnownWorkspace')) {
+            payload.lastKnownWorkspace = draft.lastKnownWorkspace === undefined ? null : clone(draft.lastKnownWorkspace);
+        }
+        if (changedKeys.has('historySize')) payload.historySize = draft.historySize;
+        return payload;
+    }
+
+    #commitStateDraftToMemory(draft, changedKeys) {
+        if (changedKeys.has('windowToSession')) this.windowToSession = { ...draft.windowToSession };
+        if (changedKeys.has('workspaceHistory')) {
+            this.workspaceHistory = Array.isArray(draft.workspaceHistory) ? clone(draft.workspaceHistory) : [];
+        }
+        if (changedKeys.has('favoriteWorkspaces')) {
+            this.favoriteWorkspaces = Array.isArray(draft.favoriteWorkspaces) ? clone(draft.favoriteWorkspaces) : [];
+        }
+        if (changedKeys.has('lastKnownWorkspace')) {
+            this.lastKnownWorkspace = draft.lastKnownWorkspace === undefined ? null : clone(draft.lastKnownWorkspace);
+        }
+        if (changedKeys.has('historySize')) this.historySize = draft.historySize;
+    }
+
+    /**
+     * Serializes a persisted-state mutation, draft snapshot, storage write and memory commit on the same queue used by
+     * window bindings, workspace tracking and legacy migration. No live mutation can run while the mutator awaits, so a
+     * stale draft can never overwrite a concurrent binding/workspace edit, and memory changes only after storage.set
+     * succeeds (a failed write leaves both memory and storage at the last committed state).
+     */
+    async mutatePersistedState(mutator) {
+        if (typeof mutator !== 'function') throw new TypeError('mutatePersistedState requires a mutator function');
+        return this.#enqueueStorageWrite(async () => {
+            const draft = this.#stateDraft();
+            const result = await mutator(draft);
+            const changed = new Set((Array.isArray(result?.changedKeys) ? result.changedKeys : [])
+                .filter(key => SessionService.STATE_KEYS.has(key)));
+            const payload = this.#buildStatePayload(draft, changed);
+            if (Object.keys(payload).length > 0) await this.storage.set(payload);
+            this.#commitStateDraftToMemory(draft, changed);
+            return result;
+        });
+    }
+
+    /**
+     * Applies a guarded storage mutation (used by background legacy migration) on the same serialized write queue as
+     * live window bindings and workspace edits. The mutator receives a clone of current in-memory state, mutates the
+     * draft, and returns { changedKeys } listing committed keys plus result metadata; storage and memory update only for
+     * those keys so concurrent bindings/workspace edits are never overwritten by stale migration snapshots.
+     */
+    async applyLegacyMigrationState(mutator) {
+        if (typeof mutator !== 'function') throw new TypeError('applyLegacyMigrationState requires a mutator function');
+        return this.mutatePersistedState(mutator);
     }
 
     /** Replaces the injected live sync adapter (for example after background wiring creates LiveTabSync). */
@@ -168,40 +250,60 @@ export class SessionService {
         const normalizedSessionId = this.#requireSessionId(sessionId);
         const existingSession = await this.#requireSession(normalizedSessionId);
         const key = String(numericWindowId);
-        const hadPreviousBinding = Object.prototype.hasOwnProperty.call(this.windowToSession, key);
-        const previousBinding = hadPreviousBinding ? this.windowToSession[key] : undefined;
         const previousLastBoundWindow = existingSession.lastBoundWindowId ?? null;
-        this.windowToSession[key] = normalizedSessionId;
-        let metaUpdated = false;
+        let bindingChange = null;
         try {
-            await this.#persistWindowToSession();
-            const receipt = await this.repository.updateSessionMeta(normalizedSessionId, { lastBoundWindowId: numericWindowId });
-            metaUpdated = true;
-            if (receipt && typeof receipt === 'object' && receipt.materialized) await receipt.materialized;
-            if (syncLive && !skipLiveSync) await this.#syncLiveWindow(numericWindowId, normalizedSessionId);
-            await this.#notifySessionBound(numericWindowId, normalizedSessionId);
-            if (scheduleShadow) this.bookmarkShadow?.scheduleFlush?.();
-            const boundSession = receipt && typeof receipt === 'object' && receipt.value !== undefined
-                ? receipt.value
-                : (await this.repository.getSession(normalizedSessionId)) ?? existingSession;
-            return boundSession;
-        } catch (error) {
-            // Keep binding persistence atomic: a failed storage write or metadata update must not leave the window pointing at the new session.
-            if (hadPreviousBinding) this.windowToSession[key] = previousBinding;
-            else delete this.windowToSession[key];
+            // Mutate and persist the binding on the serialized state queue; memory commits only after storage succeeds.
+            const bindingResult = await this.mutatePersistedState(draft => {
+                const hadPrevious = Object.prototype.hasOwnProperty.call(draft.windowToSession, key);
+                const previous = hadPrevious ? draft.windowToSession[key] : undefined;
+                draft.windowToSession[key] = normalizedSessionId;
+                return {
+                    changedKeys: ['windowToSession'],
+                    bindingChange: { hadPrevious, previous }
+                };
+            });
+            bindingChange = bindingResult?.bindingChange ?? null;
+            let metaUpdated = false;
             try {
-                await this.#persistWindowToSession();
-            } catch (restoreError) {
-                console.warn('[SessionService] Failed to restore windowToSession after bind failure', restoreError);
-            }
-            if (metaUpdated) {
-                try {
-                    const restoreReceipt = await this.repository.updateSessionMeta(normalizedSessionId, { lastBoundWindowId: previousLastBoundWindow });
-                    if (restoreReceipt && typeof restoreReceipt === 'object' && restoreReceipt.materialized) await restoreReceipt.materialized;
-                } catch (restoreError) {
-                    console.warn('[SessionService] Failed to restore lastBoundWindowId after bind failure', restoreError);
+                const receipt = await this.repository.updateSessionMeta(normalizedSessionId, { lastBoundWindowId: numericWindowId });
+                metaUpdated = true;
+                if (receipt && typeof receipt === 'object' && receipt.materialized) await receipt.materialized;
+                if (syncLive && !skipLiveSync) await this.#syncLiveWindow(numericWindowId, normalizedSessionId);
+                await this.#notifySessionBound(numericWindowId, normalizedSessionId);
+                if (scheduleShadow) this.bookmarkShadow?.scheduleFlush?.();
+                const boundSession = receipt && typeof receipt === 'object' && receipt.value !== undefined
+                    ? receipt.value
+                    : (await this.repository.getSession(normalizedSessionId)) ?? existingSession;
+                return boundSession;
+            } catch (error) {
+                // Restore the persisted binding only if it still holds this bind's value; a failed storage write never mutated memory.
+                if (bindingChange) {
+                    try {
+                        await this.mutatePersistedState(draft => {
+                            if (!Object.prototype.hasOwnProperty.call(draft.windowToSession, key)
+                                || draft.windowToSession[key] !== normalizedSessionId) {
+                                return { changedKeys: [] };
+                            }
+                            if (bindingChange.hadPrevious) draft.windowToSession[key] = bindingChange.previous;
+                            else delete draft.windowToSession[key];
+                            return { changedKeys: ['windowToSession'] };
+                        });
+                    } catch (restoreError) {
+                        console.warn('[SessionService] Failed to restore windowToSession after bind failure', restoreError);
+                    }
                 }
+                if (metaUpdated) {
+                    try {
+                        const restoreReceipt = await this.repository.updateSessionMeta(normalizedSessionId, { lastBoundWindowId: previousLastBoundWindow });
+                        if (restoreReceipt && typeof restoreReceipt === 'object' && restoreReceipt.materialized) await restoreReceipt.materialized;
+                    } catch (restoreError) {
+                        console.warn('[SessionService] Failed to restore lastBoundWindowId after bind failure', restoreError);
+                    }
+                }
+                throw error;
             }
+        } catch (error) {
             throw error;
         }
     }
@@ -413,23 +515,34 @@ export class SessionService {
     async handleNativeWindowClosed(windowId) {
         const key = String(Number(windowId));
         const fallbackKey = String(windowId);
-        let changed = false;
-        if (Object.prototype.hasOwnProperty.call(this.windowToSession, key) && Number.isFinite(Number(windowId))) {
-            delete this.windowToSession[key];
-            changed = true;
-        }
-        if (Object.prototype.hasOwnProperty.call(this.windowToSession, fallbackKey)) {
-            delete this.windowToSession[fallbackKey];
-            changed = true;
-        }
-        if (changed) await this.#persistWindowToSession();
+        await this.mutatePersistedState(draft => {
+            let changed = false;
+            if (Object.prototype.hasOwnProperty.call(draft.windowToSession, key) && Number.isFinite(Number(windowId))) {
+                delete draft.windowToSession[key];
+                changed = true;
+            }
+            if (Object.prototype.hasOwnProperty.call(draft.windowToSession, fallbackKey)) {
+                delete draft.windowToSession[fallbackKey];
+                changed = true;
+            }
+            return { changedKeys: changed ? ['windowToSession'] : [] };
+        });
         this.scheduleWorkspaceUpdate();
     }
 
     /** Builds a bounded workspace snapshot from currently bound numeric windows, or null when no session is bound. */
     getCurrentWorkspaceSnapshot() {
+        return this.#buildWorkspaceSnapshot(this.windowToSession);
+    }
+
+    /**
+     * Pure snapshot builder over a supplied window map. Public callers read committed memory, while serialized mutators
+     * pass draft.windowToSession so a queued binding/workspace edit is reflected without a stale out-of-queue snapshot.
+     */
+    #buildWorkspaceSnapshot(windowToSession) {
         const sessions = [];
-        for (const [key, sessionId] of Object.entries(this.windowToSession)) {
+        const bindings = windowToSession && typeof windowToSession === 'object' ? windowToSession : {};
+        for (const [key, sessionId] of Object.entries(bindings)) {
             if (!sessionId) continue;
             const windowId = Number(key);
             if (!Number.isSafeInteger(windowId)) continue;
@@ -495,12 +608,16 @@ export class SessionService {
     async saveFavoriteWorkspace(name) {
         const trimmed = typeof name === 'string' ? name.trim() : '';
         if (trimmed.length === 0) throw makeCodedError('INVALID_WORKSPACE_NAME', 'Workspace name must not be empty');
-        const snapshot = this.getCurrentWorkspaceSnapshot();
-        if (!snapshot) throw makeCodedError('EMPTY_WORKSPACE', 'Current workspace is empty');
-        const favorite = { ...snapshot, name: trimmed, id: this.createUuid() };
-        this.favoriteWorkspaces.unshift(favorite);
-        await this.#persistState();
-        return favorite;
+        const result = await this.mutatePersistedState(draft => {
+            // Build from the serialized draft, never from pre-queue memory, so a paused binding committed ahead of this task is captured.
+            const snapshot = this.#buildWorkspaceSnapshot(draft.windowToSession);
+            if (!snapshot) throw makeCodedError('EMPTY_WORKSPACE', 'Current workspace is empty');
+            const favorite = { ...snapshot, name: trimmed, id: this.createUuid() };
+            const favorites = Array.isArray(draft.favoriteWorkspaces) ? draft.favoriteWorkspaces : [];
+            draft.favoriteWorkspaces = [clone(favorite), ...favorites];
+            return { changedKeys: ['favoriteWorkspaces'], favorite };
+        });
+        return result?.favorite;
     }
 
     /**
@@ -644,8 +761,6 @@ export class SessionService {
                             closedWindowIds.push(win.id);
                         }
                     }
-                    // Drop stale bindings for old windows that were actually closed so snapshots never include destroyed windows.
-                    for (const closedWindowId of closedWindowIds) delete this.windowToSession[String(closedWindowId)];
                     // Defensive post-close reconciliation: delayed or undelivered tabs.onRemoved events must not leave liveLinks rows
                     // pointing into destroyed windows after a successful restore. Only confirmed-closed old windows and confirmed-absent
                     // native tabs are cleaned; expectedLogicalId keeps a racing onRemoved handler or recycled native id safe.
@@ -664,9 +779,25 @@ export class SessionService {
                     windowCount: restoredSessions.length,
                     sessionCount: restoredSessions.length
                 };
-                this.lastKnownWorkspace = { ...restoredSnapshot, isTrivial: false };
-                this.#appendWorkspaceHistory(this.lastKnownWorkspace);
-                await this.#persistState();
+                await this.mutatePersistedState(draft => {
+                    const changedKeys = [];
+                    if (closedWindowIds.length > 0) {
+                        let mapChanged = false;
+                        for (const closedWindowId of closedWindowIds) {
+                            const key = String(closedWindowId);
+                            if (Object.prototype.hasOwnProperty.call(draft.windowToSession, key)) {
+                                delete draft.windowToSession[key];
+                                mapChanged = true;
+                            }
+                        }
+                        if (mapChanged) changedKeys.push('windowToSession');
+                    }
+                    const lastKnown = { ...clone(restoredSnapshot), isTrivial: false };
+                    draft.lastKnownWorkspace = lastKnown;
+                    draft.workspaceHistory = this.#appendWorkspaceHistoryEntry(draft.workspaceHistory, lastKnown, draft.historySize);
+                    changedKeys.push('workspaceHistory', 'lastKnownWorkspace');
+                    return { changedKeys };
+                });
                 this.scheduleWorkspaceUpdate();
                 return {
                     restored: replacements.map(replacement => ({
@@ -691,20 +822,23 @@ export class SessionService {
                 } catch {
                     survivingIds = new Set(existingIds);
                 }
-                const rollbackMap = { ...previousWindowToSession };
+                // Rollback edits only bindings this restore owns (closed originals and replacement windows). Concurrent
+                // binds on unrelated windows committed during the restore must survive instead of being replaced by a
+                // whole-map snapshot captured before the restore began. A null value means "delete this owned key".
+                const rollbackOwnedBindings = new Map();
                 const closedWindowIdSet = new Set(closedWindowIds);
                 const keptReplacementIds = new Set();
                 const removedReplacementIds = new Set();
-                // Closed old windows must not reappear in the rollback binding map or storage.
-                for (const closedWindowId of closedWindowIds) delete rollbackMap[String(closedWindowId)];
+                for (const closedWindowId of closedWindowIds) rollbackOwnedBindings.set(String(closedWindowId), null);
                 for (const replacement of replacements) {
+                    const replacementKey = String(replacement.windowId);
                     const originalSurvives = replacement.originalWindowId === null
                         ? true
                         : (!closedWindowIdSet.has(replacement.originalWindowId) && survivingIds.has(replacement.originalWindowId));
                     if (!originalSurvives) {
                         // The original closed, so this replacement remains the live binding for its session
                         // unless the authoritative rollback snapshot below proves it also disappeared externally.
-                        rollbackMap[String(replacement.windowId)] = replacement.sessionId;
+                        rollbackOwnedBindings.set(replacementKey, replacement.sessionId);
                         keptReplacementIds.add(replacement.windowId);
                         continue;
                     }
@@ -715,9 +849,9 @@ export class SessionService {
                         console.warn(`[SessionService] Failed to roll back replacement window ${replacement.windowId}`, rollbackError);
                     }
                     if (replacement.previousBinding !== null && replacement.previousBinding !== undefined) {
-                        rollbackMap[String(replacement.windowId)] = replacement.previousBinding;
+                        rollbackOwnedBindings.set(replacementKey, replacement.previousBinding);
                     } else {
-                        delete rollbackMap[String(replacement.windowId)];
+                        rollbackOwnedBindings.set(replacementKey, null);
                     }
                 }
                 // With an authoritative open-window snapshot, drop kept replacements that also disappeared externally
@@ -726,16 +860,44 @@ export class SessionService {
                 if (survivingIdsAreAuthoritative) {
                     for (const keptWindowId of keptReplacementIds) {
                         if (!survivingIds.has(keptWindowId)) {
-                            delete rollbackMap[String(keptWindowId)];
+                            rollbackOwnedBindings.set(String(keptWindowId), null);
                         }
                     }
                 }
-                this.windowToSession = rollbackMap;
+                const applyOwnedBindings = baseMap => {
+                    const next = { ...(baseMap ?? {}) };
+                    for (const [key, value] of rollbackOwnedBindings) {
+                        if (value === null) delete next[key];
+                        else next[key] = value;
+                    }
+                    return next;
+                };
+                let rollbackMap = null;
                 try {
-                    await this.#persistState();
+                    const rollbackResult = await this.mutatePersistedState(draft => {
+                        const currentMap = draft.windowToSession && typeof draft.windowToSession === 'object' ? draft.windowToSession : {};
+                        const nextMap = { ...currentMap };
+                        let changed = false;
+                        for (const [key, value] of rollbackOwnedBindings) {
+                            if (value === null) {
+                                if (Object.prototype.hasOwnProperty.call(nextMap, key)) {
+                                    delete nextMap[key];
+                                    changed = true;
+                                }
+                            } else if (nextMap[key] !== value) {
+                                nextMap[key] = value;
+                                changed = true;
+                            }
+                        }
+                        if (changed) draft.windowToSession = nextMap;
+                        // Return the final committed draft map (including concurrent unrelated binds) for metadata derivation.
+                        return { changedKeys: changed ? ['windowToSession'] : [], windowToSession: { ...draft.windowToSession } };
+                    });
+                    rollbackMap = rollbackResult?.windowToSession ?? null;
                 } catch (persistError) {
                     console.error('[SessionService] Failed to persist rollback state after workspace restore failure', persistError);
                 }
+                if (!rollbackMap) rollbackMap = applyOwnedBindings(this.windowToSession);
                 // Derive every session's live bound window from the finalized rollbackMap, keeping only windows that still
                 // exist (a surviving original window or a kept replacement whose original was already closed) in O(W + R) time.
                 // When getAll() succeeded, a kept replacement counts as surviving only if its id is in that authoritative
@@ -805,22 +967,27 @@ export class SessionService {
 
     /** Tracks the current non-trivial workspace into bounded history and lastKnownWorkspace without keeping N logical arrays. */
     async trackCurrentWorkspace() {
-        const snapshot = this.getCurrentWorkspaceSnapshot();
-        if (!snapshot) return null;
-        const trivial = await this.isWorkspaceTrivial(snapshot);
-        if (trivial) return null;
-        const tracked = { ...snapshot, isTrivial: false };
-        const history = Array.isArray(this.workspaceHistory) ? this.workspaceHistory : [];
-        const last = history.length > 0 ? history[history.length - 1] : null;
-        if (last && sameSessionStructure(last, tracked)) {
-            history[history.length - 1] = { ...last, ...tracked, id: last.id ?? tracked.id };
-            this.workspaceHistory = history;
-        } else {
-            this.#appendWorkspaceHistory(tracked);
-        }
-        this.lastKnownWorkspace = clone(tracked);
-        await this.#persistState();
-        return tracked;
+        const result = await this.mutatePersistedState(async draft => {
+            // Snapshot and triviality reads run inside the serialized queue so a paused binding/legacy CAS committed ahead
+            // of this task is reflected and cannot be overwritten by a stale pre-queue workspace snapshot.
+            const snapshot = this.#buildWorkspaceSnapshot(draft.windowToSession);
+            if (!snapshot) return { changedKeys: [], tracked: null };
+            const trivial = await this.isWorkspaceTrivial(snapshot);
+            if (trivial) return { changedKeys: [], tracked: null };
+            const tracked = { ...snapshot, isTrivial: false };
+            const history = Array.isArray(draft.workspaceHistory) ? draft.workspaceHistory : [];
+            const last = history.length > 0 ? history[history.length - 1] : null;
+            if (last && sameSessionStructure(last, tracked)) {
+                const nextHistory = [...history];
+                nextHistory[nextHistory.length - 1] = { ...last, ...clone(tracked), id: last.id ?? tracked.id };
+                draft.workspaceHistory = nextHistory;
+            } else {
+                draft.workspaceHistory = this.#appendWorkspaceHistoryEntry(history, tracked, draft.historySize);
+            }
+            draft.lastKnownWorkspace = clone(tracked);
+            return { changedKeys: ['workspaceHistory', 'lastKnownWorkspace'], tracked };
+        });
+        return result?.tracked ?? null;
     }
 
     /** Returns a deep-copied view of the service's persisted state for tests and diagnostics. */
@@ -1197,10 +1364,12 @@ export class SessionService {
 
     async #restoreBindingAfterFailedSwitch(windowId, previousBindingSnapshot, targetSessionId, previousTargetLastBoundWindow) {
         const key = String(windowId);
-        if (previousBindingSnapshot.has) this.windowToSession[key] = previousBindingSnapshot.value;
-        else delete this.windowToSession[key];
         try {
-            await this.#persistWindowToSession();
+            await this.mutatePersistedState(draft => {
+                if (previousBindingSnapshot.has) draft.windowToSession[key] = previousBindingSnapshot.value;
+                else delete draft.windowToSession[key];
+                return { changedKeys: ['windowToSession'] };
+            });
         } catch (error) {
             console.error('[SessionService] Failed to persist restored window binding after switch failure', error);
         }
@@ -1214,14 +1383,17 @@ export class SessionService {
 
     async #ensureBindingRestoredIfDiverged(windowId, previousBindingSnapshot) {
         const key = String(windowId);
-        const hasCurrent = Object.prototype.hasOwnProperty.call(this.windowToSession, key);
-        const currentValue = hasCurrent ? this.windowToSession[key] : undefined;
-        const same = hasCurrent === previousBindingSnapshot.has && (!hasCurrent || currentValue === previousBindingSnapshot.value);
-        if (same) return;
-        if (previousBindingSnapshot.has) this.windowToSession[key] = previousBindingSnapshot.value;
-        else delete this.windowToSession[key];
         try {
-            await this.#persistWindowToSession();
+            // Compare inside the serialized queue so a newer concurrent binding committed while a failed switch was unwinding is never reverted.
+            await this.mutatePersistedState(draft => {
+                const hasCurrent = Object.prototype.hasOwnProperty.call(draft.windowToSession, key);
+                const currentValue = hasCurrent ? draft.windowToSession[key] : undefined;
+                const same = hasCurrent === previousBindingSnapshot.has && (!hasCurrent || currentValue === previousBindingSnapshot.value);
+                if (same) return { changedKeys: [] };
+                if (previousBindingSnapshot.has) draft.windowToSession[key] = previousBindingSnapshot.value;
+                else delete draft.windowToSession[key];
+                return { changedKeys: ['windowToSession'] };
+            });
         } catch (error) {
             console.error('[SessionService] Failed to persist restored window binding after switch failure', error);
         }
@@ -1252,24 +1424,12 @@ export class SessionService {
         return { getAll, create, remove, update, focus: focus ?? undefined };
     }
 
-    async #persistWindowToSession() {
-        await this.storage.set({ windowToSession: { ...this.windowToSession } });
-    }
-
-    async #persistState() {
-        await this.storage.set({
-            windowToSession: { ...this.windowToSession },
-            workspaceHistory: clone(this.workspaceHistory ?? []),
-            favoriteWorkspaces: clone(this.favoriteWorkspaces ?? []),
-            lastKnownWorkspace: clone(this.lastKnownWorkspace ?? null),
-            historySize: this.historySize
-        });
-    }
-
-    #appendWorkspaceHistory(entry) {
-        const history = Array.isArray(this.workspaceHistory) ? [...this.workspaceHistory] : [];
-        history.push(clone(entry));
-        this.workspaceHistory = history.length > this.historySize ? history.slice(-this.historySize) : history;
+    /** Pure bounded history append used inside serialized state mutators (never touches instance state before storage commits). */
+    #appendWorkspaceHistoryEntry(history, entry, historySize) {
+        const limit = normalizeHistorySize(historySize);
+        const next = Array.isArray(history) ? [...history] : [];
+        next.push(clone(entry));
+        return next.length > limit ? next.slice(-limit) : next;
     }
 
     async #notifySessionBound(windowId, sessionId) {

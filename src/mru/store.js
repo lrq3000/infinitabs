@@ -17,12 +17,16 @@ class StorageQueue {
 }
 
 export class RecencyStore extends StorageQueue {
-    constructor({ storage, clock = Date.now, resolveBookmarkIdsToLogicalIds = null, resolveLogicalIdsForBookmarkIds = null, logger = console }) {
+    constructor({ storage, clock = Date.now, resolveBookmarkIdsToLogicalIds = null, resolveLogicalIdsForBookmarkIds = null, logger = console, deferUnmappedLegacyVisits = false }) {
         super(storage);
         this.clock = clock;
         this.logger = logger;
         // Accept both names used across the Wave 3 handoff and wiring contract; either resolver receives raw bookmark IDs (numbers or strings) and returns a Map/object of logicalId values.
         this.resolveBookmarkIdsToLogicalIds = resolveBookmarkIdsToLogicalIds || resolveLogicalIdsForBookmarkIds || null;
+        // Production hydrates while legacy bookmark migration may still be writing shadowLinks in the background; deferring keeps those legacy keys until migration settles instead of dropping them permanently.
+        this.deferUnmappedLegacyVisits = Boolean(deferUnmappedLegacyVisits);
+        this.pendingLegacyVisits = new Map();
+        this.lastLegacyTransientFailures = 0;
         this.visits = new Map();
         this.sequence = 0;
         this.migration = { migrated: 0, merged: 0, dropped: 0 };
@@ -83,13 +87,16 @@ export class RecencyStore extends StorageQueue {
     /**
      * One-time conversion from legacy mru.v1.visit.<bookmarkId> records to mru.v1.visit.<logicalId>.
      * New keys are written before their corresponding legacy keys are removed so a crash between both steps
-     * is retried and merged on the next hydration instead of losing either form. Unmapped legacy rows are
-     * dropped with a count log to keep storage bounded once the old bookmark identity is gone.
+     * is retried and merged on the next hydration instead of losing either form. With deferUnmappedLegacyVisits
+     * production retains unresolved legacy rows in pendingLegacyVisits until background bookmark migration has written
+     * shadowLinks (then resolvePendingLegacyVisits resolves them and finalizePendingLegacyVisits drops leftovers). The
+     * default keeps the original drop-with-warning behavior for standalone stores and completed profiles.
      */
-    async migrateLegacyVisits(legacyEntries, visits) {
+    async migrateLegacyVisits(legacyEntries, visits, { retainUnmapped = this.deferUnmappedLegacyVisits, pendingStore = this.pendingLegacyVisits } = {}) {
         const mappedByLogicalId = new Map();
         const oldKeysByLogicalId = new Map();
         const unmappedKeys = [];
+        this.lastLegacyTransientFailures = 0;
         for (let offset = 0; offset < legacyEntries.length; offset += LEGACY_MIGRATION_BATCH_SIZE) {
             const batch = legacyEntries.slice(offset, offset + LEGACY_MIGRATION_BATCH_SIZE);
             let resolved;
@@ -98,13 +105,22 @@ export class RecencyStore extends StorageQueue {
             } catch (error) {
                 // A transient repository failure must not destroy legacy evidence; keep those keys untouched for the next start.
                 this.logger?.warn?.('InfiniTabs MRU: legacy visit migration deferred:', error?.message || error);
+                this.lastLegacyTransientFailures += batch.length;
+                if (retainUnmapped) {
+                    for (const entry of batch) pendingStore?.set(entry.key, entry);
+                }
                 continue;
             }
             for (const entry of batch) {
                 const logicalId = this.#lookupResolved(resolved, entry.bookmarkId);
                 if (!logicalId) {
-                    unmappedKeys.push(entry.key);
-                    this.migration.dropped += 1;
+                    if (retainUnmapped) {
+                        // Keep unresolved legacy visits in memory and storage until background migration creates or settles shadowLinks.
+                        pendingStore?.set(entry.key, entry);
+                    } else {
+                        unmappedKeys.push(entry.key);
+                        this.migration.dropped += 1;
+                    }
                     continue;
                 }
                 if (!oldKeysByLogicalId.has(logicalId)) oldKeysByLogicalId.set(logicalId, []);
@@ -146,6 +162,7 @@ export class RecencyStore extends StorageQueue {
                 }
                 visits.set(logicalId, chosen);
                 removals.push(...(oldKeysByLogicalId.get(logicalId) || []));
+                for (const oldKey of oldKeysByLogicalId.get(logicalId) || []) pendingStore?.delete(oldKey);
                 this.migration.migrated += 1;
             }
             await this.enqueue(async () => {
@@ -153,6 +170,50 @@ export class RecencyStore extends StorageQueue {
                 if (removals.length) await this.storage.remove(removals);
             });
         }
+    }
+
+    /**
+     * Re-resolves retained legacy visit keys once background migration has written shadowLinks. Resolved entries merge
+     * into visits (ordered by their original recency sequence); still-unmapped entries remain pending for finalization.
+     */
+    async resolvePendingLegacyVisits() {
+        await this.ready();
+        if (this.pendingLegacyVisits.size === 0) return { resolved: 0, pending: 0, transientFailures: 0 };
+        const entries = [...this.pendingLegacyVisits.values()];
+        this.pendingLegacyVisits.clear();
+        const migratedBefore = this.migration.migrated;
+        await this.migrateLegacyVisits(entries, this.visits, { retainUnmapped: true, pendingStore: this.pendingLegacyVisits });
+        if (this.migration.migrated > migratedBefore) {
+            const sorted = [...this.visits.values()].sort((left, right) => left.sequence - right.sequence);
+            this.visits.clear();
+            for (const record of sorted) this.visits.set(record.logicalId, record);
+            this.sequence = Math.max(this.sequence, ...sorted.map(record => record.sequence ?? 0));
+        }
+        return {
+            resolved: this.migration.migrated - migratedBefore,
+            pending: this.pendingLegacyVisits.size,
+            transientFailures: this.lastLegacyTransientFailures
+        };
+    }
+
+    /**
+     * Settles retained legacy visits once migration is complete (or known unnecessary). dropUnmapped=true removes
+     * legacy keys that still have no shadowLinks mapping, matching completed/fresh profile storage bounds without any
+     * chrome.bookmarks calls.
+     */
+    async finalizePendingLegacyVisits({ dropUnmapped = true } = {}) {
+        await this.ready();
+        if (!dropUnmapped || this.pendingLegacyVisits.size === 0) {
+            return { dropped: 0, pending: this.pendingLegacyVisits.size };
+        }
+        const keys = [...this.pendingLegacyVisits.keys()];
+        this.pendingLegacyVisits.clear();
+        for (let offset = 0; offset < keys.length; offset += LEGACY_MIGRATION_BATCH_SIZE) {
+            await this.enqueue(() => this.storage.remove(keys.slice(offset, offset + LEGACY_MIGRATION_BATCH_SIZE)));
+        }
+        this.migration.dropped += keys.length;
+        this.logger?.warn?.(`InfiniTabs MRU: dropped ${keys.length} legacy bookmark-keyed visit(s) with no shadowLinks mapping`);
+        return { dropped: keys.length, pending: 0 };
     }
 
     ready() { return this.loading; }

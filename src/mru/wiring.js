@@ -69,6 +69,7 @@ export function createMruChromeAdapter({
     recoveryStore = null,
     resolveBookmarkIdsToLogicalIds = null,
     resolveLogicalIdsForBookmarkIds = null,
+    deferUnmappedLegacyVisits = false,
     ...optionalCallbacks
 } = {}) {
     if (!chrome) throw new TypeError('createMruChromeAdapter requires chrome');
@@ -79,7 +80,8 @@ export function createMruChromeAdapter({
         storage: localStore,
         clock,
         resolveBookmarkIdsToLogicalIds: resolver,
-        logger
+        logger,
+        deferUnmappedLegacyVisits
     });
     const recovery = recoveryStore || new RecoveryStore({ storage: localStore, clock });
     return new MruChromeAdapter({

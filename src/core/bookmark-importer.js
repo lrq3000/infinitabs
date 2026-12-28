@@ -30,6 +30,14 @@ function validateBookmarkNodeId(node, label) {
     if (typeof node.id !== 'string' || node.id.length === 0) throw new TypeError(`${label} requires a non-empty string bookmark id`);
 }
 
+function normalizeSessionFolderSubtreeNode(subtree) {
+    if (Array.isArray(subtree)) {
+        if (subtree.length !== 1) throw new RangeError('Expected exactly one bookmark session folder node');
+        return subtree[0];
+    }
+    return subtree;
+}
+
 function normalizeGroupTitle(parser, folderTitle) {
     let parsed;
     try {
@@ -286,8 +294,8 @@ export function validateBookmarkImportPlan(plan) {
  * @param {{ now?: number }} options
  * @returns {{ links: object[], containers: object[] }}
  */
-export function collectSessionLinksForShadowContainers(plan, { now = 0 } = {}) {
-    validateBookmarkImportPlan(plan);
+export function collectSessionLinksForShadowContainers(plan, { now = 0, validated = false } = {}) {
+    if (!validated) validateBookmarkImportPlan(plan);
     if (typeof now !== 'number' || !Number.isFinite(now)) throw new TypeError('now must be a finite number');
     const links = plan.links.map(link => ({
         bookmarkId: link.bookmarkId,
@@ -343,11 +351,177 @@ export class BookmarkImporter {
                 if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
                 throw new Error('BookmarkImporter requires an injected createUuid function when crypto.randomUUID is unavailable');
             };
+        // Serializes complete admin import/restore operations (including mapping replacement) on this importer so an
+        // explicit restore cannot interleave with a background migration folder import.
+        this._adminTail = Promise.resolve();
+        // Local mapping-write counter combined with the shadow store's committed-transaction revision (when exposed)
+        // so shared shadow indexes can be invalidated by any importer or direct admin mapping writer.
+        this._mappingRevision = 0;
     }
 
+    _runAdminExclusive(task) {
+        const run = this._adminTail.then(task, task);
+        this._adminTail = run.then(() => undefined, () => undefined);
+        return run;
+    }
+
+    _markShadowMappingsChanged(writeTracker = null) {
+        this._mappingRevision += 1;
+        if (writeTracker) writeTracker.mappingMarks += 1;
+    }
+
+    /** Current token identifying the committed shadow mapping state observed through this importer and its store. */
+    getShadowMappingRevision() {
+        const storeRevision = Number.isFinite(this._shadowStore?.shadowMappingRevision)
+            ? this._shadowStore.shadowMappingRevision
+            : 0;
+        return `${this._mappingRevision}:${storeRevision}`;
+    }
+
+    _parseShadowMappingRevision(token) {
+        const [mappingPart, storePart] = String(token ?? '').split(':');
+        const mappingRevision = Number(mappingPart);
+        const storeRevision = Number(storePart);
+        return {
+            mappingRevision: Number.isFinite(mappingRevision) ? mappingRevision : this._mappingRevision,
+            storeRevision: Number.isFinite(storeRevision) ? storeRevision : 0
+        };
+    }
+
+    /**
+     * Aligns a shared index token only when this operation's own expected counter increments account for every
+     * committed mapping change since the index was loaded. If an external admin/raw writer advanced the store
+     * revision in flight, the token stays at its stale baseline so the next ensureShadowIndex reloads all mappings
+     * instead of trusting an incrementally updated index that never observed the external row.
+     */
+    _reconcileShadowIndexRevision(index, baselineRevision, writeTracker) {
+        if (!index || !baselineRevision) return;
+        const current = this._parseShadowMappingRevision(this.getShadowMappingRevision());
+        const storeRevisionExposed = Number.isFinite(this._shadowStore?.shadowMappingRevision);
+        const expectedMappingRevision = baselineRevision.mappingRevision + writeTracker.mappingMarks;
+        const expectedStoreRevision = baselineRevision.storeRevision
+            + (storeRevisionExposed ? writeTracker.storeTransactions : 0);
+        if (current.mappingRevision === expectedMappingRevision && current.storeRevision === expectedStoreRevision) {
+            index.mappingRevision = this.getShadowMappingRevision();
+        }
+    }
+
+    /**
+     * Reads only the direct children of a bookmark root. Session folder subtrees are read individually once per
+     * imported folder by importInitialFromBookmarks/readSessionFolderSubtree, avoiding repeated whole-root scans.
+     */
     async _readRootChildren(rootBookmarkId) {
-        const subtree = await this._gateway.getSubTree(rootBookmarkId);
-        return Array.isArray(subtree?.children) ? subtree.children : [];
+        const children = await this._gateway.getChildren(rootBookmarkId);
+        return Array.isArray(children) ? children : [];
+    }
+
+    /**
+     * Reads one saved session folder subtree once through the gateway. Legacy migration pre-fetches each folder through
+     * this method and passes the snapshot back for planning, keeping BookmarkImporter as the only bookmark reader.
+     */
+    async readSessionFolderSubtree(bookmarkFolderId) {
+        if (typeof bookmarkFolderId !== 'string' || bookmarkFolderId.length === 0) {
+            throw new TypeError('readSessionFolderSubtree requires a bookmarkFolderId');
+        }
+        const subtree = await this._gateway.getSubTree(bookmarkFolderId);
+        if (Array.isArray(subtree)) {
+            if (subtree.length !== 1) throw new RangeError('readSessionFolderSubtree expected exactly one bookmark folder node');
+            return subtree[0];
+        }
+        return subtree;
+    }
+
+    /** Creates a reusable shadow index so batched imports read shadowContainers/shadowLinks once and update it incrementally. */
+    createShadowIndex() {
+        return {
+            loaded: false,
+            containersByBookmark: new Map(),
+            containersByContainerId: new Map(),
+            linksByBookmark: new Map()
+        };
+    }
+
+    /**
+     * Loads shadowContainers and shadowLinks into a shared index once per migration/import batch, and reloads it when
+     * the mapping revision token changes (for example after an explicit restore or another admin writer commits).
+     */
+    async ensureShadowIndex(index = null) {
+        const target = index ?? this.createShadowIndex();
+        const revisionAtLoadStart = this.getShadowMappingRevision();
+        if (target.loaded && target.mappingRevision === revisionAtLoadStart) return target;
+        target.containersByBookmark.clear();
+        target.containersByContainerId.clear();
+        target.linksByBookmark.clear();
+        target.loaded = false;
+        const [containers, links] = await Promise.all([
+            this._shadowStore.readAll('shadowContainers'),
+            this._shadowStore.readAll('shadowLinks')
+        ]);
+        for (const container of Array.isArray(containers) ? containers : []) this._indexShadowContainer(target, container);
+        for (const link of Array.isArray(links) ? links : []) this._indexShadowLink(target, link);
+        // Record the token captured before reading; a concurrent mapping write during the reads leaves the index stale
+        // and forces a fresh reload on the next ensureShadowIndex call.
+        target.mappingRevision = revisionAtLoadStart;
+        target.loaded = true;
+        return target;
+    }
+
+    _indexShadowContainer(index, container) {
+        if (!index || !container) return;
+        if (container.containerId !== undefined && container.containerId !== null) {
+            index.containersByContainerId.set(String(container.containerId), container);
+        }
+        if (container.bookmarkContainerId !== undefined && container.bookmarkContainerId !== null) {
+            const key = String(container.bookmarkContainerId);
+            const list = index.containersByBookmark.get(key) ?? [];
+            const next = list.filter(row => String(row.containerId) !== String(container.containerId));
+            next.push(container);
+            index.containersByBookmark.set(key, next);
+        }
+    }
+
+    _unindexShadowContainer(index, container) {
+        if (!index || !container) return;
+        const containerKey = String(container.containerId);
+        if (index.containersByContainerId.get(containerKey) === container
+            || String(index.containersByContainerId.get(containerKey)?.bookmarkContainerId) === String(container.bookmarkContainerId)) {
+            index.containersByContainerId.delete(containerKey);
+        }
+        if (container.bookmarkContainerId !== undefined && container.bookmarkContainerId !== null) {
+            const bookmarkKey = String(container.bookmarkContainerId);
+            const list = index.containersByBookmark.get(bookmarkKey);
+            if (list) {
+                const next = list.filter(row => String(row.containerId) !== containerKey);
+                if (next.length > 0) index.containersByBookmark.set(bookmarkKey, next);
+                else index.containersByBookmark.delete(bookmarkKey);
+            }
+        }
+    }
+
+    _unindexShadowContainerById(index, containerId) {
+        if (!index || containerId === undefined || containerId === null) return;
+        const existing = index.containersByContainerId.get(String(containerId));
+        if (existing) {
+            this._unindexShadowContainer(index, existing);
+            return;
+        }
+        for (const [bookmarkKey, list] of [...index.containersByBookmark.entries()]) {
+            const next = list.filter(row => String(row.containerId) !== String(containerId));
+            if (next.length !== list.length) {
+                if (next.length > 0) index.containersByBookmark.set(bookmarkKey, next);
+                else index.containersByBookmark.delete(bookmarkKey);
+            }
+        }
+    }
+
+    _indexShadowLink(index, link) {
+        if (!index || !link || link.bookmarkId === undefined || link.bookmarkId === null) return;
+        index.linksByBookmark.set(String(link.bookmarkId), link);
+    }
+
+    _unindexShadowLink(index, bookmarkId) {
+        if (!index || bookmarkId === undefined || bookmarkId === null) return;
+        index.linksByBookmark.delete(String(bookmarkId));
     }
 
     /**
@@ -409,24 +583,29 @@ export class BookmarkImporter {
         return hashes;
     }
 
-    async _putRecordsInBatches(storeName, records, batchSize = 200) {
+    async _putRecordsInBatches(storeName, records, batchSize = 200, writeTracker = null) {
+        const touchesMapping = storeName === 'shadowLinks' || storeName === 'shadowContainers';
         for (let offset = 0; offset < records.length; offset += batchSize) {
             const slice = records.slice(offset, offset + batchSize);
             await this._shadowStore.runTransaction([storeName], 'readwrite', tx => {
                 for (const record of slice) tx.put(storeName, record);
             });
+            if (writeTracker && touchesMapping) writeTracker.storeTransactions += 1;
         }
     }
 
-    async _writeSessionShadowMappings(plan, batchSize = 200) {
-        const mapping = collectSessionLinksForShadowContainers(plan, { now: this._now() });
+    async _writeSessionShadowMappings(plan, batchSize = 200, { shadowIndex = null, writeTracker = null } = {}) {
+        const mapping = collectSessionLinksForShadowContainers(plan, { now: this._now(), validated: true });
         const orderHashes = await this._deriveContainerOrderHashes(plan);
         const containers = mapping.containers.map(container => ({
             ...container,
             baseOrderHash: orderHashes.get(container.containerId) ?? null
         }));
-        await this._putRecordsInBatches('shadowLinks', mapping.links, batchSize);
-        await this._putRecordsInBatches('shadowContainers', containers, batchSize);
+        await this._putRecordsInBatches('shadowLinks', mapping.links, batchSize, writeTracker);
+        if (shadowIndex) for (const link of mapping.links) this._indexShadowLink(shadowIndex, link);
+        await this._putRecordsInBatches('shadowContainers', containers, batchSize, writeTracker);
+        if (shadowIndex) for (const container of containers) this._indexShadowContainer(shadowIndex, container);
+        this._markShadowMappingsChanged(writeTracker);
         return { links: mapping.links, containers };
     }
 
@@ -450,7 +629,7 @@ export class BookmarkImporter {
      * of their nested group containers and links are captured too (not just the top folder mapping) and cleaned only
      * after the domain import succeeds.
      */
-    async _collectExistingSessionShadowState(sessionId, folderBookmarkId = null, conflictingSessionIds = []) {
+    async _collectExistingSessionShadowState(sessionId, folderBookmarkId = null, conflictingSessionIds = [], shadowIndex = null) {
         const affectedSessionIds = new Set([sessionId, ...conflictingSessionIds].filter(Boolean));
         const oldSessionNodes = [];
         const seenNodeIds = new Set();
@@ -464,13 +643,17 @@ export class BookmarkImporter {
         }
         const oldLogicalIds = new Set(oldSessionNodes.map(node => node.logicalId));
         const oldGroupLogicalIds = new Set(oldSessionNodes.filter(node => node.kind === 'group').map(node => node.logicalId));
-        const allContainers = await this._shadowStore.readAll('shadowContainers');
+        const allContainers = shadowIndex
+            ? [...shadowIndex.containersByContainerId.values()]
+            : await this._shadowStore.readAll('shadowContainers');
         const oldContainers = allContainers.filter(container => affectedSessionIds.has(container.containerId)
             || oldGroupLogicalIds.has(container.containerId)
             || (folderBookmarkId !== null && container.bookmarkContainerId === folderBookmarkId));
         const oldContainerIds = new Set(oldContainers.map(container => container.containerId));
         const oldFolderBookmarkIds = new Set(oldContainers.map(container => container.bookmarkContainerId));
-        const allLinks = await this._shadowStore.readAll('shadowLinks');
+        const allLinks = shadowIndex
+            ? [...shadowIndex.linksByBookmark.values()]
+            : await this._shadowStore.readAll('shadowLinks');
         const oldLinks = allLinks.filter(link => oldLogicalIds.has(link.logicalId)
             || oldContainerIds.has(link.logicalId)
             || oldFolderBookmarkIds.has(link.baseParentBookmarkId));
@@ -515,8 +698,8 @@ export class BookmarkImporter {
     }
 
     /** Removes stale target-session shadowLinks/shadowContainers and conditionally clears superseded old outbox rows. */
-    async _replaceSessionShadowMappings(plan, previousState, { cleanupOutbox = true, batchSize = 200 } = {}) {
-        const written = await this._writeSessionShadowMappings(plan, batchSize);
+    async _replaceSessionShadowMappings(plan, previousState, { cleanupOutbox = true, batchSize = 200, shadowIndex = null, writeTracker = null } = {}) {
+        const written = await this._writeSessionShadowMappings(plan, batchSize, { shadowIndex, writeTracker });
         const newLinkBookmarkIds = new Set(written.links.map(link => link.bookmarkId));
         const newContainerIds = new Set(written.containers.map(container => container.containerId));
         const staleLinkBookmarkIds = [...new Set(previousState.oldLinks.map(link => link.bookmarkId))]
@@ -531,6 +714,12 @@ export class BookmarkImporter {
                 for (const bookmarkId of linkSlice) tx.delete('shadowLinks', bookmarkId);
                 for (const containerId of containerSlice) tx.delete('shadowContainers', containerId);
             });
+            if (writeTracker) writeTracker.storeTransactions += 1;
+            if (shadowIndex) {
+                for (const bookmarkId of linkSlice) this._unindexShadowLink(shadowIndex, bookmarkId);
+                for (const containerId of containerSlice) this._unindexShadowContainerById(shadowIndex, containerId);
+            }
+            this._markShadowMappingsChanged(writeTracker);
         }
         if (cleanupOutbox) {
             const newLogicalIds = new Set([
@@ -580,9 +769,25 @@ export class BookmarkImporter {
      * already bound in shadowContainers to an existing session requires explicit allowTakeover: true and replaces the
      * old session mapping/outbox rows without leaving two sessions bound to one folder.
      */
-    async importInitialFromBookmarks({ rootBookmarkId, sessionFolderIds = null, forceNewSession = false, allowTakeover = false } = {}) {
+    async importInitialFromBookmarks(options = {}) {
+        // Serialize complete admin imports/restores so mapping replacements never interleave with background migration.
+        return this._runAdminExclusive(() => this._importInitialFromBookmarksCore(options));
+    }
+
+    async _importInitialFromBookmarksCore({
+        rootBookmarkId,
+        sessionFolderIds = null,
+        forceNewSession = false,
+        allowTakeover = false,
+        sessionId = null,
+        sessionFolderSubtrees = null,
+        shadowIndex = null
+    } = {}) {
         if (typeof rootBookmarkId !== 'string' || rootBookmarkId.length === 0) {
             throw new TypeError('importInitialFromBookmarks requires a rootBookmarkId');
+        }
+        if (sessionId !== null && (typeof sessionId !== 'string' || sessionId.length === 0)) {
+            throw new TypeError('sessionId must be a non-empty string or null');
         }
         let selectedIds = null;
         if (sessionFolderIds !== null && sessionFolderIds !== undefined) {
@@ -591,50 +796,81 @@ export class BookmarkImporter {
             }
             selectedIds = new Set(sessionFolderIds);
         }
-        const rootChildren = await this._readRootChildren(rootBookmarkId);
-        const sessionFolders = rootChildren.filter(child => child.url == null && (selectedIds === null || selectedIds.has(child.id)));
+        // One shared index makes shadowContainers/shadowLinks lookups O(1) across folders and across batches.
+        const index = await this.ensureShadowIndex(shadowIndex ?? this.createShadowIndex());
+        const indexBaselineRevision = index ? this._parseShadowMappingRevision(index.mappingRevision) : null;
+        // Counts only this import operation's own mapping transactions/marks so end-of-import token alignment can
+        // distinguish our incremental index updates from external writes committed while this operation was awaiting.
+        const writeTracker = { mappingMarks: 0, storeTransactions: 0 };
+
+        // Resolve the selected session folders and their subtrees exactly once. Callers that already read folder
+        // subtrees (legacy migration) pass sessionFolderSubtrees to avoid a whole-root scan and duplicate reads.
+        const selectedFolders = [];
+        if (sessionFolderSubtrees !== null && sessionFolderSubtrees !== undefined) {
+            const entries = sessionFolderSubtrees instanceof Map
+                ? [...sessionFolderSubtrees.entries()]
+                : Object.entries(sessionFolderSubtrees);
+            for (const [rawFolderId, rawSubtree] of entries) {
+                const subtreeNode = normalizeSessionFolderSubtreeNode(rawSubtree);
+                if (!subtreeNode || subtreeNode.url != null) continue;
+                const folderKey = String(subtreeNode.id ?? rawFolderId);
+                if (selectedIds !== null && !selectedIds.has(folderKey) && !selectedIds.has(rawFolderId) && !selectedIds.has(subtreeNode.id)) continue;
+                selectedFolders.push({ subtreeNode });
+            }
+        } else {
+            const rootChildren = await this._readRootChildren(rootBookmarkId);
+            for (const child of rootChildren) {
+                if (!child || child.url != null) continue;
+                if (selectedIds !== null && !selectedIds.has(child.id)) continue;
+                let subtreeNode = child;
+                if (!Array.isArray(subtreeNode.children)) {
+                    subtreeNode = normalizeSessionFolderSubtreeNode(await this.readSessionFolderSubtree(child.id));
+                }
+                selectedFolders.push({ subtreeNode });
+            }
+        }
+
         const mappings = [];
-        if (forceNewSession && sessionFolders.length > 0) {
+        if (forceNewSession && selectedFolders.length > 0) {
             // Enforce explicit takeover for a folder already bound to an existing session BEFORE importing any folder so
             // a rejected call leaves both domain state and shadow mappings byte-identical (never two sessions on one folder).
-            const boundContainers = await this._shadowStore.readAll('shadowContainers');
-            const conflicting = sessionFolders.find(folder => boundContainers.some(container => container.bookmarkContainerId === folder.id));
+            const conflicting = selectedFolders.find(({ subtreeNode }) => (index.containersByBookmark.get(String(subtreeNode.id)) ?? []).length > 0);
             if (conflicting && allowTakeover !== true) {
-                const owner = boundContainers.find(container => container.bookmarkContainerId === conflicting.id);
-                const error = new Error(`Bookmark folder ${conflicting.id} is already bound to session ${owner.containerId}`);
+                const conflictingFolder = conflicting.subtreeNode;
+                const owner = (index.containersByBookmark.get(String(conflictingFolder.id)) ?? [])[0];
+                const error = new Error(`Bookmark folder ${conflictingFolder.id} is already bound to session ${owner.containerId}`);
                 error.code = 'BOOKMARK_FOLDER_ALREADY_BOUND';
                 throw error;
             }
         }
-        for (const sessionFolder of sessionFolders) {
-            const allContainers = await this._shadowStore.readAll('shadowContainers');
-            const existingContainer = allContainers.find(container => container.bookmarkContainerId === sessionFolder.id) ?? null;
+        for (const { subtreeNode } of selectedFolders) {
+            const existingContainer = (index.containersByBookmark.get(String(subtreeNode.id)) ?? [])[0] ?? null;
             const reuseSession = existingContainer && !forceNewSession ? existingContainer.containerId : null;
             const previousState = existingContainer
-                ? await this._collectExistingSessionShadowState(existingContainer.containerId, sessionFolder.id)
+                ? await this._collectExistingSessionShadowState(existingContainer.containerId, subtreeNode.id, [], index)
                 : { oldLogicalIds: new Set(), oldContainers: [], oldContainerIds: new Set(), oldLinks: [], outboxSeqByLogicalId: new Map() };
-            const existingLinks = await this._shadowStore.readAll('shadowLinks');
-            const existingLinkByBookmark = new Map(existingLinks.map(link => [link.bookmarkId, link]));
-            const sessionId = reuseSession ?? this._createUuid();
-            const allocationOrder = this.collectBookmarkAllocationOrder(sessionFolder);
+            const resolvedSessionId = reuseSession ?? sessionId ?? this._createUuid();
+            const allocationOrder = this.collectBookmarkAllocationOrder(subtreeNode);
             let allocatedSession = false;
             let allocationIndex = 0;
             const createUuid = () => {
                 if (!allocatedSession) {
                     allocatedSession = true;
-                    return sessionId;
+                    return resolvedSessionId;
                 }
                 const bookmarkId = allocationOrder[allocationIndex++];
-                const existingLink = reuseSession && bookmarkId ? existingLinkByBookmark.get(bookmarkId) : null;
+                const existingLink = reuseSession && bookmarkId !== undefined && bookmarkId !== null
+                    ? index.linksByBookmark.get(String(bookmarkId))
+                    : null;
                 if (existingLink?.logicalId) return existingLink.logicalId;
                 return this._createUuid();
             };
-            const plan = buildSessionImportPlan(sessionFolder, {
+            // buildSessionImportPlan validates the complete plan once; trusted internal callers pass validated:true through.
+            const plan = buildSessionImportPlan(subtreeNode, {
                 createUuid,
                 now: this._now()
             });
-            validateBookmarkImportPlan(plan);
-            const result = await this._domain.importBookmarkPlan(plan);
+            const result = await this._domain.importBookmarkPlan(plan, { validated: true });
             if (result && result.sessionId !== undefined && result.sessionId !== plan.sessionPlan.sessionId) {
                 throw new Error(`Domain import returned unexpected sessionId ${result.sessionId}`);
             }
@@ -644,7 +880,7 @@ export class BookmarkImporter {
             // Always clear superseded target/takeover-session outbox rows (conditionally on captured seq inside
             // domain.runExclusive): forceNewSession reassigns reused bookmarkIds to fresh logical nodes, so retaining the
             // old session's pending upsert rows could later export old nodes into bookmarks now owned by the new session.
-            await this._replaceSessionShadowMappings(plan, previousState, { cleanupOutbox: true });
+            await this._replaceSessionShadowMappings(plan, previousState, { cleanupOutbox: true, shadowIndex: index, writeTracker });
             if (forceNewSession && existingContainer) {
                 // Explicit forceNewSession takeover replaces the old folder binding record; old session nodes remain saved but detached.
                 await this._shadowStore.runTransaction(['shadowContainers'], 'readwrite', tx => {
@@ -652,12 +888,23 @@ export class BookmarkImporter {
                         tx.delete('shadowContainers', existingContainer.containerId);
                     }
                 });
+                writeTracker.storeTransactions += 1;
+                if (existingContainer.containerId !== plan.sessionPlan.sessionId) {
+                    this._unindexShadowContainer(index, existingContainer);
+                    this._markShadowMappingsChanged(writeTracker);
+                }
             }
             mappings.push({
                 sessionId: plan.sessionPlan.sessionId,
                 bookmarkFolderId: plan.sessionPlan.bookmarkContainerId,
                 nodeCount: result?.nodeCount ?? (plan.groupNodes.length + plan.tabNodes.length)
             });
+        }
+        if (index) {
+            // Shared index was updated incrementally for this operation's own writes. Align its token only when own
+            // increments account for the committed revision; an external in-flight write leaves the token stale so
+            // the next ensureShadowIndex reloads rather than hiding that writer and importing a duplicate folder.
+            this._reconcileShadowIndexRevision(index, indexBaselineRevision, writeTracker);
         }
         return mappings;
     }
@@ -666,7 +913,11 @@ export class BookmarkImporter {
      * Explicit confirmed restore of one bookmark session folder. Replaces only the target sessionId's logical nodes
      * and shadow mappings, then conditionally clears exportOutbox rows for that session's previous logicalIds only.
      */
-    async restoreSession({ sessionId, bookmarkFolderId, confirmed = false, allowTakeover = false } = {}) {
+    async restoreSession(options = {}) {
+        return this._runAdminExclusive(() => this._restoreSessionCore(options));
+    }
+
+    async _restoreSessionCore({ sessionId, bookmarkFolderId, confirmed = false, allowTakeover = false } = {}) {
         if (confirmed !== true) {
             const error = new Error('restoreSession requires confirmed: true before replacing a session');
             error.code = 'CONFIRMATION_REQUIRED';
@@ -712,12 +963,11 @@ export class BookmarkImporter {
             createUuid,
             now: this._now()
         });
-        validateBookmarkImportPlan(plan);
         if (plan.sessionPlan.sessionId !== sessionId) {
             throw new Error('Restore plan did not reuse the requested sessionId');
         }
         // Do not wrap importBookmarkPlan in domain.runExclusive: it acquires the repository exclusive mutation lock internally.
-        const result = await this._domain.importBookmarkPlan(plan);
+        const result = await this._domain.importBookmarkPlan(plan, { validated: true });
         if (result && result.sessionId !== undefined && result.sessionId !== sessionId) {
             throw new Error(`Domain restore returned unexpected sessionId ${result.sessionId}`);
         }

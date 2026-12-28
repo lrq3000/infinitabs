@@ -160,6 +160,9 @@ export class LogicalStore {
         this.idbFactory = idbFactory;
         this.strictDurabilitySupported = true;
         this.lastTransactionDurability = null;
+        // Monotonic count of committed readwrite transactions touching shadow mapping tables. Shared shadow indexes
+        // (legacy migration) compare this token to detect external admin/restore writes and refresh instead of duplicating.
+        this.shadowMappingRevision = 0;
     }
 
     /** The open IDBDatabase handle, exposed for schema diagnostics and test introspection only. */
@@ -256,6 +259,9 @@ export class LogicalStore {
         const { transaction, effectiveDurability } = this.#beginTransaction(storeNames, mode, durability);
         const done = transactionDone(transaction, { durability: effectiveDurability });
         const helpers = createTransactionHelpers(transaction);
+        const touchesShadowMappings = mode === 'readwrite'
+            && (Array.isArray(storeNames) ? storeNames : [storeNames])
+                .some(name => name === 'shadowContainers' || name === 'shadowLinks');
         try {
             const result = scopeFn(helpers);
             if (result && typeof result.then === 'function') {
@@ -269,6 +275,7 @@ export class LogicalStore {
             throw error;
         }
         await done;
+        if (touchesShadowMappings) this.shadowMappingRevision += 1;
     }
 
     /** Reads one record by primary key. */

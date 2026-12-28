@@ -779,7 +779,8 @@ test('importBookmarkPlan writes exact plan records in bounded batches, is restar
     });
     let writeBatch = 0;
     driver.failNextTransaction(new Error('simulated partial import failure'), info => {
-        if (info.mode !== 'readwrite' || !info.storeNames.includes('sessions') || !info.storeNames.includes('nodes')) return false;
+        // Node batches commit before the final session-row write so partial imports remain hidden.
+        if (info.mode !== 'readwrite' || !info.storeNames.includes('nodes')) return false;
         if (!info.operations.some(operation => operation.store === 'nodes' && operation.op === 'put')) return false;
         writeBatch += 1;
         return writeBatch === 2;
@@ -787,6 +788,7 @@ test('importBookmarkPlan writes exact plan records in bounded batches, is restar
     await assert.rejects(() => repo.importBookmarkPlan(bigPlan), /simulated partial import failure/);
     const partialNodes = (await driver.readAll('nodes')).filter(node => node.sessionId === bigPlan.sessionPlan.sessionId);
     assert.ok(partialNodes.length > 0 && partialNodes.length < 450, 'first batch partially committed before failure');
+    assert.equal(await repo.getSession(bigPlan.sessionPlan.sessionId), null, 'failed partial import session row stays hidden');
     const recovered = await repo.importBookmarkPlan(bigPlan);
     assert.equal(recovered.nodeCount, 450);
     const bigNodes = (await driver.readAll('nodes')).filter(node => node.sessionId === recovered.sessionId);

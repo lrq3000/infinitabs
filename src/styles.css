@@ -18,6 +18,16 @@
   --btn-text: #d00;
   --btn-hover: #ffe0e0;
   --live-indicator: #52c41a;
+  --status-bg: #eef6ff;
+  --status-border: #b9dcff;
+  --status-text: #1f4f82;
+  --status-progress: #1890ff;
+  --status-done-bg: #f0f9eb;
+  --status-done-border: #b7eb8f;
+  --status-done-text: #237804;
+  --status-error-bg: #fff1f0;
+  --status-error-border: #ffb3ad;
+  --status-error-text: #a8071a;
   --search-match-bg: #fff7b3;
   /* Light yellow */
   --search-match-active-outline: #1890ff;
@@ -51,6 +61,16 @@ body.dark-mode {
   --btn-text: #ff6b6b;
   --btn-hover: #4e3535;
   --live-indicator: #73c991;
+  --status-bg: #1f2d3d;
+  --status-border: #2f4f6f;
+  --status-text: #b8d7ff;
+  --status-progress: #60a5fa;
+  --status-done-bg: #1e3524;
+  --status-done-border: #356b47;
+  --status-done-text: #b7f0c2;
+  --status-error-bg: #3a2020;
+  --status-error-border: #7a3b3b;
+  --status-error-text: #ffb3b3;
   --search-match-bg: #5a5a2a;
   /* Darker yellow/olive */
   --search-match-active-outline: #0078d4;
@@ -124,6 +144,99 @@ body.dark-mode .top-level-tab.active {
   flex: 1;
   overflow: hidden;
   /* Prevent double scrollbars, let children handle scroll */
+}
+
+/* Non-blocking background legacy bookmark import status above the tab list; colors follow theme variables. */
+.legacy-import-status {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  background-color: var(--status-bg);
+  border-bottom: 1px solid var(--status-border);
+  color: var(--status-text);
+  font-size: 12px;
+  line-height: 1.35;
+  user-select: text;
+}
+
+.legacy-import-status[hidden],
+.legacy-import-status [hidden] {
+  display: none;
+}
+
+.legacy-import-status.phase-done {
+  background-color: var(--status-done-bg);
+  border-bottom-color: var(--status-done-border);
+  color: var(--status-done-text);
+}
+
+.legacy-import-status.phase-error {
+  background-color: var(--status-error-bg);
+  border-bottom-color: var(--status-error-border);
+  color: var(--status-error-text);
+}
+
+.legacy-import-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.legacy-import-status-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.legacy-import-status-detail {
+  opacity: 0.9;
+  overflow-wrap: anywhere;
+}
+
+.legacy-import-status-retry {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.legacy-import-status-retry:hover {
+  background-color: var(--hover-bg);
+}
+
+.legacy-import-status-progress {
+  width: 100%;
+  height: 6px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: none;
+  border-radius: 6px;
+  overflow: hidden;
+  background-color: var(--border-color);
+  accent-color: var(--status-progress);
+}
+
+.legacy-import-status-progress::-webkit-progress-bar {
+  background-color: var(--border-color);
+  border-radius: 6px;
+}
+
+.legacy-import-status-progress::-webkit-progress-value {
+  background-color: var(--status-progress);
+  border-radius: 6px;
+  transition: width 120ms ease-out;
+}
+
+/* Indeterminate checking state: native <progress> without value renders the moving stripe; keep a visible track. */
+.legacy-import-status-progress:not([value]) {
+  background-color: var(--border-color);
 }
 
 .tab-content.active {
