@@ -590,13 +590,25 @@ export class LegacyMigrator {
     async #recoverPendingImport({ cancellationRequested = false } = {}) {
         if (!this.pendingImport) return;
         const pending = { ...this.pendingImport };
+        // Re-evaluate continuation after verification awaits too: shadow disable/cancellation requested while a pending
+        // read is in flight must pause without surfacing a verification failure that could keep the runtime fenced.
+        const isCancelled = async () => cancellationRequested || await this.#cancelled();
         if (!this.shadowIndex && this.shadowIndexLoadFailure) {
             // The shadow index write existed but could not be read: never treat the pending import as incomplete.
-            if (cancellationRequested) return;
+            if (await isCancelled()) return;
             throw this.#makeShadowIndexUnavailableError('Unable to verify pending legacy import because shadow mappings could not be read; retry later.');
         }
         if (this.shadowIndex) {
-            const complete = await this.#isPendingImportComplete(pending);
+            let complete = false;
+            try {
+                complete = await this.#isPendingImportComplete(pending);
+            } catch (error) {
+                if (!(await isCancelled())) throw error;
+                // Cancellation converts a transient verification failure (including SHADOW_INDEX_UNAVAILABLE from a
+                // failed node-index read) into a clean pause: leave pointer, partial rows and session id untouched.
+                this.logger?.warn?.(`${LOG_PREFIX} Pending import verification unavailable during cancellation; preserving pending state for retry:`, error);
+                return;
+            }
             if (complete) {
                 this.sessionMap[pending.legacyFolderId] = pending.sessionId;
                 this.completedLegacyFolderIds.add(pending.legacyFolderId);
@@ -605,7 +617,7 @@ export class LegacyMigrator {
                 return;
             }
         }
-        if (cancellationRequested) return;
+        if (await isCancelled()) return;
         // Cleanup failure propagates with pendingImport and the durable pointer untouched (migration failure).
         await this.cleanupFailedImportSessions({
             sessionId: pending.sessionId,
@@ -1147,7 +1159,9 @@ export class LegacyMigrator {
         // instead of deleted; incomplete/cancelled or index-unavailable recovery stays non-destructive and preserves
         // the pending pointer and checkpointed session id for retry.
         await this.#recoverPendingImport({ cancellationRequested: cancelledAtStart });
-        if (cancelledAtStart) {
+        // Cancellation may also arrive while shadow-index loading or pending verification awaited; pause before any
+        // bookmark discovery/loop work instead of continuing while shadow is disabled.
+        if (cancelledAtStart || await this.#cancelled()) {
             return this.#pauseExecution({ totalFolders: 0, completedFolders: 0, migratedSessions: 0 });
         }
         await this.#yield();

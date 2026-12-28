@@ -3308,6 +3308,170 @@ test('legacy reloadOnRestart migration failure keeps fresh windows usable and re
     assert.equal(chrome._windows.has(1), false);
 });
 
+test('disabling shadow during pending recovery with a node-index read failure pauses idle, releases the fence and allows later promotion', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBackgroundLegacyBookmarks(simulator);
+    const driver = new MemoryLogicalDriver();
+    const repository = new LogicalRepository({ store: driver });
+    await repository.init();
+    const sessionReceipt = await repository.createSession({ name: 'Pending Recovery Personal' });
+    await sessionReceipt.materialized;
+    const pendingSessionId = sessionReceipt.value.sessionId;
+    const tabReceipt = await repository.createTab({
+        sessionId: pendingSessionId,
+        containerId: pendingSessionId,
+        url: 'https://pending-recovery.example/',
+        title: 'Pending Recovery Tab'
+    });
+    await tabReceipt.materialized;
+    const pendingLogicalId = tabReceipt.value.logicalId;
+    await driver.runTransaction(['shadowContainers', 'shadowLinks'], 'readwrite', tx => {
+        tx.put('shadowContainers', {
+            containerId: pendingSessionId,
+            bookmarkContainerId: seeded.personal.id,
+            baseOrderHash: null,
+            status: 'ok',
+            updatedAt: 1
+        });
+        tx.put('shadowLinks', {
+            bookmarkId: 'pending-recovery-bookmark',
+            logicalId: pendingLogicalId,
+            kind: 'tab',
+            baseTitle: 'Pending Recovery Tab',
+            baseUrl: 'https://pending-recovery.example/',
+            baseParentBookmarkId: seeded.personal.id,
+            lastExportedRevision: 0,
+            updatedAt: 1
+        });
+    });
+    let cleanupCalls = 0;
+    const originalCleanup = repository.cleanupPendingImportSession.bind(repository);
+    repository.cleanupPendingImportSession = async (...args) => {
+        cleanupCalls += 1;
+        return originalCleanup(...args);
+    };
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseGate;
+    const gate = new Promise(resolve => { releaseGate = resolve; });
+    let failNodeReadOnce = true;
+    const originalGetAllByIndex = driver.getAllByIndex.bind(driver);
+    driver.getAllByIndex = async (storeName, indexName, key) => {
+        if (failNodeReadOnce && storeName === 'nodes' && indexName === 'bySessionId' && key === pendingSessionId) {
+            failNodeReadOnce = false;
+            enteredResolve();
+            await gate;
+            throw new Error('injected node index read failure during disabled recovery');
+        }
+        return originalGetAllByIndex(storeName, indexName, key);
+    };
+    const chrome = new FakeChrome({
+        windows: [],
+        storage: {
+            bookmarkShadow: { enabled: true },
+            'legacyMigration.v1.pendingImport': {
+                legacyFolderId: seeded.personal.id,
+                bookmarkFolderId: seeded.personal.id,
+                sessionId: pendingSessionId,
+                startedAt: 4321
+            }
+        }
+    });
+    const { runtime, logs } = createRuntime({
+        chrome,
+        store: driver,
+        repository,
+        legacyMigration: realLegacyMigrationModule
+    });
+    try {
+        await settleWithin(runtime.init({ isInstallation: true }), 1500, 'runtime.init with pending recovery in flight');
+        await settleWithin(entered, 1500, 'pending import verification read to start');
+        assert.equal(runtime.shadowCoordinator.isMaintenanceFenced(), true, 'pending migration starts with the maintenance fence active');
+
+        const disabled = await runtime.handleMessage({ type: 'SET_BOOKMARK_SHADOW_ENABLED', enabled: false });
+        assert.equal(disabled.ok, true);
+        assert.equal(disabled.settings.enabled, false);
+        releaseGate();
+
+        await waitUntil(async () => ['idle', 'error'].includes((await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status.phase), 3000);
+        const pausedStatus = (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status;
+        assert.equal(pausedStatus.phase, 'idle', 'disabling shadow converts the node-read failure into a clean idle paused state');
+        assert.equal(pausedStatus.error, null);
+        assert.equal(pausedStatus.totalFolders, 0);
+        assert.equal(runtime.shadowCoordinator.getSettings().enabled, false);
+        assert.equal(runtime.shadowCoordinator.isMaintenanceFenced(), false, 'paused migration releases the maintenance fence while shadow is disabled');
+        assert.ok(logs.some(([level, message]) => level === 'warn' && /pending import verification unavailable during cancellation/i.test(String(message))));
+        assert.equal(cleanupCalls, 0, 'cancelled pending recovery performs no destructive cleanup');
+        assert.ok(await repository.getSession(pendingSessionId), 'pending session row survives paused recovery');
+        assert.ok(await driver.read('nodes', pendingLogicalId), 'pending node row survives paused recovery');
+        assert.ok(await driver.read('shadowContainers', pendingSessionId), 'pending root shadow container survives paused recovery');
+        assert.ok(await driver.read('shadowLinks', 'pending-recovery-bookmark'), 'pending tab shadow link survives paused recovery');
+        const preservedPointer = chrome.localStorage.dump()['legacyMigration.v1.pendingImport'];
+        assert.ok(preservedPointer && preservedPointer.sessionId === pendingSessionId, 'pending pointer retains the checkpointed session id');
+
+        const enabled = await runtime.handleMessage({ type: 'SET_BOOKMARK_SHADOW_ENABLED', enabled: true });
+        assert.equal(enabled.ok, true, 'shadow can be re-enabled after the paused recovery released the fence');
+        await waitUntil(async () => (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status.phase === 'done', 5000);
+        const doneStatus = (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status;
+        assert.equal(doneStatus.error, null);
+        assert.equal(runtime.shadowCoordinator.isMaintenanceFenced(), false, 'completed retry keeps the fence released');
+        const stored = chrome.localStorage.dump();
+        assert.equal(stored['legacyMigration.v1'].done, true);
+        assert.equal(stored['legacyMigration.v1'].sessionMap[seeded.personal.id], pendingSessionId);
+        assert.equal(Boolean(stored['legacyMigration.v1.pendingImport']), false);
+        assert.equal(cleanupCalls, 0, 'complete pending import is promoted without cleanup after re-enable');
+        assert.ok(await repository.getSession(pendingSessionId));
+        assert.equal((await repository.listSessions()).length, 1);
+    } finally {
+        releaseGate?.();
+    }
+});
+
+test('migration error after shadow is disabled releases the fence into a clean idle state', async () => {
+    let enteredResolve;
+    const entered = new Promise(resolve => { enteredResolve = resolve; });
+    let releaseGate;
+    const gate = new Promise(resolve => { releaseGate = resolve; });
+    class FailingAfterDisableMigrator {
+        async prepare() { return { shouldRun: true }; }
+        async execute() {
+            enteredResolve();
+            await gate;
+            throw new Error('injected migration failure after disable');
+        }
+    }
+    const chrome = new FakeChrome({
+        windows: [],
+        storage: {
+            bookmarkShadow: { enabled: true },
+            windowToSession: { '1': 'legacy-folder' }
+        }
+    });
+    const { runtime, logs } = createRuntime({
+        chrome,
+        legacyMigration: { LegacyMigrator: FailingAfterDisableMigrator }
+    });
+    try {
+        await settleWithin(runtime.init({ isInstallation: true }), 1500, 'runtime.init with custom failing migrator');
+        await settleWithin(entered, 1500, 'custom migrator execute to start');
+        assert.equal(runtime.shadowCoordinator.isMaintenanceFenced(), true);
+        const disabled = await runtime.handleMessage({ type: 'SET_BOOKMARK_SHADOW_ENABLED', enabled: false });
+        assert.equal(disabled.ok, true);
+        assert.equal(disabled.settings.enabled, false);
+        releaseGate();
+        await waitUntil(async () => ['idle', 'error'].includes((await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status.phase), 3000);
+        const status = (await runtime.handleMessage({ type: 'GET_LEGACY_MIGRATION_STATUS' })).status;
+        assert.equal(status.phase, 'idle', 'error after disable transitions to a clean idle state instead of error-fenced');
+        assert.equal(status.error, null);
+        assert.equal(status.totalFolders, 0);
+        assert.equal(runtime.shadowCoordinator.getSettings().enabled, false);
+        assert.equal(runtime.shadowCoordinator.isMaintenanceFenced(), false, 'error after disable releases the maintenance fence');
+        assert.ok(logs.some(([level, message]) => level === 'warn' && /Stopped legacy migration after error while shadow is disabled/i.test(String(message))));
+    } finally {
+        releaseGate?.();
+    }
+});
+
 test('deferred reloadOnRestart restore keeps the captured legacy snapshot when background workspace tracking overwrites lastKnownWorkspace', async () => {
     const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
     const seeded = await seedBackgroundLegacyBookmarks(simulator);

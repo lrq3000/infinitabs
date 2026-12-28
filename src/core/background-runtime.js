@@ -661,8 +661,30 @@ export class BackgroundRuntime {
                 });
                 await this.#runDeferredStartupRestoreIfNeeded();
             } catch (error) {
-                this.logger.warn('[InfiniTabs] Legacy migration deferred:', error);
                 const progress = this.#legacyMigrationProgress;
+                if (!this.#shadowEnabled()) {
+                    // Disabling shadow while a task is active pauses the migration; if an error occurs before the task
+                    // reaches its own pause check, still release the fence and return to clean idle state so re-enabling
+                    // or retrying is not administratively blocked until a second disable/worker restart.
+                    this.logger.warn('[InfiniTabs] Stopped legacy migration after error while shadow is disabled; pending state preserved for retry:', error);
+                    await this.#releaseShadowMigrationFence();
+                    const migratedSessions = progress.migratedSessions;
+                    this.#legacyMigrationSettled = false;
+                    this.#legacyMigrationNeedsRun = true;
+                    this.#legacyMigrationChecked = false;
+                    this.#legacyMigrationPrepared = null;
+                    this.#legacyMigrationProgress = normalizeLegacyMigrationStatus({ phase: 'idle', migratedSessions });
+                    this.#setLegacyMigrationStatus({
+                        phase: 'idle',
+                        totalFolders: 0,
+                        completedFolders: 0,
+                        currentFolderTitle: null,
+                        migratedSessions,
+                        error: null
+                    });
+                    return;
+                }
+                this.logger.warn('[InfiniTabs] Legacy migration deferred:', error);
                 this.#legacyMigrationSettled = false;
                 this.#legacyMigrationNeedsRun = true;
                 this.#legacyMigrationChecked = true;

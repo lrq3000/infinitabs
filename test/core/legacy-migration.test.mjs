@@ -1948,6 +1948,93 @@ test('node-index read failure during pending-import verification fails non-destr
     assert.equal(Boolean(harness.storage.data['legacyMigration.v1.pendingImport']), false);
 });
 
+test('cancelled pending recovery with node-index read failure pauses non-destructively and retry promotes without re-import', async () => {
+    const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
+    const seeded = await seedBookmarkTree(simulator);
+    const harness = await createHarness({ simulator, storageData: {} });
+    const mappings = await harness.importer.importInitialFromBookmarks({
+        rootBookmarkId: seeded.root.id,
+        sessionFolderIds: [seeded.personal.id],
+        forceNewSession: true,
+        allowTakeover: false
+    });
+    const completeSessionId = mappings[0].sessionId;
+    harness.storage.data.windowToSession = { '101': seeded.work.id, '102': seeded.personal.id };
+    harness.storage.data['legacyMigration.v1.pendingImport'] = {
+        legacyFolderId: seeded.personal.id,
+        bookmarkFolderId: seeded.personal.id,
+        sessionId: completeSessionId,
+        startedAt: 4321
+    };
+    let cleanupCalls = 0;
+    const originalCleanup = harness.repo.cleanupPendingImportSession.bind(harness.repo);
+    harness.repo.cleanupPendingImportSession = async (...args) => {
+        cleanupCalls += 1;
+        return originalCleanup(...args);
+    };
+    const originalGetAllByIndex = harness.driver.getAllByIndex.bind(harness.driver);
+    let failNodeReadOnce = true;
+    harness.driver.getAllByIndex = async (storeName, indexName, key) => {
+        if (failNodeReadOnce && storeName === 'nodes' && indexName === 'bySessionId' && key === completeSessionId) {
+            failNodeReadOnce = false;
+            throw new Error('injected cancelled node index read failure');
+        }
+        return originalGetAllByIndex(storeName, indexName, key);
+    };
+
+    const pausedRun = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: harness.importer,
+        logger: harness.logger,
+        shouldContinue: async () => false
+    });
+
+    assert.equal(pausedRun.paused, true, 'cancelled node-read failure returns a clean paused result instead of rejecting');
+    assert.equal(pausedRun.ran, false);
+    assert.equal(cleanupCalls, 0, 'cancelled verification failure must not run destructive cleanup');
+    assert.ok(harness.logs.some(line => /pending import verification unavailable during cancellation/i.test(line)), 'cancelled verification failure is logged');
+    assert.ok(await harness.repo.getSession(completeSessionId), 'complete pending session survives the cancelled verification failure');
+    const preservedPending = harness.storage.data['legacyMigration.v1.pendingImport'];
+    assert.ok(preservedPending && preservedPending.sessionId === completeSessionId, 'pending pointer keeps the checkpointed session id');
+    assert.equal(preservedPending.legacyFolderId, seeded.personal.id);
+    assert.equal(harness.storage.data['legacyMigration.v1']?.done ?? false, false);
+    const pendingNodes = await originalGetAllByIndex('nodes', 'bySessionId', completeSessionId);
+    assert.ok(pendingNodes.length > 0, 'pending session node rows remain available for later verification');
+
+    const importCalls = [];
+    const spyImporter = new Proxy(harness.importer, {
+        get(target, property) {
+            if (property === 'importInitialFromBookmarks') {
+                return async args => {
+                    importCalls.push(structuredClone(args));
+                    return target.importInitialFromBookmarks(args);
+                };
+            }
+            const value = Reflect.get(target, property, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+        }
+    });
+    const retry = await runLegacyMigration({
+        repository: harness.repo,
+        chrome: harness.chrome,
+        importer: spyImporter,
+        logger: harness.logger
+    });
+    assert.equal(retry.ran, true);
+    assert.deepEqual(
+        importCalls.map(args => args.sessionFolderIds[0]),
+        [seeded.work.id],
+        'complete pending Personal import is promoted without re-import after cancelled verification failure'
+    );
+    assert.equal(harness.storage.data.windowToSession['102'], completeSessionId);
+    assert.equal((await harness.repo.listSessions()).length, 2);
+    assert.equal((await harness.repo.listSessions()).filter(session => session.name === 'Personal').length, 1);
+    assert.equal(harness.storage.data['legacyMigration.v1'].done, true);
+    assert.equal(Boolean(harness.storage.data['legacyMigration.v1.pendingImport']), false);
+    assert.equal(cleanupCalls, 0);
+});
+
 test('cleanup failure during a failed import preserves pending pointer and checkpointed session id for retry', async () => {
     const simulator = new ChromeBookmarkSimulator({ idPrefix: '', idStart: 10, now: () => 1000 });
     const seeded = await seedBookmarkTree(simulator);
