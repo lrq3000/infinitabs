@@ -2456,3 +2456,226 @@ test('Live Only still hides a fully hydrated group that contains only unmounted 
     assert.equal(renderer.rows.has('saved-only'), false, 'group with no mounted descendants stays hidden in Live Only');
     assert.equal(renderer.rows.has('saved-c0'), false);
 });
+
+// --- Sidebar refresh contract: batch projection, derived Live Only group visibility and O(1) delta path ---
+test('Live Only batch delete hides a hydrated group once no mounted descendants remain and preserves DOM identities', async () => {
+    const groupDefs = [
+        { kind: 'tab', logicalId: 'root-a', title: 'Root A', liveTabIds: [9901] },
+        { kind: 'tab', logicalId: 'root-b', title: 'Root B', liveTabIds: [9902] },
+        { kind: 'group', logicalId: 'mixed-g', name: 'Mixed', color: 'blue', children: [
+            { logicalId: 'mixed-live', title: 'Mixed Live', liveTabIds: [9101] },
+            { logicalId: 'mixed-saved', title: 'Mixed Saved' }
+        ] },
+        { kind: 'group', logicalId: 'live-g', name: 'Live Group', color: 'red', children: [
+            { logicalId: 'live-c0', title: 'Live 0', liveTabIds: [9201] },
+            { logicalId: 'live-c1', title: 'Live 1', liveTabIds: [9202] }
+        ] }
+    ];
+    const { view, renderer, session } = await loadView({ groupDefs, sessionCount: 0, maxCachedItems: 500 });
+    view.setLiveOnly(true);
+    assert.ok(renderer.rows.has('mixed-g'));
+    assert.ok(renderer.rows.has('mixed-live'));
+    assert.equal(renderer.rows.has('mixed-saved'), false);
+    const tokensBefore = new Map([...renderer.rows.entries()].map(([id, row]) => [id, row.identityToken]));
+    renderer.resetCounters();
+    const fullRendersBefore = renderer.fullRenders;
+
+    // Deleting the only mounted child leaves a saved-only sibling: the group still exists, but Live Only must hide its header.
+    const mixed = session.nodeById.get('mixed-g');
+    const mixedSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed', corrective: true,
+        upserts: [{ ...mixed, childCount: 1, logicalTabCount: 1 }],
+        moved: [], deleted: [{ logicalId: 'mixed-live', revision: 2 }],
+        liveChanges: [], activeLogicalId: null,
+        sessionMeta: { name: 'Fake Session', lastActiveLogicalId: 'root-a', logicalTabCount: 1, rootItemCount: 4 }
+    });
+    assert.equal(mixedSummary.fullRenders, 0, 'derived Live Only hide reconciles once without a full re-render');
+    assert.equal(renderer.rows.has('mixed-g'), false, 'group header hides immediately when complete loaded container proves zero mounted descendants');
+    assert.equal(renderer.rows.has('mixed-live'), false);
+    assert.equal(renderer.rows.has('mixed-saved'), false);
+    assert.equal(renderer.rows.get('root-a').identityToken, tokensBefore.get('root-a'), 'unaffected row identity preserved');
+    assert.equal(renderer.fullRenders, fullRendersBefore);
+
+    // Delete one of two mounted children: header and surviving child stay visible.
+    const liveGroup = session.nodeById.get('live-g');
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed', corrective: true,
+        upserts: [{ ...liveGroup, childCount: 1, logicalTabCount: 1 }],
+        moved: [], deleted: [{ logicalId: 'live-c0', revision: 2 }],
+        liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.ok(renderer.rows.has('live-g'));
+    assert.ok(renderer.rows.has('live-c1'));
+    assert.equal(renderer.rows.has('live-c0'), false);
+    // Collapsing then deleting the last mounted child and the auto-deleted group removes the collapsed header immediately.
+    view.setGroupCollapsed('live-g', true);
+    assert.equal(renderer.rows.has('live-g'), true);
+    const fullRendersBeforeCollapseDelete = renderer.fullRenders;
+    const collapseDeleteSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed', corrective: true,
+        upserts: [], moved: [],
+        deleted: [{ logicalId: 'live-c1', revision: 2 }, { logicalId: 'live-g', revision: 2 }],
+        liveChanges: [], activeLogicalId: null,
+        sessionMeta: { name: 'Fake Session', lastActiveLogicalId: 'root-a', logicalTabCount: 0, rootItemCount: 3 }
+    });
+    assert.equal(collapseDeleteSummary.fullRenders, 0);
+    assert.equal(renderer.rows.has('live-g'), false, 'collapsed group header disappears when the group is deleted');
+    assert.equal(renderer.rows.has('live-c1'), false);
+    assert.equal(renderer.rows.get('root-a').identityToken, tokensBefore.get('root-a'));
+    assert.equal(renderer.fullRenders, fullRendersBeforeCollapseDelete, 'batch reconciliation preserved renderer identity pass');
+});
+
+test('Live Only hides an authoritative zero-child group immediately even when collapsed or unhydrated', async () => {
+    const groupDefs = Array.from({ length: 6 }, (_, index) => ({
+        kind: 'group',
+        logicalId: `zero-g${index}`,
+        name: `Zero Group ${index}`,
+        color: index % 2 ? 'red' : 'blue',
+        children: [
+            { logicalId: `zero-g${index}-c0`, title: `Child ${index}-0`, liveTabIds: [9300 + index * 2] },
+            { logicalId: `zero-g${index}-c1`, title: `Child ${index}-1`, liveTabIds: [9301 + index * 2] }
+        ]
+    }));
+    const { view, renderer, session } = await loadView({ groupDefs, sessionCount: 0, maxCachedItems: 500 });
+    const transport = session.transport;
+    view.setLiveOnly(true);
+    const loadedGroupId = 'zero-g0';
+    const unhydrated = groupDefs.map(def => def.logicalId).find(id => !view.containers.has(id));
+    assert.ok(unhydrated, 'one pre-existing group remains beyond the bounded hydration budget');
+    assert.ok(renderer.rows.has(unhydrated));
+    assert.ok(renderer.rows.has(loadedGroupId));
+    const pageCallsBefore = transport.pageCalls.length;
+
+    // Non-zero declared children keep the collapsed/unhydrated optimistic header visible after a counter decrement.
+    const unhydratedNode = session.nodeById.get(unhydrated);
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed',
+        upserts: [{ ...unhydratedNode, childCount: 1, logicalTabCount: 1 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(renderer.rows.has(unhydrated), true, 'unhydrated group with nonzero declared children stays visible until a complete container proves otherwise');
+    assert.equal(transport.pageCalls.length, pageCallsBefore, 'counter upsert does not trigger hydration reads');
+
+    // Authoritative zero-child upsert hides the unhydrated header immediately.
+    const zeroSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed',
+        upserts: [{ ...unhydratedNode, childCount: 0, logicalTabCount: 0 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(zeroSummary.fullRenders, 0);
+    assert.equal(renderer.rows.has(unhydrated), false, 'authoritative zero-child unhydrated group hides immediately in Live Only');
+    assert.equal(transport.pageCalls.length, pageCallsBefore);
+
+    // Collapsed loaded group with zero declared children also hides immediately.
+    const loadedNode = session.nodeById.get(loadedGroupId);
+    view.setGroupCollapsed(loadedGroupId, true);
+    assert.equal(renderer.rows.has(loadedGroupId), true);
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed',
+        upserts: [{ ...loadedNode, childCount: 0, logicalTabCount: 0 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(renderer.rows.has(loadedGroupId), false, 'authoritative zero-child collapsed group hides immediately in Live Only');
+});
+
+test('normal-mode batch auto-delete removes the emptied group and children in one pass without resetting sibling identities', async () => {
+    const groupDefs = [
+        { kind: 'tab', logicalId: 'n-root-a', title: 'N Root A' },
+        { kind: 'tab', logicalId: 'n-root-b', title: 'N Root B' },
+        { kind: 'group', logicalId: 'n-group', name: 'N Group', color: 'blue', children: [
+            { logicalId: 'n-child', title: 'N Child' }
+        ] }
+    ];
+    const { view, renderer } = await loadView({ groupDefs, sessionCount: 0, maxCachedItems: 200 });
+    const tokensBefore = new Map([...renderer.rows.entries()].map(([id, row]) => [id, row.identityToken]));
+    assert.ok(renderer.rows.has('n-group'));
+    assert.ok(renderer.rows.has('n-child'));
+    renderer.resetCounters();
+    const fullRendersBefore = renderer.fullRenders;
+    const summary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed', corrective: true,
+        upserts: [],
+        moved: [],
+        deleted: [{ logicalId: 'n-child', revision: 2 }, { logicalId: 'n-group', revision: 2 }],
+        liveChanges: [], activeLogicalId: null,
+        sessionMeta: { name: 'Fake Session', lastActiveLogicalId: 'n-root-a', logicalTabCount: 2, rootItemCount: 2 }
+    });
+    assert.equal(summary.fullRenders, 0, 'targeted removal handles the complete auto-delete batch');
+    assert.equal(renderer.fullRenders, fullRendersBefore);
+    assert.deepEqual([...renderer.rows.keys()], ['n-root-a', 'n-root-b']);
+    assert.equal(renderer.rows.get('n-root-a').identityToken, tokensBefore.get('n-root-a'));
+    assert.equal(renderer.rows.get('n-root-b').identityToken, tokensBefore.get('n-root-b'));
+    assert.equal(view.rowsByLogicalId.has('n-group'), false);
+    assert.equal(view.rowsByLogicalId.has('n-child'), false);
+    assert.equal(view.containers.has('n-group'), false);
+});
+
+test('single-tab sidebar delta path performs no full container-map iteration, no requests and no cache scan', async () => {
+    class CountingMap extends Map {
+        constructor(entries) {
+            super(entries);
+            this.iterationCount = 0;
+            this.getCount = 0;
+        }
+        reset() { this.iterationCount = 0; this.getCount = 0; }
+        get(key) { this.getCount += 1; return super.get(key); }
+        values() { this.iterationCount += 1; return super.values(); }
+        keys() { this.iterationCount += 1; return super.keys(); }
+        entries() { this.iterationCount += 1; return super.entries(); }
+        forEach(callback, thisArg) { this.iterationCount += 1; return super.forEach(callback, thisArg); }
+        [Symbol.iterator]() { this.iterationCount += 1; return super[Symbol.iterator](); }
+    }
+    const groupDefs = Array.from({ length: 30 }, (_, index) => ({
+        kind: 'group',
+        logicalId: `perf-g${index}`,
+        name: `Perf Group ${index}`,
+        color: 'blue',
+        children: [
+            { logicalId: `perf-g${index}-c0`, title: `Perf Child ${index}-0`, liveTabIds: [9500 + index] },
+            { logicalId: `perf-g${index}-c1`, title: `Perf Child ${index}-1`, liveTabIds: [9600 + index] }
+        ]
+    }));
+    const { view, renderer, session } = await loadView({ groupDefs, sessionCount: 0, maxCachedItems: 200, pageSize: 100 });
+    const transport = session.transport;
+    const loadedChildId = [...view.rowsByLogicalId.keys()].find(id => /-c\d$/.test(id) && renderer.rows.has(id));
+    assert.ok(loadedChildId, 'a hydrated child row is rendered for the ordinary delta check');
+    view.containers = new CountingMap(view.containers);
+    const requestsBefore = transport.messages.length;
+    const fullRendersBefore = renderer.fullRenders;
+    const domBefore = view.getDomRowCount();
+
+    view.containers.reset();
+    const loaded = view.getLoadedNode(loadedChildId);
+    const metadataSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed',
+        upserts: [{ ...loaded, title: 'Renamed in place', revision: loaded.revision + 1 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(metadataSummary.patchedRows, 1);
+    assert.equal(view.containers.iterationCount, 0, 'metadata delta must not iterate the loaded-container cache');
+    assert.equal(transport.messages.length, requestsBefore, 'metadata delta emits zero transport requests');
+
+    view.containers.reset();
+    const deleteSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed', corrective: true,
+        upserts: [], moved: [], deleted: [{ logicalId: loadedChildId, revision: loaded.revision + 2 }],
+        liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(deleteSummary.deletedRows, 1);
+    assert.equal(view.containers.iterationCount, 0, 'single-tab delete must not iterate the loaded-container cache or trim scan');
+    assert.equal(transport.messages.length, requestsBefore, 'single-tab delete emits zero transport requests');
+    assert.equal(renderer.fullRenders, fullRendersBefore, 'ordinary row delete does not full-render');
+    assert.ok(view.getCachedRowCount() <= 200);
+    assert.ok(view.getDomRowCount() <= Math.max(domBefore, 61));
+    assert.equal(view.rowsByLogicalId.has(loadedChildId), false);
+    assert.equal(session.nodeById.has(loadedChildId), true);
+});

@@ -786,13 +786,30 @@ export class LogicalRepository {
         }
     }
 
-    #emitPlanEvents(plan) {
+    /**
+     * Projects one committed plan into a complete, deduplicated event batch.
+     * Explicit node events win first; remaining committed nodeChanges (notably ancestor group counter
+     * updates from #adjustCounters) become node-upsert events so unhydrated/collapsed sidebars stay exact.
+     * The same batch sequence and a final actionComplete marker let SessionEventBridge coalesce the action
+     * into one sidebar delta without changing the public per-event listener contract.
+     */
+    #emitPlanEvents(plan, { actionSeq = null } = {}) {
         const outboxChanged = plan.outboxChanges.size > 0;
-        const emit = (event, durabilityState = 'committed') => this.#emit({ ...event, outboxChanged }, durabilityState);
+        const prepared = [];
+        const emit = (event, durabilityState = 'committed') => prepared.push({ event, durabilityState });
         const emittedNodeIds = new Set();
+        const deletedNodeIds = new Set();
+        for (const spec of plan.nodeEventSpecs) {
+            if (spec.type === 'node-delete') deletedNodeIds.add(spec.logicalId);
+        }
+        for (const logicalId of plan.nodeChanges.keys()) {
+            if (plan.nodeChanges.get(logicalId) === null) deletedNodeIds.add(logicalId);
+        }
         for (const spec of plan.nodeEventSpecs) {
             const finalNode = plan.nodeChanges.has(spec.logicalId) ? plan.nodeChanges.get(spec.logicalId) : null;
             if (spec.type === 'node-delete') {
+                // A node deleted in this plan is never eligible for a same-commit upsert and its delete is emitted once.
+                if (emittedNodeIds.has(spec.logicalId)) continue;
                 const { deletedNode, ...deleteExtra } = spec.extra;
                 const oldNode = deletedNode ?? null;
                 emit({
@@ -807,7 +824,7 @@ export class LogicalRepository {
                 emittedNodeIds.add(spec.logicalId);
                 continue;
             }
-            if (!finalNode) continue;
+            if (!finalNode || deletedNodeIds.has(spec.logicalId) || emittedNodeIds.has(spec.logicalId)) continue;
             const { deletedNode: _deletedNode, ...extra } = spec.extra;
             emit({
                 type: spec.type,
@@ -820,7 +837,7 @@ export class LogicalRepository {
             emittedNodeIds.add(spec.logicalId);
         }
         for (const logicalId of plan.relabeledExistingIds) {
-            if (emittedNodeIds.has(logicalId)) continue;
+            if (emittedNodeIds.has(logicalId) || deletedNodeIds.has(logicalId)) continue;
             const finalNode = plan.nodeChanges.get(logicalId);
             if (!finalNode) continue;
             emit({
@@ -831,6 +848,22 @@ export class LogicalRepository {
                 node: clone(finalNode),
                 relabelOnly: true
             });
+            emittedNodeIds.add(logicalId);
+        }
+        // Complete projection: any remaining live nodeChanges record was changed in this committed plan
+        // (for example an ancestor group's childCount/logicalTabCount updated by #adjustCounters, whose
+        // revision intentionally does not change) and must reach the sidebar as a node upsert exactly once.
+        for (const [logicalId, finalNode] of plan.nodeChanges) {
+            if (!finalNode || emittedNodeIds.has(logicalId) || deletedNodeIds.has(logicalId)) continue;
+            emit({
+                type: 'node-upsert',
+                logicalId,
+                sessionId: finalNode.sessionId,
+                revision: finalNode.revision,
+                node: clone(finalNode),
+                counterUpdate: true
+            });
+            emittedNodeIds.add(logicalId);
         }
         for (const [sessionId, session] of plan.sessionChanges) {
             if (!session) {
@@ -861,6 +894,16 @@ export class LogicalRepository {
             });
         }
         for (const event of plan.directEvents) emit(event);
+        for (let index = 0; index < prepared.length; index += 1) {
+            const { event, durabilityState } = prepared[index];
+            this.#emit({
+                ...event,
+                outboxChanged,
+                ...(actionSeq !== null ? { actionSeq } : {}),
+                // The marker on the last event lets the bridge flush synchronously after the final event of this commit.
+                ...(actionSeq !== null && index === prepared.length - 1 ? { actionComplete: true } : {})
+            }, durabilityState);
+        }
     }
 
     /**
@@ -875,7 +918,7 @@ export class LogicalRepository {
         this.#nextActionSeq += 1;
         this.#nextOutboxSeq = nextOutboxSeq;
         this.#applyPlanToCaches(plan);
-        this.#emitPlanEvents(plan);
+        this.#emitPlanEvents(plan, { actionSeq: seq });
         const committed = Promise.resolve();
         return {
             seq,
@@ -1502,6 +1545,17 @@ export class LogicalRepository {
             nodeKind: current.kind,
             deletedNode: clone(current)
         });
+        // Product rule: deleting the last child tab of a supported flat (session-root-owned) group
+        // auto-deletes the now-empty group in the same plan/transaction. Move-out and explicit group
+        // deletion do not trigger this rule; saved-only siblings keep childCount > 0 and preserve the group.
+        if (current.kind === 'tab' && current.containerId !== current.sessionId) {
+            const parentGroup = await this.#getPlanNode(plan, current.containerId);
+            if (parentGroup && parentGroup.kind === 'group'
+                && parentGroup.containerId === parentGroup.sessionId
+                && Number.isSafeInteger(parentGroup.childCount) && parentGroup.childCount <= 0) {
+                await this.#deleteSingleNode(plan, parentGroup);
+            }
+        }
         return mapping;
     }
 

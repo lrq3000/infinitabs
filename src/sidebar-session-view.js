@@ -113,6 +113,9 @@ function groupDisplay(node) {
 }
 
 export class SidebarSessionView {
+    // Complete committed delta batch currently being applied; helpers defer structural/full renders until it finishes.
+    #deltaBatch = null;
+
     /**
      * @param {object} options
      * @param {(message: object) => Promise<any>} options.sendMessage Injected runtime transport.
@@ -230,6 +233,7 @@ export class SidebarSessionView {
         this.pageLoadsInFlight = new Map();
         // Map<groupId, symbol>: generation-safe so a stale operation can never clear a newer hydration slot.
         this.groupHydrationInFlight = new Map();
+        this.#deltaBatch = null;
         this.metaRefreshInFlight = false;
         this.countsStale = false;
         this.staleContainers = new Set();
@@ -502,6 +506,16 @@ export class SidebarSessionView {
         // Committed corrective state (journal rollback) overrides optimistic pending state even with an older revision.
         const authoritative = message.corrective === true || message.durabilityState === 'committed';
         summary.authoritative = authoritative;
+        const batch = {
+            structuralRequested: false,
+            structuralAffectedIds: new Set(),
+            fullRenderRequested: false,
+            fullRenderOptions: null,
+            liveOnlyStructureDirty: false,
+            authoritativeGroupUpsertIds: new Set(),
+            touchedContainers: new Set()
+        };
+        this.#deltaBatch = batch;
 
         // Session metadata arrives with active changes and renames; merge only compact fields.
         let reconciledCounts = false;
@@ -569,6 +583,15 @@ export class SidebarSessionView {
             }
         }
 
+        // Commit the deferred derived structure/render pass once for the complete delta batch.
+        this.#deltaBatch = null;
+        if (batch.fullRenderRequested) {
+            this.#renderWindow(batch.fullRenderOptions ?? { force: true });
+            summary.fullRenders += 1;
+        } else if (batch.structuralRequested || (this.liveOnly && batch.liveOnlyStructureDirty)) {
+            this.#applyRenderedStructuralChange({ affectedLogicalIds: batch.structuralAffectedIds, summary });
+        }
+
         if (this.searchState.active && this.searchState.query && summary.needsRefresh) {
             // A delta whose row is not in the current search page is resolved by the sidebar's passive search refresh.
             summary.needsRefresh = false;
@@ -577,9 +600,11 @@ export class SidebarSessionView {
 
         if (summary.needsRefresh) this.#scheduleViewportRefresh();
         if (reconciledCounts) this.#syncWindowMetrics();
-        if (summary.patchedRows > 0 || summary.insertedRows > 0 || summary.movedRows > 0 || summary.deletedRows > 0
-            || summary.movedRows > 0 || summary.fullRenders > 0) {
-            this.#trimCaches();
+        // Ordinary deltas never run the full-cache #trimCaches scan. If an insertion pushed over the cap,
+        // trim only the touched containers; fall back to the global bounded trim only if that cannot restore the cap.
+        if (this.rowsByLogicalId.size > this.maxCachedItems) {
+            this.#trimTouchedContainers(batch.touchedContainers);
+            if (this.rowsByLogicalId.size > this.maxCachedItems) this.#trimCaches();
         }
         return summary;
     }
@@ -664,20 +689,36 @@ export class SidebarSessionView {
         container.childCount = Math.max(0, container.childCount + delta);
     }
 
+    /**
+     * Updates one group counter record in place without scanning every loaded container. The group's parent
+     * container is directly addressed through its cached containerId; the cache and loaded occurrence are
+     * both updated so later flattening and patch helpers see one coherent value.
+     */
     #adjustGroupNodeCounters(groupLogicalId, { childDelta = 0, tabDelta = 0 } = {}) {
         if (!groupLogicalId) return;
-        const update = node => {
-            if (!node || node.logicalId !== groupLogicalId || node.kind !== 'group') return;
+        // Committed batches carry the authoritative ancestor group node (same revision, updated counters).
+        // Local optimistic counter deltas must not double-apply after that authoritative record was merged.
+        if (this.#deltaBatch?.authoritativeGroupUpsertIds?.has(groupLogicalId)) return;
+        const targets = [];
+        const cached = this.rowsByLogicalId.get(groupLogicalId);
+        if (cached) targets.push(cached);
+        const parentContainerId = cached?.containerId ?? null;
+        if (parentContainerId) {
+            const parent = this.containers.get(parentContainerId);
+            const item = parent?.items.find(candidate => candidate.logicalId === groupLogicalId);
+            if (item && item !== cached) targets.push(item);
+        }
+        for (const result of this.searchState.results) {
+            if (result.logicalId === groupLogicalId) targets.push(result);
+        }
+        for (const node of targets) {
+            if (!node || node.logicalId !== groupLogicalId || node.kind !== 'group') continue;
             if (childDelta && Number.isSafeInteger(node.childCount)) {
                 node.childCount = Math.max(0, node.childCount + childDelta);
             }
             if (tabDelta && Number.isSafeInteger(node.logicalTabCount)) {
                 node.logicalTabCount = Math.max(0, node.logicalTabCount + tabDelta);
             }
-        };
-        update(this.rowsByLogicalId.get(groupLogicalId));
-        for (const candidate of this.containers.values()) {
-            for (const item of candidate.items) update(item);
         }
     }
 
@@ -701,12 +742,18 @@ export class SidebarSessionView {
         }
     }
 
-    #findCachedContainerItem(logicalId) {
-        for (const container of this.containers.values()) {
-            const index = container.items.findIndex(item => item.logicalId === logicalId);
-            if (index !== -1) return { container, index, node: container.items[index] };
-        }
-        return null;
+    /**
+     * Locates one loaded container occurrence by direct containerId lookup (O(page size) at most, never a
+     * scan over all loaded containers). The caller supplies the cached node's containerId on the ordinary path.
+     */
+    #findCachedContainerItem(logicalId, containerHint = null) {
+        const containerId = containerHint ?? this.rowsByLogicalId.get(logicalId)?.containerId ?? null;
+        if (!containerId) return null;
+        const container = this.containers.get(containerId);
+        if (!container) return null;
+        const index = container.items.findIndex(item => item.logicalId === logicalId);
+        if (index === -1) return null;
+        return { container, index, node: container.items[index] };
     }
 
     /** True when an authoritative/upstream node fits inside a bounded loaded container window without a scan. */
@@ -729,7 +776,7 @@ export class SidebarSessionView {
         if (!node) return;
         const logicalId = node.logicalId;
         const cached = this.rowsByLogicalId.get(logicalId) ?? null;
-        const currentItem = this.#findCachedContainerItem(logicalId);
+        const currentItem = this.#findCachedContainerItem(logicalId, cached?.containerId ?? null);
         const searchIndex = this.searchState.results.findIndex(item => item.logicalId === logicalId);
         const searchNode = searchIndex !== -1 ? this.searchState.results[searchIndex] : null;
         const known = cached ?? currentItem?.node ?? searchNode ?? null;
@@ -744,6 +791,13 @@ export class SidebarSessionView {
             ...node,
             liveTabIds: Array.isArray(node.liveTabIds) ? [...node.liveTabIds] : [...(known?.liveTabIds ?? [])]
         };
+        if (authoritative && this.#deltaBatch && merged.kind === 'group') {
+            this.#deltaBatch.authoritativeGroupUpsertIds.add(logicalId);
+        }
+        if (this.liveOnly && this.#deltaBatch && (merged.kind === 'group' || known?.kind === 'group')) {
+            // Group counter upserts may change derived Live Only header visibility; reconcile once after the batch.
+            this.#deltaBatch.liveOnlyStructureDirty = true;
+        }
         if (this.searchState.active && this.searchState.query && (searchIndex !== -1 || nodeMatchesQuery(merged, this.searchState.query))) {
             const stillMatches = nodeMatchesQuery(merged, this.searchState.query)
                 && (!this.liveOnly || (merged.liveTabIds?.length ?? 0) > 0);
@@ -810,6 +864,7 @@ export class SidebarSessionView {
             if (loadedTarget && this.#fitsLoadedContainerWindow(loadedTarget, merged)) {
                 this.#cacheNode(merged);
                 this.#insertNodeIntoLoadedContainer(merged, loadedTarget, { anchorLogicalId: null, relation: null });
+                this.#deltaBatch?.touchedContainers.add(loadedTarget.containerId);
                 this.#accountContainerInsertion(loadedTarget, merged);
                 this.#applyRenderedStructuralChange({ affectedLogicalIds: new Set([logicalId]), summary });
                 return;
@@ -824,12 +879,12 @@ export class SidebarSessionView {
             const previousCount = this.#flattenRootRows().length;
             this.#insertNodeIntoLoadedContainer(merged, loadedTarget, { anchorLogicalId: null, relation: null });
             this.#cacheNode(merged);
+            this.#deltaBatch?.touchedContainers.add(loadedTarget.containerId);
             // New node increments the real container total and owning group node counters; trimming never does.
             this.#accountContainerInsertion(loadedTarget, merged);
             this.#applyRenderedStructuralChange({ affectedLogicalIds: new Set([logicalId]), summary });
             if (previousCount === 0 && this.lastRenderedRows.length === 0) {
-                this.#renderWindow({ force: true });
-                summary.fullRenders += 1;
+                this.#queueFullRender(summary);
             }
             return;
         }
@@ -846,13 +901,15 @@ export class SidebarSessionView {
     #applyMove(move, summary, { authoritative = false } = {}) {
         if (!move || typeof move.logicalId !== 'string') return;
         const logicalId = move.logicalId;
-        const currentItem = this.#findCachedContainerItem(logicalId);
-        const known = this.rowsByLogicalId.get(logicalId) ?? currentItem?.node ?? null;
+        const cachedNode = this.rowsByLogicalId.get(logicalId) ?? null;
+        const currentItem = this.#findCachedContainerItem(logicalId, cachedNode?.containerId ?? null);
+        const known = cachedNode ?? currentItem?.node ?? null;
         const knownRevision = Number.isSafeInteger(known?.revision) ? known.revision : -1;
         const incomingRevision = Number.isSafeInteger(move.revision) ? move.revision : knownRevision;
         const deletedRevision = this.deletedRevisions.get(logicalId);
         if (!this.#shouldApplyRevision(logicalId, incomingRevision, knownRevision, { authoritative, deletedRevision })) return;
         if (authoritative) this.deletedRevisions.delete(logicalId);
+        if (this.liveOnly && this.#deltaBatch) this.#deltaBatch.liveOnlyStructureDirty = true;
         if (!known) {
             // The move references a row outside the loaded window: mark target stale without fetching N.
             const target = move.containerId ? this.containers.get(move.containerId) : null;
@@ -940,7 +997,10 @@ export class SidebarSessionView {
             relation,
             appendAtEnd
         });
-        if (movingBetweenContainers) this.#accountContainerInsertion(targetContainer, movedNode);
+        if (movingBetweenContainers) {
+            this.#accountContainerInsertion(targetContainer, movedNode);
+            this.#deltaBatch?.touchedContainers.add(targetContainerId);
+        }
         this.rowsByLogicalId.set(logicalId, movedNode);
         if (tailUnknown) {
             // The loaded page does not contain the true container tail; reload the bounded end page even if already loaded.
@@ -970,6 +1030,13 @@ export class SidebarSessionView {
      * and moved rows are repositioned with insertBefore against their semantic anchor row.
      */
     #applyRenderedStructuralChange({ affectedLogicalIds = new Set(), summary = null } = {}) {
+        if (this.#deltaBatch) {
+            // A committed delta batch reconciles derived DOM structure once after every row/counter/live change is applied.
+            this.#deltaBatch.structuralRequested = true;
+            if (summary) this.#deltaBatch.summary = summary;
+            for (const logicalId of affectedLogicalIds) this.#deltaBatch.structuralAffectedIds.add(logicalId);
+            return;
+        }
         const newPlan = this.#computeRenderPlan();
         const newRows = newPlan.rows;
         const newById = new Map(newRows.map(row => [row.logicalId, row]));
@@ -1029,11 +1096,22 @@ export class SidebarSessionView {
         }
     }
 
+    /** Defers a full render until the current committed delta batch finishes, collapsing multiple requests into one. */
+    #queueFullRender(summary, options = { force: true }) {
+        if (this.#deltaBatch) {
+            this.#deltaBatch.fullRenderRequested = true;
+            this.#deltaBatch.fullRenderOptions = options;
+            return;
+        }
+        this.#renderWindow(options);
+        if (summary) summary.fullRenders += 1;
+    }
+
     #applyDelete(deleted, summary, { authoritative = false } = {}) {
         if (!deleted || typeof deleted.logicalId !== 'string') return;
         const logicalId = deleted.logicalId;
         const cached = this.rowsByLogicalId.get(logicalId) ?? null;
-        const currentItem = this.#findCachedContainerItem(logicalId);
+        const currentItem = this.#findCachedContainerItem(logicalId, cached?.containerId ?? null);
         const known = cached ?? currentItem?.node ?? null;
         const knownRevision = Number.isSafeInteger(known?.revision) ? known.revision : -1;
         const incomingRevision = Number.isSafeInteger(deleted.revision) ? deleted.revision : knownRevision;
@@ -1042,6 +1120,7 @@ export class SidebarSessionView {
             authoritative,
             deletedRevision: previousDeleted
         })) return;
+        if (this.liveOnly && this.#deltaBatch) this.#deltaBatch.liveOnlyStructureDirty = true;
         // Tombstone the next revision so a late pending upsert cannot resurrect a committed/corrective delete;
         // an authoritative committed upsert for the same id clears this tombstone in #applyUpsert.
         const tombstoneRevision = Math.max(incomingRevision, knownRevision >= 0 ? knownRevision + 1 : incomingRevision);
@@ -1061,7 +1140,7 @@ export class SidebarSessionView {
             currentItem.container.items.splice(currentItem.index, 1);
             this.#accountContainerRemoval(currentItem.container, currentItem.node);
         } else {
-            this.#removeNodeFromContainersWithoutCounters(logicalId);
+            this.#removeNodeFromContainersWithoutCounters(logicalId, parentContainerId);
             if (parentContainer) {
                 this.#accountContainerRemoval(parentContainer, known);
             } else if (!known) {
@@ -1088,14 +1167,12 @@ export class SidebarSessionView {
                 summary.deletedRows += 1;
                 this.#syncWindowMetrics();
             } else {
-                this.#renderWindow({ force: true });
-                summary.fullRenders += 1;
+                this.#queueFullRender(summary);
             }
         } else if (root) {
             // Deleted offscreen loaded row changes the bounded scrollbar estimate only; no DOM row is touched.
             this.#syncWindowMetrics();
         }
-        this.#trimCaches();
     }
 
     #rowsContainingDeletedSubtree(logicalId) {
@@ -1118,20 +1195,13 @@ export class SidebarSessionView {
     /** Removes a deleted group container and all cached descendant rows/containers so repeated deletes cannot leak. */
     #pruneDeletedGroupSubtree(groupLogicalId) {
         const container = this.containers.get(groupLogicalId);
-        if (container) {
-            for (const item of container.items) {
-                if (item.kind === 'group') this.#pruneDeletedGroupSubtree(item.logicalId);
-                const stillReferenced = this.#isIdReferencedExcluding(item.logicalId, groupLogicalId);
-                if (!stillReferenced) this.rowsByLogicalId.delete(item.logicalId);
-            }
-            this.containers.delete(groupLogicalId);
+        if (!container) return;
+        for (const item of [...container.items]) {
+            if (item.kind === 'group') this.#pruneDeletedGroupSubtree(item.logicalId);
+            const cached = this.rowsByLogicalId.get(item.logicalId);
+            if (!cached || cached.containerId === groupLogicalId) this.rowsByLogicalId.delete(item.logicalId);
         }
-        if (!this.#isIdReferenced(groupLogicalId)) this.rowsByLogicalId.delete(groupLogicalId);
-        for (const staleContainer of [...this.containers.keys()]) {
-            if (staleContainer !== this.rootContainerId && !this.rowsByLogicalId.has(staleContainer)) {
-                this.containers.delete(staleContainer);
-            }
-        }
+        this.containers.delete(groupLogicalId);
     }
 
     #isIdReferencedExcluding(logicalId, excludedContainerId) {
@@ -1142,11 +1212,13 @@ export class SidebarSessionView {
         return false;
     }
 
-    #removeNodeFromContainersWithoutCounters(logicalId) {
-        for (const container of this.containers.values()) {
-            const index = container.items.findIndex(item => item.logicalId === logicalId);
-            if (index !== -1) container.items.splice(index, 1);
-        }
+    #removeNodeFromContainersWithoutCounters(logicalId, containerHint = null) {
+        const containerId = containerHint ?? this.rowsByLogicalId.get(logicalId)?.containerId ?? null;
+        if (!containerId) return;
+        const container = this.containers.get(containerId);
+        if (!container) return;
+        const index = container.items.findIndex(item => item.logicalId === logicalId);
+        if (index !== -1) container.items.splice(index, 1);
     }
 
     #applyLiveChange(entry, summary, { authoritative = false } = {}) {
@@ -1164,13 +1236,17 @@ export class SidebarSessionView {
         if (searchNode && searchNode !== known) searchNode.liveTabIds = [...liveTabIds];
         const cached = this.rowsByLogicalId.get(logicalId);
         if (cached) cached.liveTabIds = [...liveTabIds];
-        for (const container of this.containers.values()) {
-            const item = container.items.find(candidate => candidate.logicalId === logicalId);
+        // Only the owning loaded container(s) can hold this row; direct lookup avoids scanning every container.
+        const containerHints = new Set();
+        if (known?.containerId) containerHints.add(known.containerId);
+        if (cached?.containerId) containerHints.add(cached.containerId);
+        for (const containerId of containerHints) {
+            const container = this.containers.get(containerId);
+            const item = container?.items.find(candidate => candidate.logicalId === logicalId);
             if (item) item.liveTabIds = [...liveTabIds];
         }
         if (this.liveOnly && wasLive !== (liveTabIds.length > 0)) {
-            this.#renderWindow({ force: true });
-            summary.fullRenders += 1;
+            this.#queueFullRender(summary);
             if (this.searchState.active && this.searchState.query) summary.searchNeedsRerun = true;
             return;
         }
@@ -1547,6 +1623,9 @@ export class SidebarSessionView {
      */
     #flattenGroupNode(node, { depth = 0, out = [], headerRow = 0 } = {}) {
         const display = groupDisplay(node);
+        // In Live Only, authoritative zero declared children proves there are no mounted descendants even
+        // when the group is collapsed or its child page was never hydrated; hide its header immediately.
+        if (this.liveOnly && Number.isSafeInteger(node.childCount) && node.childCount <= 0) return headerRow;
         const collapsed = this.collapsedGroups.has(node.logicalId);
         const childContainer = this.containers.get(node.logicalId);
         const childRows = [];
@@ -2608,6 +2687,94 @@ export class SidebarSessionView {
     /** Loads the single active native tab mapping metadata for callers needing the bridge's activeNativeTabId. */
     getActiveNativeTabId() {
         return this.meta?.activeNativeTabId ?? null;
+    }
+
+    #protectedCacheIds() {
+        const protectedIds = new Set(this.lastRenderedRows.map(row => row.logicalId));
+        for (const id of [...protectedIds]) {
+            let node = this.rowsByLogicalId.get(id);
+            let guard = 0;
+            while (node && node.containerId !== this.rootContainerId && guard < 20) {
+                protectedIds.add(node.containerId);
+                node = this.rowsByLogicalId.get(node.containerId);
+                guard += 1;
+            }
+        }
+        return protectedIds;
+    }
+
+    /** Drops one far-end loaded item from a directly addressed container without scanning every container. */
+    #trimOneContainerItem(container) {
+        if (!container || container.items.length === 0) return false;
+        const protectedIds = this.#protectedCacheIds();
+        const isRoot = container.containerId === this.rootContainerId;
+        let tryIndexes;
+        if (isRoot) {
+            const preferFront = this.lastRenderedRange.startRow > this.rootWindowStartRow;
+            tryIndexes = preferFront ? [0, container.items.length - 1] : [container.items.length - 1, 0];
+        } else {
+            tryIndexes = [container.items.length - 1, 0];
+        }
+        for (const index of tryIndexes) {
+            const item = container.items[index];
+            if (!item || protectedIds.has(item.logicalId)) continue;
+            const [removed] = container.items.splice(index, 1);
+            if (!removed) continue;
+            const flattenCount = this.#flattenContainerForSingle(removed);
+            if (removed.kind === 'group') {
+                const childContainer = this.containers.get(removed.logicalId);
+                if (childContainer) {
+                    for (const child of childContainer.items) {
+                        const cachedChild = this.rowsByLogicalId.get(child.logicalId);
+                        if (!cachedChild || cachedChild.containerId === removed.logicalId) {
+                            this.rowsByLogicalId.delete(child.logicalId);
+                        }
+                    }
+                    this.containers.delete(removed.logicalId);
+                }
+            }
+            const cached = this.rowsByLogicalId.get(removed.logicalId);
+            if (!cached || cached.containerId === container.containerId) {
+                this.rowsByLogicalId.delete(removed.logicalId);
+            }
+            if (isRoot) {
+                if (index === 0) {
+                    container.hasMoreBefore = container.hasMoreBefore || true;
+                    this.rootWindowStartRow = Math.max(0, this.rootWindowStartRow + flattenCount);
+                } else {
+                    container.hasMoreAfter = container.hasMoreAfter || true;
+                }
+            } else if (index === 0) {
+                container.hasMoreBefore = true;
+            } else {
+                container.hasMoreAfter = true;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** Restores the cache cap by trimming only containers touched by the current delta when possible. */
+    #trimTouchedContainers(touchedContainers) {
+        if (!touchedContainers || touchedContainers.size === 0) return;
+        const containers = [];
+        for (const containerId of touchedContainers) {
+            const container = this.containers.get(containerId);
+            if (container && container.items.length > 0) containers.push(container);
+        }
+        let guard = 0;
+        const exportLimit = Math.max(this.maxCachedItems * 2, 16);
+        while (this.rowsByLogicalId.size > this.maxCachedItems && guard < exportLimit) {
+            guard += 1;
+            let trimmed = false;
+            for (const container of containers) {
+                if (this.#trimOneContainerItem(container)) {
+                    trimmed = true;
+                    break;
+                }
+            }
+            if (!trimmed) break;
+        }
     }
 
     #cancelPendingTimers() {
