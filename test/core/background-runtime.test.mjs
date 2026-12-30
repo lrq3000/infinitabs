@@ -641,6 +641,30 @@ test('legacy migration dynamic seam runs after live windows bind in background, 
     assert.equal(sumBookmarkCalls(chrome), 0);
 });
 
+test('runtime generates a fresh workerEpoch per init and serves GET_SESSION_SYNC through the allowlisted bridge query', async () => {
+    const chrome = new FakeChrome({ windows: [] });
+    const { runtime } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    const firstEpoch = runtime.workerEpoch;
+    assert.equal(typeof firstEpoch, 'string');
+    assert.ok(firstEpoch.length > 0);
+    chrome.addWindow({ id: 1 });
+    const sessionReceipt = await runtime.repository.createSession({ name: 'Runtime Sync' });
+    await sessionReceipt.materialized;
+    await runtime.sessionService.bindWindowToSession(1, sessionReceipt.value.sessionId, { syncLive: false });
+    const reply = await runtime.handleMessage({ type: 'GET_SESSION_SYNC', windowId: 1 });
+    assert.equal(reply.sessionId, sessionReceipt.value.sessionId);
+    assert.equal(reply.workerEpoch, firstEpoch);
+    assert.ok(Number.isSafeInteger(reply.sessionSeq) && reply.sessionSeq >= 1);
+    assert.equal(await runtime.handleMessage({ type: 'GET_SESSION_SYNC', windowId: 99 }), null);
+
+    const secondChrome = new FakeChrome({ windows: [] });
+    const { runtime: secondRuntime } = createRuntime({ chrome: secondChrome });
+    await secondRuntime.init({ isInstallation: true });
+    assert.equal(typeof secondRuntime.workerEpoch, 'string');
+    assert.notEqual(secondRuntime.workerEpoch, firstEpoch, 'each worker init receives a distinct epoch');
+});
+
 test('bridge queries delegate by explicit type allowlist and decorate liveTabIds; unbound GET_SESSION_META keeps null', async () => {
     const chrome = new FakeChrome({ windows: [] });
     const { runtime } = createRuntime({ chrome });

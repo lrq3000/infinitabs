@@ -161,6 +161,10 @@ export class SessionService {
             const payload = this.#buildStatePayload(draft, changed);
             if (Object.keys(payload).length > 0) await this.storage.set(payload);
             this.#commitStateDraftToMemory(draft, changed);
+            // History/favorites selectors live in every extension window; broadcast only when those keys actually changed.
+            if (changed.has('workspaceHistory') || changed.has('favoriteWorkspaces')) {
+                await this.#notifyHistoryUpdatedSafely();
+            }
             return result;
         });
     }
@@ -1449,6 +1453,16 @@ export class SessionService {
             await bridge.notifySessionListChanged();
         } catch (error) {
             console.warn('[SessionService] Session list notification failed', error);
+        }
+    }
+
+    async #notifyHistoryUpdatedSafely() {
+        const bridge = this.eventBridge;
+        if (!bridge || typeof bridge.notifyHistoryUpdated !== 'function') return;
+        try {
+            await bridge.notifyHistoryUpdated();
+        } catch (error) {
+            console.warn('[SessionService] Workspace history notification failed', error);
         }
     }
 }

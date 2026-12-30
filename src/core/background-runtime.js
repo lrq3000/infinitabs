@@ -41,10 +41,15 @@ import { WORD_LIST } from '../words.js';
 
 const BRIDGE_QUERY_TYPES = new Set([
     'GET_SESSION_META',
+    'GET_SESSION_SYNC',
     'GET_CONTAINER_PAGE',
     'GET_LOGICAL_ITEMS',
     'GET_SESSIONS_LIST'
 ]);
+
+const createWorkerEpoch = () => (typeof globalThis.crypto?.randomUUID === 'function'
+    ? globalThis.crypto.randomUUID()
+    : `worker-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 
 const SHADOW_MESSAGE_TYPES = new Set([
     'GET_BOOKMARK_SHADOW_STATUS',
@@ -321,6 +326,7 @@ export class BackgroundRuntime {
     #shadowMigrationFence = false;
     #workspaceTimer;
     #storageChangeHandler;
+    #workerEpoch = null;
     #moveQueue = Promise.resolve();
     #windowBindingQueue = new Map();
     // CREATE_EMPTY_SESSION handoff: while the source window is being unloaded and rebound to
@@ -330,6 +336,11 @@ export class BackgroundRuntime {
 
     get initialized() {
         return this.#initialized;
+    }
+
+    /** Ephemeral epoch generated for the current worker core initialization (never persisted). */
+    get workerEpoch() {
+        return this.#workerEpoch;
     }
 
     /** Bounded current legacy-import status for sidebar queries and broadcasts (never contains bookmark/node lists). */
@@ -764,7 +775,12 @@ export class BackgroundRuntime {
         if (this.#initialized) return Promise.resolve(this);
         if (this.#initializing) return this.#initializing;
         this.#initOptions = { ...this.#initOptions, ...options };
+        // Each worker core initialization gets a fresh in-memory epoch; sessions start sequences at zero for it.
+        this.#workerEpoch = createWorkerEpoch();
         const attempt = (async () => {
+            if (this.repository && typeof this.repository.setWorkerEpoch === 'function') {
+                this.repository.setWorkerEpoch(this.#workerEpoch);
+            }
             if (!this.#coreServicesReady()) await this.#initializeCore(this.#initOptions);
             if (this.#startupRestorePending) {
                 await this.#restoreStartupWorkspace();
@@ -863,6 +879,9 @@ export class BackgroundRuntime {
             }
             if (!this.repository) {
                 this.repository = new LogicalRepository({ store: this.store, clock: this.clock });
+            }
+            if (this.#workerEpoch && typeof this.repository.setWorkerEpoch === 'function') {
+                this.repository.setWorkerEpoch(this.#workerEpoch);
             }
             await this.repository.init();
 

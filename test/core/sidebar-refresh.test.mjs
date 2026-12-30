@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 
 import { LogicalRepository } from '../../src/core/logical-repository.js';
 import { SessionEventBridge } from '../../src/core/session-event-bridge.js';
+import { buildSessionImportPlan } from '../../src/core/bookmark-importer.js';
 import { MemoryLogicalDriver } from '../helpers/memory-logical-driver.js';
 
 const createUuidFactory = (prefix = 'sr') => {
@@ -196,6 +197,45 @@ test('deleting the last tab of a flat group auto-deletes the emptied group atomi
     assert.ok(await repo.getNode(rootSibling.logicalId));
 });
 
+test('auto-delete checks real remaining children when a persisted group counter drifted low', async () => {
+    const { repo, driver } = await createHarness();
+    const session = await createSession(repo, 'Drifted Counters');
+    const group = await createGroup(repo, session.sessionId, 'Drifted Group');
+    const tabs = [];
+    for (const title of ['Drift One', 'Drift Two', 'Drift Three']) {
+        tabs.push(await createTab(repo, session.sessionId, group.logicalId, title));
+    }
+    // Simulate a pre-existing counter drift (for example concurrent native group events): store says 1 child while 3 exist.
+    await driver.runTransaction(['nodes'], 'readwrite', tx => {
+        tx.put('nodes', { ...group, childCount: 1, logicalTabCount: 1 });
+    });
+    await repo.reloadCacheFromStore();
+
+    // Sequential tab deletions must keep the group until its actual last child is removed, with no crash or orphan.
+    await repo.deleteNodes([tabs[0].logicalId]);
+    assert.ok(await repo.getNode(group.logicalId), 'drifted counter reaching zero must not delete a group with real remaining children');
+    assert.equal(await repo.getNode(tabs[1].logicalId) !== null, true);
+    await repo.deleteNodes([tabs[1].logicalId]);
+    assert.ok(await repo.getNode(group.logicalId));
+    await repo.deleteNodes([tabs[2].logicalId]);
+    assert.equal(await repo.getNode(group.logicalId), null, 'group auto-deletes after its actual last child');
+
+    // Group-subtree deletion must also survive the same drifted counter without failing partway through.
+    const bulkSession = await createSession(repo, 'Drifted Bulk');
+    const bulkGroup = await createGroup(repo, bulkSession.sessionId, 'Drifted Bulk Group');
+    const bulkTabs = [];
+    for (let index = 0; index < 8; index += 1) {
+        bulkTabs.push(await createTab(repo, bulkSession.sessionId, bulkGroup.logicalId, `Bulk Drift ${index}`));
+    }
+    await driver.runTransaction(['nodes'], 'readwrite', tx => {
+        tx.put('nodes', { ...bulkGroup, childCount: 2, logicalTabCount: 2 });
+    });
+    await repo.reloadCacheFromStore();
+    await repo.deleteGroupIncludingChildren(bulkGroup.logicalId);
+    assert.equal(await repo.getNode(bulkGroup.logicalId), null);
+    for (const tab of bulkTabs) assert.equal(await repo.getNode(tab.logicalId), null);
+});
+
 test('deleting several tabs including the last children auto-deletes their emptied group once', async () => {
     const { repo } = await createHarness();
     const session = await createSession(repo, 'Batch Auto Delete');
@@ -241,6 +281,167 @@ test('SessionEventBridge coalesces one committed action into one complete delta 
     assert.equal(message.sessionMeta.logicalTabCount, 1);
     assert.equal(message.upserts.some(node => node.logicalId === second.logicalId), false);
     void first;
+});
+
+test('session sync tokens increment once per committed action per affected session with zero IDB reads', async () => {
+    const { repo, driver, events } = await createHarness();
+    repo.setWorkerEpoch('epoch-a');
+    const source = await createSession(repo, 'Token Source');
+    const target = await createSession(repo, 'Token Target');
+    assert.deepEqual(repo.getSessionSyncToken(source.sessionId), { workerEpoch: 'epoch-a', sessionSeq: 1 });
+    assert.deepEqual(repo.getSessionSyncToken(target.sessionId), { workerEpoch: 'epoch-a', sessionSeq: 1 });
+    const tab = await createTab(repo, source.sessionId, source.sessionId, 'Token Tab');
+    assert.deepEqual(repo.getSessionSyncToken(source.sessionId), { workerEpoch: 'epoch-a', sessionSeq: 2 });
+    assert.equal(repo.getSessionSyncToken(target.sessionId).sessionSeq, 1, 'unaffected session sequence stays unchanged');
+
+    const originalRead = driver.read.bind(driver);
+    const originalReadAll = driver.readAll.bind(driver);
+    let idbReads = 0;
+    driver.read = async (...args) => { idbReads += 1; return originalRead(...args); };
+    driver.readAll = async (...args) => { idbReads += 1; return originalReadAll(...args); };
+    const beforeMoveSource = repo.getSessionSyncToken(source.sessionId);
+    const beforeMoveTarget = repo.getSessionSyncToken(target.sessionId);
+    assert.deepEqual(repo.getSessionSyncToken(source.sessionId), beforeMoveSource);
+    assert.equal(idbReads, 0, 'token lookup is an O(1) in-memory map read with zero IDB access');
+
+    events.length = 0;
+    await repo.moveNodes([tab.logicalId], target.sessionId, { endOfContainer: true });
+    const afterSource = repo.getSessionSyncToken(source.sessionId);
+    const afterTarget = repo.getSessionSyncToken(target.sessionId);
+    assert.equal(afterSource.sessionSeq, beforeMoveSource.sessionSeq + 1);
+    assert.equal(afterTarget.sessionSeq, beforeMoveTarget.sessionSeq + 1);
+    const actionEvents = events.filter(event => event.actionSeq !== undefined);
+    assert.ok(actionEvents.length > 0);
+    const moveEvent = actionEvents.find(event => event.type === 'node-move');
+    assert.ok(moveEvent);
+    assert.equal(moveEvent.workerEpoch, 'epoch-a');
+    assert.equal(moveEvent.sessionSeq, afterTarget.sessionSeq);
+    assert.equal(moveEvent.previousSessionSeq, afterSource.sessionSeq);
+    const sourceMetaEvent = actionEvents.find(event => event.type === 'session-meta' && event.sessionId === source.sessionId);
+    assert.equal(sourceMetaEvent.sessionSeq, afterSource.sessionSeq);
+    const targetMetaEvent = actionEvents.find(event => event.type === 'session-meta' && event.sessionId === target.sessionId);
+    assert.equal(targetMetaEvent.sessionSeq, afterTarget.sessionSeq);
+
+    // A new worker epoch resets the in-memory sequence map without touching persisted records.
+    repo.setWorkerEpoch('epoch-b');
+    assert.deepEqual(repo.getSessionSyncToken(source.sessionId), { workerEpoch: 'epoch-b', sessionSeq: 0 });
+});
+
+test('GET_SESSION_SYNC returns the current window/session token via O(1) in-memory lookup with no IDB reads', async () => {
+    const { repo, driver, bridge, binding } = await createBridgeHarness();
+    repo.setWorkerEpoch('sync-epoch');
+    const session = await createSession(repo, 'Sync Query');
+    const tab = await createTab(repo, session.sessionId, session.sessionId, 'Sync Tab');
+    void tab;
+    binding['77'] = session.sessionId;
+    const token = repo.getSessionSyncToken(session.sessionId);
+    assert.deepEqual(token, { workerEpoch: 'sync-epoch', sessionSeq: 2 });
+    const originalRead = driver.read.bind(driver);
+    const originalReadAll = driver.readAll.bind(driver);
+    let idbReads = 0;
+    driver.read = async (...args) => { idbReads += 1; return originalRead(...args); };
+    driver.readAll = async (...args) => { idbReads += 1; return originalReadAll(...args); };
+    const reply = await bridge.handleMessage({ type: 'GET_SESSION_SYNC', windowId: 77 });
+    assert.deepEqual(reply, { sessionId: session.sessionId, workerEpoch: 'sync-epoch', sessionSeq: 2 });
+    assert.equal(idbReads, 0, 'GET_SESSION_SYNC must not touch IndexedDB');
+    assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_SYNC', windowId: 999 }), null);
+    assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_SYNC', sessionId: session.sessionId }).then(value => value.workerEpoch), 'sync-epoch');
+    const meta = await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 77 });
+    assert.equal(meta.workerEpoch, 'sync-epoch');
+    assert.equal(meta.sessionSeq, 2);
+});
+
+test('adaptive delivery keeps small group deletion direct and replaces large bulk deletion with O(1) invalidation', async () => {
+    const { repo, bridge, messages, binding } = await createBridgeHarness();
+    const smallSession = await createSession(repo, 'Small Bulk');
+    const smallGroup = await createGroup(repo, smallSession.sessionId, 'Small Group');
+    await createTab(repo, smallSession.sessionId, smallGroup.logicalId, 'Small One');
+    await createTab(repo, smallSession.sessionId, smallGroup.logicalId, 'Small Two');
+    binding['51'] = smallSession.sessionId;
+    bridge.start();
+    messages.length = 0;
+    await repo.deleteGroupIncludingChildren(smallGroup.logicalId);
+    assert.equal(messages.length, 1);
+    assert.notEqual(messages[0].invalidation, true, 'small deletion keeps direct row deltas');
+    assert.equal(messages[0].deleted.length, 3);
+    assert.equal(messages[0].workerEpoch, repo.getSessionSyncToken(smallSession.sessionId).workerEpoch);
+    assert.equal(messages[0].sessionSeq, repo.getSessionSyncToken(smallSession.sessionId).sessionSeq);
+
+    const largeSession = await createSession(repo, 'Large Bulk');
+    const largeGroup = await createGroup(repo, largeSession.sessionId, 'Large Group');
+    for (let index = 0; index < 70; index += 1) {
+        await createTab(repo, largeSession.sessionId, largeGroup.logicalId, `Large ${index}`);
+    }
+    binding['52'] = largeSession.sessionId;
+    messages.length = 0;
+    await repo.deleteGroupIncludingChildren(largeGroup.logicalId);
+    assert.equal(messages.length, 1, 'large group deletion still publishes one message per bound window');
+    const bulkMessage = messages[0];
+    assert.equal(bulkMessage.invalidation, true);
+    assert.deepEqual(bulkMessage.upserts, []);
+    assert.deepEqual(bulkMessage.moved, []);
+    assert.deepEqual(bulkMessage.deleted, []);
+    assert.deepEqual(bulkMessage.liveChanges, []);
+    assert.equal(bulkMessage.sessionId, largeSession.sessionId);
+    assert.equal(bulkMessage.workerEpoch, repo.getSessionSyncToken(largeSession.sessionId).workerEpoch);
+    assert.equal(bulkMessage.sessionSeq, repo.getSessionSyncToken(largeSession.sessionId).sessionSeq);
+    assert.ok(JSON.stringify(bulkMessage).length < 1500, 'bulk invalidation payload is O(1)');
+
+    // Large session deletion also collapses to one invalidation carrying sessionDeleted.
+    const doomedSession = await createSession(repo, 'Doomed Large');
+    const doomedGroup = await createGroup(repo, doomedSession.sessionId, 'Doomed Group');
+    for (let index = 0; index < 70; index += 1) {
+        await createTab(repo, doomedSession.sessionId, doomedGroup.logicalId, `Doomed ${index}`);
+    }
+    binding['53'] = doomedSession.sessionId;
+    messages.length = 0;
+    await repo.deleteSession(doomedSession.sessionId);
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].invalidation, true);
+    assert.equal(messages[0].sessionDeleted, true);
+    assert.deepEqual(messages[0].deleted, []);
+    assert.ok(JSON.stringify(messages[0]).length < 1500);
+
+    // A small session deletion still carries sessionDeleted in a direct delta.
+    const smallDoomed = await createSession(repo, 'Doomed Small');
+    binding['54'] = smallDoomed.sessionId;
+    messages.length = 0;
+    await repo.deleteSession(smallDoomed.sessionId);
+    assert.equal(messages.length, 1);
+    assert.notEqual(messages[0].invalidation, true);
+    assert.equal(messages[0].sessionDeleted, true);
+});
+
+test('admin bookmark import publishes one bounded invalidation for a large session without an N-message storm', async () => {
+    const { repo, bridge, messages, binding } = await createBridgeHarness();
+    const plan = buildSessionImportPlan({
+        id: 'import-root',
+        title: 'Large Import',
+        children: Array.from({ length: 70 }, (_, index) => ({
+            id: `import-bm-${index}`,
+            title: `Imported ${index}`,
+            url: `https://imported-refresh.test/${index}`
+        }))
+    }, { createUuid: createUuidFactory('imported') });
+    const sessionId = plan.sessionPlan.sessionId;
+    binding['61'] = sessionId;
+    bridge.start();
+    messages.length = 0;
+    await repo.importBookmarkPlan(plan);
+    assert.equal(messages.length, 1, 'admin import emits one coalesced delta per bound window instead of per-node messages');
+    assert.equal(messages[0].invalidation, true);
+    assert.deepEqual(messages[0].upserts, []);
+    assert.equal(messages[0].sessionId, sessionId);
+    assert.ok(JSON.stringify(messages[0]).length < 1500);
+    assert.ok(repo.getSessionSyncToken(sessionId).sessionSeq >= 1);
+});
+
+test('SessionEventBridge sends HISTORY_UPDATED notifications for workspace history/favorites refreshes', async () => {
+    const { bridge, messages } = await createBridgeHarness();
+    assert.equal(typeof bridge.notifyHistoryUpdated, 'function');
+    messages.length = 0;
+    await bridge.notifyHistoryUpdated();
+    assert.deepEqual(messages, [{ type: 'HISTORY_UPDATED' }]);
 });
 
 test('SessionEventBridge batch projects source-session group counter updates with crossSessionMoveOut', async () => {

@@ -59,6 +59,7 @@ jobs:
         run: |
           python test/verify_sidebar_core_deltas.py --headless --artifacts-dir evidence
           python test/verify_sidebar_group_visibility.py --headless --artifacts-dir evidence
+          python test/verify_sidebar_refresh.py --headless --artifacts-dir evidence
           python test/verify_sidebar_autoscroll.py --headless --artifacts-dir evidence
           python test/verify_search_highlight.py --artifacts-dir evidence
           python test/verify_bookmark_shadow_settings.py --artifacts-dir evidence

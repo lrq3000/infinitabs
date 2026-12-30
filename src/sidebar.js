@@ -68,6 +68,26 @@ let lastServerSearchQuery = '';
 let lastServerSearchToken = null;
 let legacyImportStatusView = null;
 let legacyImportStatusToken = 0;
+// Mutating sidebar actions whose reply triggers a cheap worker sync-token check (no reconcile on match).
+const SYNC_CHECK_ACTION_TYPES = new Set([
+    'ADD_NEW_TAB',
+    'UNMOUNT_LOGICAL_TAB',
+    'UNMOUNT_ALL_EXCEPT',
+    'DELETE_LOGICAL_TAB',
+    'FOCUS_OR_MOUNT_TAB',
+    'MOVE_LOGICAL_TABS',
+    'DELETE_LOGICAL_GROUP',
+    'DELETE_MOUNTED_TABS_IN_GROUP',
+    'CREATE_LOGICAL_GROUP',
+    'CREATE_GROUP',
+    'UPDATE_LOGICAL_GROUP',
+    'UPDATE_GROUP_META',
+    'CREATE_EMPTY_SESSION',
+    'SWITCH_SESSION',
+    'RENAME_SESSION',
+    'RESTORE_SESSION_FROM_BOOKMARKS',
+    'RESOLVE_BOOKMARK_CONFLICT'
+]);
 const mruClient = new MruClient(chrome);
 const tabDisplay = new TabDisplaySettings({ chrome, onChange: mode => {
     document.body.dataset.tabDisplay = mode;
@@ -110,11 +130,20 @@ function getRuntimeTransport() {
 
 function sendSidebarMessage(message) {
     // Invoke synchronously so legacy VM harnesses observe a sendMessage call immediately, then normalize to a promise.
+    let request;
     try {
-        return Promise.resolve(getRuntimeTransport()(message));
+        request = Promise.resolve(getRuntimeTransport()(message));
     } catch (error) {
         return Promise.reject(error);
     }
+    if (message && typeof message === 'object' && SYNC_CHECK_ACTION_TYPES.has(message.type)) {
+        // Action replies are a cheap sync checkpoint: a matching token does zero reads; a lost delta reconciles visibly.
+        return request.then(response => {
+            void view?.checkSync?.({ reason: 'action-reply' }).catch(() => {});
+            return response;
+        });
+    }
+    return request;
 }
 
 // --- Initialization ---
@@ -261,7 +290,8 @@ async function buildSessionView() {
         listPaddingBottom: listPaddingY,
         onMetaUpdated: meta => onSessionMetaUpdated(meta),
         onSearchUpdated: payload => onServerSearchUpdated(payload),
-        onError: error => console.warn('[InfiniTabs] Sidebar view error:', error?.message ?? error)
+        onError: error => console.warn('[InfiniTabs] Sidebar view error:', error?.message ?? error),
+        isVisible: () => (typeof document === 'undefined' || document.visibilityState !== 'hidden')
     });
     tabsRenderer.view = view;
     // Isolated Chromium tests inject a transport; expose read-only view diagnostics only under that seam.
@@ -279,6 +309,16 @@ async function buildSessionView() {
     }, { passive: true });
     window.addEventListener('resize', () => {
         view?.refreshRendering();
+    });
+    // Focus/visibility/page-show are cheap token checkpoints; hidden views do zero work.
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') void view?.checkSync?.({ reason: 'visibility' }).catch(() => {});
+    });
+    window.addEventListener('focus', () => {
+        void view?.checkSync?.({ reason: 'focus' }).catch(() => {});
+    });
+    window.addEventListener('pageshow', () => {
+        void view?.checkSync?.({ reason: 'pageshow' }).catch(() => {});
     });
 }
 
@@ -703,6 +743,11 @@ function onMessage(message, sender, sendResponse) {
             && currentWindowId !== null && String(message.windowId) !== String(currentWindowId)) return;
         const summary = view.applyDelta(message);
         if (!summary.handled) return;
+        if (summary.sessionDeleted) {
+            syncCurrentSessionMeta(null);
+            sessionSelector.value = '';
+            return;
+        }
         if (message.sessionMeta) syncCurrentSessionMeta(view.getMeta());
         if (summary.activeChanged && summary.activeLogicalId) {
             if (ignoreNextAutoScroll) {

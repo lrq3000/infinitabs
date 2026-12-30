@@ -151,7 +151,8 @@ export class SidebarSessionView {
         timers = null,
         onSearchUpdated = null,
         onMetaUpdated = null,
-        onError = null
+        onError = null,
+        isVisible = null
     } = {}) {
         if (typeof sendMessage !== 'function') throw new TypeError('SidebarSessionView requires sendMessage(message)');
         this.sendMessage = sendMessage;
@@ -194,6 +195,7 @@ export class SidebarSessionView {
         this.onSearchUpdated = onSearchUpdated;
         this.onMetaUpdated = onMetaUpdated;
         this.onError = onError;
+        this.isVisible = typeof isVisible === 'function' ? isVisible : () => (isVisible === null ? true : Boolean(isVisible));
         this.#resetState();
     }
 
@@ -241,11 +243,70 @@ export class SidebarSessionView {
         this.initialAnchorLogicalId = null;
         this._viewportOverride = null;
         this._disposed = false;
+        // Sync protocol state: in-memory token, buffering during load/reconcile, and lazy reconcile scheduling.
+        this.syncToken = null;
+        this.loadingInitial = false;
+        this.reconciling = false;
+        this.syncStale = false;
+        this.pendingReconcile = false;
+        this.pendingSyncDeltas = [];
+        this.reconcileInFlight = null;
+        this.reconcileTimer = null;
+        this.lastReconcileStats = null;
     }
 
     /** Operation epoch guard: every session load increments the generation so stale async replies are inert. */
     #captureOperation() {
         return { generation: this.viewGeneration, sessionId: this.sessionId, rootContainerId: this.rootContainerId };
+    }
+
+    /** Current committed session sync token known to this view, or null before a token-bearing load/check. */
+    getSyncToken() {
+        return this.syncToken ? { ...this.syncToken } : null;
+    }
+
+    #isCurrentlyVisible() {
+        try {
+            return Boolean(this.isVisible?.());
+        } catch {
+            return true;
+        }
+    }
+
+    #applySyncTokenFromMeta(meta) {
+        if (meta && typeof meta.workerEpoch === 'string' && Number.isSafeInteger(meta.sessionSeq)) {
+            this.syncToken = { workerEpoch: meta.workerEpoch, sessionSeq: meta.sessionSeq };
+        }
+    }
+
+    /**
+     * Validates an incoming delta token before applying its rows. Duplicate/older sequences are skipped,
+     * contiguous sequences advance the token, and epoch changes or gaps mark the view stale for bounded reconcile.
+     */
+    #consumeIncomingDeltaToken(message) {
+        if (typeof message.workerEpoch !== 'string' || !Number.isSafeInteger(message.sessionSeq)) {
+            return { duplicate: false, gap: false };
+        }
+        const incoming = { workerEpoch: message.workerEpoch, sessionSeq: message.sessionSeq };
+        if (!this.syncToken) {
+            this.syncToken = incoming;
+            return { duplicate: false, gap: false };
+        }
+        if (incoming.workerEpoch !== this.syncToken.workerEpoch) {
+            this.syncStale = true;
+            this.pendingReconcile = true;
+            return { duplicate: false, gap: true };
+        }
+        if (incoming.sessionSeq <= this.syncToken.sessionSeq) {
+            return { duplicate: true, gap: false };
+        }
+        if (incoming.sessionSeq > this.syncToken.sessionSeq + 1) {
+            this.syncStale = true;
+            this.pendingReconcile = true;
+            return { duplicate: false, gap: true };
+        }
+        this.syncToken = incoming;
+        return { duplicate: false, gap: false };
     }
 
     #isGenerationCurrent(generation) {
@@ -257,6 +318,276 @@ export class SidebarSessionView {
             && token.generation === this.viewGeneration
             && token.sessionId === this.sessionId
             && token.rootContainerId === this.rootContainerId;
+    }
+
+    /** Replays deltas buffered during load/reconcile, skipping duplicates already covered by the loaded token baseline. */
+    #replayBufferedSyncDeltas(baselineToken = null) {
+        const pending = this.pendingSyncDeltas;
+        this.pendingSyncDeltas = [];
+        let applied = 0;
+        for (const message of pending) {
+            if (!message || message.type !== 'LOGICAL_NODES_CHANGED') continue;
+            if (message.windowId !== undefined && message.windowId !== null && this.windowId !== null && this.windowId !== undefined
+                && String(message.windowId) !== String(this.windowId)) continue;
+            if (message.sessionId && this.sessionId && message.sessionId !== this.sessionId) continue;
+            if (baselineToken
+                && message.workerEpoch === baselineToken.workerEpoch
+                && Number.isSafeInteger(message.sessionSeq)
+                && message.sessionSeq <= baselineToken.sessionSeq) continue;
+            this.applyDelta(message);
+            applied += 1;
+        }
+        return { applied };
+    }
+
+    /** Coalesces visible stale/invalidation work into one bounded reconcile on the next timer turn; hidden views do nothing. */
+    #schedulePendingReconcile() {
+        if (!this.sessionId || this.loadingInitial || this.reconciling) return;
+        if (!this.pendingReconcile && !this.syncStale) return;
+        if (!this.#isCurrentlyVisible()) return;
+        if (this.reconcileInFlight || this.reconcileTimer !== null) return;
+        const generation = this.viewGeneration;
+        this.reconcileTimer = this.setTimeoutFn(() => {
+            this.reconcileTimer = null;
+            if (this._disposed || generation !== this.viewGeneration) return;
+            if (!this.#isCurrentlyVisible()) return;
+            if (!this.pendingReconcile && !this.syncStale) return;
+            void this.reconcileVisibleView({ reason: 'pending' }).catch(error => this.onError?.(error));
+        }, 0);
+    }
+
+    /**
+     * Cheap sync check used after action replies, focus and visibility events.
+     * Matching tokens return after one in-memory worker query with zero page/IDB reads; mismatches and pending
+     * invalidations/gaps coalesce into one bounded visible reconcile.
+     */
+    async checkSync({ reason = 'manual' } = {}) {
+        if (!this.sessionId || this.loadingInitial) {
+            return { checked: false, matched: false, reconciled: false, skipped: this.loadingInitial ? 'loading' : 'unbound', reason };
+        }
+        if (!this.#isCurrentlyVisible()) {
+            return { checked: false, matched: false, reconciled: false, skippedHidden: true, reason };
+        }
+        if (this.reconcileInFlight) {
+            const result = await this.reconcileInFlight;
+            return { ...(result ?? {}), checked: true, matched: false, reconciled: Boolean(result?.reconciled), reason };
+        }
+        if (this.pendingReconcile || this.syncStale) {
+            const result = await this.reconcileVisibleView({ reason });
+            return { ...(result ?? {}), checked: true, matched: false, reconciled: Boolean(result?.reconciled), reason };
+        }
+        const operationToken = this.#captureOperation();
+        let token = null;
+        try {
+            token = await this.sendMessage({ type: 'GET_SESSION_SYNC', windowId: this.windowId, sessionId: this.sessionId });
+        } catch (error) {
+            this.onError?.(error);
+            return { checked: false, matched: false, reconciled: false, error: error?.message ?? String(error), reason };
+        }
+        if (!this.#isOperationCurrent(operationToken)) {
+            return { checked: false, matched: false, reconciled: false, aborted: true, reason };
+        }
+        if (!token || typeof token !== 'object') {
+            return { checked: true, matched: false, reconciled: false, tokenAvailable: false, reason };
+        }
+        if (token.sessionId && token.sessionId !== this.sessionId) {
+            const result = await this.reconcileVisibleView({ token, reason: 'session-changed' });
+            return { ...(result ?? {}), checked: true, matched: false, reconciled: Boolean(result?.reconciled), reason };
+        }
+        if (this.syncToken
+            && token.workerEpoch === this.syncToken.workerEpoch
+            && token.sessionSeq === this.syncToken.sessionSeq) {
+            return { checked: true, matched: true, reconciled: false, reason };
+        }
+        const result = await this.reconcileVisibleView({ token, reason });
+        return { ...(result ?? {}), checked: true, matched: false, reconciled: Boolean(result?.reconciled), reason };
+    }
+
+    /**
+     * Bounded visible reconcile: one metadata query, one anchor-centred root page and at most four group
+     * hydration pages via the existing hydration cap; clears stale caches, preserves scroll/selection/collapse
+     * and renders only the visible virtual slice. Hidden or unbound views defer without reads.
+     */
+    async reconcileVisibleView({ token = null, reason = 'sync-mismatch' } = {}) {
+        void token;
+        if (!this.sessionId || this.loadingInitial) {
+            this.pendingReconcile = true;
+            return { reconciled: false, deferred: true, hidden: false };
+        }
+        if (!this.#isCurrentlyVisible()) {
+            this.pendingReconcile = true;
+            this.syncStale = true;
+            return { reconciled: false, hidden: true };
+        }
+        if (this.reconcileInFlight) return await this.reconcileInFlight;
+        if (this.reconcileTimer !== null) {
+            this.clearTimeoutFn(this.reconcileTimer);
+            this.reconcileTimer = null;
+        }
+        const operation = this.#performReconcileVisibleView({ reason });
+        this.reconcileInFlight = operation;
+        try {
+            const result = await operation;
+            if (result?.sessionChanged && result.targetSessionId) {
+                await this.loadInitial({ sessionId: result.targetSessionId });
+                return { ...result, reconciled: true, reloaded: true };
+            }
+            return result;
+        } finally {
+            if (this.reconcileInFlight === operation) this.reconcileInFlight = null;
+        }
+    }
+
+    #chooseRootAnchorForReconcile() {
+        for (const row of this.lastRenderedRows) {
+            let node = this.rowsByLogicalId.get(row.logicalId) ?? row.node ?? null;
+            let guard = 0;
+            while (node && guard < 20) {
+                if (node.containerId === this.rootContainerId) return node.logicalId;
+                if (!node.containerId) break;
+                node = this.rowsByLogicalId.get(node.containerId) ?? null;
+                guard += 1;
+            }
+        }
+        const root = this.containers.get(this.rootContainerId);
+        if (root?.items?.length) return root.items[0].logicalId;
+        return null;
+    }
+
+    async #performReconcileVisibleView({ reason = 'sync-mismatch' } = {}) {
+        const operationToken = this.#captureOperation();
+        const priorPending = this.pendingSyncDeltas;
+        this.pendingSyncDeltas = [];
+        this.reconciling = true;
+        let requests = 0;
+        const send = async message => {
+            requests += 1;
+            return await this.sendMessage(message);
+        };
+        try {
+            let meta;
+            try {
+                meta = await send({ type: 'GET_SESSION_META', windowId: this.windowId });
+            } catch (error) {
+                this.onError?.(error);
+                meta = null;
+            }
+            if (!this.#isOperationCurrent(operationToken)) {
+                return { reconciled: false, aborted: true, requests };
+            }
+            if (!meta || typeof meta !== 'object' || !meta.sessionId) {
+                this.reconciling = false;
+                this.pendingSyncDeltas = [];
+                this.clearSession();
+                this.lastReconcileStats = { reason, requests, sessionCleared: true };
+                return { reconciled: true, sessionCleared: true, requests };
+            }
+            if (meta.sessionId !== this.sessionId) {
+                this.reconciling = false;
+                this.pendingSyncDeltas = [...priorPending, ...this.pendingSyncDeltas];
+                return { reconciled: false, sessionChanged: true, targetSessionId: meta.sessionId, requests };
+            }
+            const anchorLogicalId = this.#chooseRootAnchorForReconcile();
+            const request = {
+                type: 'GET_CONTAINER_PAGE',
+                sessionId: operationToken.sessionId,
+                containerId: operationToken.rootContainerId,
+                limit: this.#effectivePageLimit()
+            };
+            if (anchorLogicalId) request.anchorLogicalId = anchorLogicalId;
+            else request.direction = 'next';
+            let page;
+            try {
+                page = await send(request);
+            } catch (error) {
+                this.onError?.(error);
+                page = null;
+            }
+            if (!this.#isOperationCurrent(operationToken)) {
+                return { reconciled: false, aborted: true, requests };
+            }
+            if (!page || typeof page !== 'object') {
+                throw new Error('Bounded reconcile could not load the anchor-centred root page');
+            }
+            this.meta = {
+                ...(this.meta ?? {}),
+                sessionId: meta.sessionId,
+                name: meta.name ?? '',
+                lastActiveLogicalId: meta.lastActiveLogicalId ?? null,
+                logicalTabCount: Number.isSafeInteger(meta.logicalTabCount) ? meta.logicalTabCount : 0,
+                rootItemCount: Number.isSafeInteger(meta.rootItemCount) ? meta.rootItemCount : 0,
+                activeNativeTabId: meta.activeNativeTabId ?? null
+            };
+            this.activeLogicalId = this.meta.lastActiveLogicalId;
+            this.syncToken = null;
+            this.#applySyncTokenFromMeta(meta);
+            const baselineToken = this.syncToken ? { ...this.syncToken } : null;
+            const normalized = normalizeContainerPage(page, operationToken.rootContainerId, this.meta.rootItemCount);
+            const root = this.#createContainerWindow(normalized);
+            for (const containerId of [...this.containers.keys()]) {
+                if (containerId !== operationToken.rootContainerId) this.containers.delete(containerId);
+            }
+            this.containers.set(operationToken.rootContainerId, root);
+            this.rowsByLogicalId.clear();
+            this.#cachePageItems(normalized.items);
+            this.staleContainers.clear();
+            this.pendingContainerRefreshes.clear();
+            this.rootWindowStartRow = 0;
+            if (anchorLogicalId) {
+                const anchorIndex = normalized.items.findIndex(item => item.logicalId === anchorLogicalId);
+                if (anchorIndex !== -1 && Number.isSafeInteger(this.meta.rootItemCount)) {
+                    const estimated = estimateAbsoluteRowFromLabel(normalized.items[anchorIndex].label, this.meta.rootItemCount);
+                    this.rootWindowStartRow = Math.max(0, estimated - anchorIndex);
+                }
+            }
+            const hydrationToken = this.#captureOperation();
+            const groupFetches = await this.#hydrateGroupsBounded(hydrationToken, { maxFetches: MAX_GROUP_HYDRATION_FETCHES });
+            if (!this.#isOperationCurrent(operationToken)) {
+                return { reconciled: false, aborted: true, requests: requests + groupFetches };
+            }
+            this.#renderWindow({ force: true });
+            this.onMetaUpdated?.(this.getMeta());
+            if (this.searchState.active && this.searchState.query) this.#scheduleActiveSearchRerun();
+            this.syncStale = false;
+            this.pendingReconcile = false;
+            this.reconciling = false;
+            const replaySource = [...priorPending, ...this.pendingSyncDeltas];
+            this.pendingSyncDeltas = [];
+            let bufferedApplied = 0;
+            for (const message of replaySource) {
+                if (!message || message.type !== 'LOGICAL_NODES_CHANGED') continue;
+                if (message.windowId !== undefined && message.windowId !== null && this.windowId !== null && this.windowId !== undefined
+                    && String(message.windowId) !== String(this.windowId)) continue;
+                if (message.sessionId && message.sessionId !== this.sessionId) continue;
+                if (baselineToken && message.workerEpoch === baselineToken.workerEpoch
+                    && Number.isSafeInteger(message.sessionSeq) && message.sessionSeq <= baselineToken.sessionSeq) {
+                    continue;
+                }
+                this.applyDelta(message);
+                bufferedApplied += 1;
+            }
+            const totalRequests = requests + groupFetches;
+            this.lastReconcileStats = { reason, requests: totalRequests, rootPages: 1, groupFetches, anchorLogicalId, bufferedApplied };
+            return {
+                reconciled: true,
+                requests: totalRequests,
+                rootPages: 1,
+                groupFetches,
+                anchorLogicalId,
+                bufferedApplied
+            };
+        } catch (error) {
+            this.onError?.(error);
+            if (this.#isOperationCurrent(operationToken)) {
+                this.reconciling = false;
+                this.syncStale = true;
+                this.pendingReconcile = true;
+                this.pendingSyncDeltas = [...priorPending, ...this.pendingSyncDeltas];
+            }
+            return { reconciled: false, error: error?.message ?? String(error), requests };
+        } finally {
+            if (this.reconciling && this.#isOperationCurrent(operationToken)) this.reconciling = false;
+        }
     }
 
     /** Keeps every page request inside both the bridge's page cap and the local row-cache cap. */
@@ -404,6 +735,9 @@ export class SidebarSessionView {
         this.searchToken += 1;
         this.#cancelPendingTimers();
         this.#resetState();
+        // Deltas arriving while meta/page/hydration requests are in flight are buffered and replayed after load.
+        this.loadingInitial = true;
+        this.pendingSyncDeltas = [];
         let resolvedSessionId = sessionId;
         let meta = null;
         if (this.windowId !== null && this.windowId !== undefined) {
@@ -425,11 +759,15 @@ export class SidebarSessionView {
             this.rootContainerId = null;
             this.meta = null;
             this.activeLogicalId = null;
+            this.loadingInitial = false;
+            this.pendingSyncDeltas = [];
             this.#renderWindow({ force: true, emptyMessage: 'No session active for this window. Select one above.' });
             return null;
         }
         this.sessionId = resolvedSessionId;
         this.rootContainerId = this.resolveRootContainerId(resolvedSessionId);
+        this.#applySyncTokenFromMeta(meta);
+        const baselineToken = this.syncToken ? { ...this.syncToken } : null;
         this.meta = {
             sessionId: resolvedSessionId,
             name: meta.name ?? '',
@@ -470,6 +808,8 @@ export class SidebarSessionView {
         if (!this.#isOperationCurrent(token)) return null;
         this.#trimCaches();
         this.#renderWindow({ force: true });
+        this.loadingInitial = false;
+        this.#replayBufferedSyncDeltas(baselineToken);
         return this.getMeta();
     }
 
@@ -493,16 +833,56 @@ export class SidebarSessionView {
             needsRefresh: false,
             authoritative: false,
             searchNeedsRerun: false,
-            countsNeedReconcile: false
+            countsNeedReconcile: false,
+            buffered: false,
+            duplicate: false,
+            syncGap: false,
+            reconcileNeeded: false,
+            sessionDeleted: false
         };
         if (!message || typeof message !== 'object' || message.type !== 'LOGICAL_NODES_CHANGED') return summary;
-        if (!this.sessionId) return summary;
         if (message.windowId !== undefined && message.windowId !== null && this.windowId !== null && this.windowId !== undefined
             && String(message.windowId) !== String(this.windowId)) {
             return summary;
         }
+        if (this.loadingInitial || this.reconciling) {
+            // Never drop deltas while an initial load or bounded reconcile is in flight; replay uses the load baseline token.
+            if (message.sessionId && this.sessionId && message.sessionId !== this.sessionId) return summary;
+            this.pendingSyncDeltas.push(structuredClone(message));
+            summary.handled = true;
+            summary.buffered = true;
+            return summary;
+        }
+        if (!this.sessionId) return summary;
         if (message.sessionId && message.sessionId !== this.sessionId) return summary;
         summary.handled = true;
+        if (message.invalidation === true) {
+            // Bulk actions publish O(1) invalidation; only a visible sidebar schedules a bounded reconcile.
+            summary.reconcileNeeded = true;
+            this.syncStale = true;
+            this.pendingReconcile = true;
+            if (this.#isCurrentlyVisible()) this.#schedulePendingReconcile();
+            return summary;
+        }
+        if (message.sessionDeleted === true) {
+            summary.sessionDeleted = true;
+            if (!this.#isCurrentlyVisible()) {
+                this.syncStale = true;
+                this.pendingReconcile = true;
+                return summary;
+            }
+            this.syncStale = false;
+            this.pendingReconcile = false;
+            this.clearSession();
+            summary.fullRenders += 1;
+            return summary;
+        }
+        const tokenCheck = this.#consumeIncomingDeltaToken(message);
+        if (tokenCheck.duplicate) {
+            summary.duplicate = true;
+            return summary;
+        }
+        if (tokenCheck.gap) summary.syncGap = true;
         // Committed corrective state (journal rollback) overrides optimistic pending state even with an older revision.
         const authoritative = message.corrective === true || message.durabilityState === 'committed';
         summary.authoritative = authoritative;
@@ -606,6 +986,7 @@ export class SidebarSessionView {
             this.#trimTouchedContainers(batch.touchedContainers);
             if (this.rowsByLogicalId.size > this.maxCachedItems) this.#trimCaches();
         }
+        if (summary.syncGap && this.#isCurrentlyVisible()) this.#schedulePendingReconcile();
         return summary;
     }
 
@@ -2785,6 +3166,10 @@ export class SidebarSessionView {
         if (this.refreshTimer !== null) {
             this.clearTimeoutFn(this.refreshTimer);
             this.refreshTimer = null;
+        }
+        if (this.reconcileTimer !== null) {
+            this.clearTimeoutFn(this.reconcileTimer);
+            this.reconcileTimer = null;
         }
         this.refreshQueued = false;
     }

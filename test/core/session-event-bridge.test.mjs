@@ -298,13 +298,16 @@ test('event bridge query handlers implement bounded Section 12 protocol messages
 
     // GET_SESSION_META
     const meta = await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 7 });
+    const syncToken = repo.getSessionSyncToken(sessionA.sessionId);
     assert.deepEqual(meta, {
         sessionId: sessionA.sessionId,
         name: 'Query A',
         lastActiveLogicalId: created[5].logicalId,
         logicalTabCount: 30,
         rootItemCount: 30,
-        activeNativeTabId: null
+        activeNativeTabId: null,
+        workerEpoch: syncToken.workerEpoch,
+        sessionSeq: syncToken.sessionSeq
     });
     assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 999 }), null);
     assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: null }), null);

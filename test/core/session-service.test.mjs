@@ -362,11 +362,15 @@ const createShadow = () => ({
 const createBridgeStub = () => ({
     boundCalls: [],
     listCalls: 0,
+    historyCalls: 0,
     async sessionBound(windowId, sessionId) {
         this.boundCalls.push([windowId, sessionId]);
     },
     async notifySessionListChanged() {
         this.listCalls += 1;
+    },
+    async notifyHistoryUpdated() {
+        this.historyCalls += 1;
     }
 });
 
@@ -2222,4 +2226,20 @@ test('restoreWorkspace rollback merges only restore-owned window bindings and pr
     });
     assert.deepEqual(Object.keys(service.windowToSession).sort(), ['701', '702', '703'], 'rolled-back replacement bindings are removed without erasing unrelated windows');
     assert.equal((await repo.getSession(sessionC.sessionId)).lastBoundWindowId, 703);
+});
+
+test('workspace favorites and history tracking broadcast HISTORY_UPDATED when workspace selectors change', async () => {
+    const harness = await createHarness();
+    const bridge = createBridgeStub();
+    harness.service.setEventBridge(bridge);
+    const session = await createSession(harness, 'History Session');
+    await createTabs(harness.repo, session.sessionId, [{ url: 'https://history.test/', title: 'History Tab' }]);
+    const win = harness.chromeMock.addWindow({ tabs: [] });
+    await harness.service.bindWindowToSession(win.id, session.sessionId, { syncLive: false, scheduleShadow: false });
+    assert.equal(bridge.historyCalls, 0, 'window binding alone does not refresh workspace selector history');
+    const favorite = await harness.service.saveFavoriteWorkspace('History Favorite');
+    assert.equal(favorite.name, 'History Favorite');
+    assert.equal(bridge.historyCalls, 1, 'saving a favorite notifies other windows');
+    await harness.service.trackCurrentWorkspace();
+    assert.ok(bridge.historyCalls >= 2, 'tracking workspace history notifies other windows');
 });
