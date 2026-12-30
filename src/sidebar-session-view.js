@@ -18,6 +18,10 @@ const DEFAULT_REFRESH_DELAY_MS = 20;
 // Group hydration is lazy: a single root-page operation may load only the groups intersecting the
 // viewport plus overscan, upgrading to a larger bounded batch only when a deep scroll needs several groups.
 const MAX_GROUP_HYDRATION_FETCHES = 4;
+// Reconcile metadata-dispatch failures retry with bounded exponential backoff, then wait for the next sync check.
+const RECONCILE_RETRY_BASE_DELAY_MS = 250;
+const RECONCILE_RETRY_MAX_DELAY_MS = 2000;
+const MAX_RECONCILE_RETRY_ATTEMPTS = 5;
 // Initial labels use a spacing of 2^20; it is used for constant-time deep rank estimates and as a fallback step.
 const FALLBACK_LABEL_STEP = 1048576;
 const MAX_SAFE_LABEL = Number.MAX_SAFE_INTEGER;
@@ -252,6 +256,8 @@ export class SidebarSessionView {
         this.pendingSyncDeltas = [];
         this.reconcileInFlight = null;
         this.reconcileTimer = null;
+        this.reconcileRetryTimer = null;
+        this.reconcileRetryAttempt = 0;
         this.lastReconcileStats = null;
     }
 
@@ -346,6 +352,10 @@ export class SidebarSessionView {
         if (!this.pendingReconcile && !this.syncStale) return;
         if (!this.#isCurrentlyVisible()) return;
         if (this.reconcileInFlight || this.reconcileTimer !== null) return;
+        if (this.reconcileRetryTimer !== null) {
+            this.clearTimeoutFn(this.reconcileRetryTimer);
+            this.reconcileRetryTimer = null;
+        }
         const generation = this.viewGeneration;
         this.reconcileTimer = this.setTimeoutFn(() => {
             this.reconcileTimer = null;
@@ -354,6 +364,31 @@ export class SidebarSessionView {
             if (!this.pendingReconcile && !this.syncStale) return;
             void this.reconcileVisibleView({ reason: 'pending' }).catch(error => this.onError?.(error));
         }, 0);
+    }
+
+    /** Bounded exponential backoff for transient metadata-dispatch failures; next checkSync also retries. */
+    #scheduleReconcileRetry() {
+        if (!this.sessionId || this.loadingInitial || this.reconciling) return false;
+        if (!this.pendingReconcile && !this.syncStale) return false;
+        if (!this.#isCurrentlyVisible()) return false;
+        // Called from the failing reconcile before reconcileInFlight is cleared; the retry timer runs after it settles.
+        if (this.reconcileTimer !== null || this.reconcileRetryTimer !== null) return false;
+        if (this.reconcileRetryAttempt >= MAX_RECONCILE_RETRY_ATTEMPTS) return false;
+        const attempt = this.reconcileRetryAttempt;
+        this.reconcileRetryAttempt += 1;
+        const delay = Math.min(
+            RECONCILE_RETRY_MAX_DELAY_MS,
+            RECONCILE_RETRY_BASE_DELAY_MS * (2 ** attempt)
+        );
+        const generation = this.viewGeneration;
+        this.reconcileRetryTimer = this.setTimeoutFn(() => {
+            this.reconcileRetryTimer = null;
+            if (this._disposed || generation !== this.viewGeneration) return;
+            if (!this.#isCurrentlyVisible()) return;
+            if (!this.pendingReconcile && !this.syncStale) return;
+            void this.reconcileVisibleView({ reason: 'retry' }).catch(error => this.onError?.(error));
+        }, delay);
+        return true;
     }
 
     /**
@@ -388,7 +423,16 @@ export class SidebarSessionView {
             return { checked: false, matched: false, reconciled: false, aborted: true, reason };
         }
         if (!token || typeof token !== 'object') {
-            return { checked: true, matched: false, reconciled: false, tokenAvailable: false, reason };
+            // The window may have become unbound; confirm through one bounded metadata reconcile instead of ignoring it.
+            const result = await this.reconcileVisibleView({ reason });
+            return {
+                ...(result ?? {}),
+                checked: true,
+                matched: false,
+                reconciled: Boolean(result?.reconciled),
+                tokenAvailable: false,
+                reason
+            };
         }
         if (token.sessionId && token.sessionId !== this.sessionId) {
             const result = await this.reconcileVisibleView({ token, reason: 'session-changed' });
@@ -424,12 +468,18 @@ export class SidebarSessionView {
             this.clearTimeoutFn(this.reconcileTimer);
             this.reconcileTimer = null;
         }
+        if (this.reconcileRetryTimer !== null) {
+            this.clearTimeoutFn(this.reconcileRetryTimer);
+            this.reconcileRetryTimer = null;
+        }
         const operation = this.#performReconcileVisibleView({ reason });
         this.reconcileInFlight = operation;
         try {
             const result = await operation;
             if (result?.sessionChanged && result.targetSessionId) {
                 await this.loadInitial({ sessionId: result.targetSessionId });
+                // A session change is a host-visible identity change; keep currentSession/#session-selector in sync.
+                this.onMetaUpdated?.(this.getMeta());
                 return { ...result, reconciled: true, reloaded: true };
             }
             return result;
@@ -466,20 +516,37 @@ export class SidebarSessionView {
         };
         try {
             let meta;
+            let metaDispatchError = null;
             try {
                 meta = await send({ type: 'GET_SESSION_META', windowId: this.windowId });
             } catch (error) {
                 this.onError?.(error);
-                meta = null;
+                metaDispatchError = error;
             }
             if (!this.#isOperationCurrent(operationToken)) {
                 return { reconciled: false, aborted: true, requests };
+            }
+            if (metaDispatchError) {
+                // A rejected dispatch proves nothing about the binding: preserve rows/cache/pending deltas and retry.
+                this.reconciling = false;
+                this.syncStale = true;
+                this.pendingReconcile = true;
+                this.pendingSyncDeltas = [...priorPending, ...this.pendingSyncDeltas];
+                const retrying = this.#scheduleReconcileRetry();
+                this.lastReconcileStats = { reason, requests, metaError: true, retrying };
+                return {
+                    reconciled: false,
+                    error: metaDispatchError?.message ?? String(metaDispatchError),
+                    requests,
+                    retrying
+                };
             }
             if (!meta || typeof meta !== 'object' || !meta.sessionId) {
                 this.reconciling = false;
                 this.pendingSyncDeltas = [];
                 this.clearSession();
                 this.lastReconcileStats = { reason, requests, sessionCleared: true };
+                this.onMetaUpdated?.(null);
                 return { reconciled: true, sessionCleared: true, requests };
             }
             if (meta.sessionId !== this.sessionId) {
@@ -551,6 +618,7 @@ export class SidebarSessionView {
             this.syncStale = false;
             this.pendingReconcile = false;
             this.reconciling = false;
+            this.reconcileRetryAttempt = 0;
             const replaySource = [...priorPending, ...this.pendingSyncDeltas];
             this.pendingSyncDeltas = [];
             let bufferedApplied = 0;
@@ -856,17 +924,11 @@ export class SidebarSessionView {
         if (!this.sessionId) return summary;
         if (message.sessionId && message.sessionId !== this.sessionId) return summary;
         summary.handled = true;
-        if (message.invalidation === true) {
-            // Bulk actions publish O(1) invalidation; only a visible sidebar schedules a bounded reconcile.
-            summary.reconcileNeeded = true;
-            this.syncStale = true;
-            this.pendingReconcile = true;
-            if (this.#isCurrentlyVisible()) this.#schedulePendingReconcile();
-            return summary;
-        }
         if (message.sessionDeleted === true) {
+            // A deleted session clears a visible view immediately even when the same bulk batch carries invalidation.
             summary.sessionDeleted = true;
             if (!this.#isCurrentlyVisible()) {
+                summary.reconcileNeeded = true;
                 this.syncStale = true;
                 this.pendingReconcile = true;
                 return summary;
@@ -875,6 +937,14 @@ export class SidebarSessionView {
             this.pendingReconcile = false;
             this.clearSession();
             summary.fullRenders += 1;
+            return summary;
+        }
+        if (message.invalidation === true) {
+            // Bulk actions publish O(1) invalidation; only a visible sidebar schedules a bounded reconcile.
+            summary.reconcileNeeded = true;
+            this.syncStale = true;
+            this.pendingReconcile = true;
+            if (this.#isCurrentlyVisible()) this.#schedulePendingReconcile();
             return summary;
         }
         const tokenCheck = this.#consumeIncomingDeltaToken(message);
@@ -2013,14 +2083,12 @@ export class SidebarSessionView {
         // Normal mode needs child rows only when expanded. Live Only probes a collapsed group's already
         // cached child container so a hydrated live group keeps its header while an empty known group hides.
         if ((!collapsed || this.liveOnly) && childContainer) {
-            const childOffset = !this.liveOnly && Number.isSafeInteger(childContainer.startOffset)
-                ? Math.max(0, childContainer.startOffset)
-                : 0;
+            // #flattenContainer adds the loaded group's startOffset once for normal mode.
             this.#flattenContainer(node.logicalId, {
                 depth: depth + 1,
                 inheritedColor: display.color,
                 out: childRows,
-                startRow: headerRow + 1 + childOffset
+                startRow: headerRow + 1
             });
         }
         if (this.liveOnly && childRows.length === 0 && this.#isContainerComplete(node, childContainer)) {
@@ -3123,9 +3191,12 @@ export class SidebarSessionView {
                     container.hasMoreBefore = container.hasMoreBefore || true;
                     this.rootWindowStartRow = Math.max(0, this.rootWindowStartRow + flattenCount);
                 } else {
-                    container.hasMoreAfter = container.hasMoreAfter || true;
+                    container.hasMoreAfter = true;
                 }
             } else if (index === 0) {
+                // Removing the loaded front shifts the remaining groups' absolute rows unless startOffset advances by the same span.
+                const priorOffset = Number.isSafeInteger(container.startOffset) ? Math.max(0, container.startOffset) : 0;
+                container.startOffset = priorOffset + flattenCount;
                 container.hasMoreBefore = true;
             } else {
                 container.hasMoreAfter = true;
@@ -3170,6 +3241,10 @@ export class SidebarSessionView {
         if (this.reconcileTimer !== null) {
             this.clearTimeoutFn(this.reconcileTimer);
             this.reconcileTimer = null;
+        }
+        if (this.reconcileRetryTimer !== null) {
+            this.clearTimeoutFn(this.reconcileRetryTimer);
+            this.reconcileRetryTimer = null;
         }
         this.refreshQueued = false;
     }

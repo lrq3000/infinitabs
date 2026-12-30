@@ -489,12 +489,14 @@ export class SessionEventBridge {
         const map = this.#readWindowToSession();
         const sessionId = map[String(message.windowId)];
         if (!sessionId) return null;
-        const session = await this.repository.getSession(sessionId);
-        if (!session) return null;
-        const activeNativeTabId = await this.#queryActiveNativeTabId(message.windowId);
+        // Capture the baseline token before the first await so metadata can never be returned with a newer token;
+        // an older baseline is safe because a following delta replays, while a newer token would suppress that delta.
         const syncToken = typeof this.repository.getSessionSyncToken === 'function'
             ? this.repository.getSessionSyncToken(sessionId)
             : null;
+        const session = await this.repository.getSession(sessionId);
+        if (!session) return null;
+        const activeNativeTabId = await this.#queryActiveNativeTabId(message.windowId);
         return {
             sessionId: session.sessionId,
             name: session.name,

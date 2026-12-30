@@ -473,15 +473,30 @@ class SidebarRefreshCheck:
         titles = [f"PreGroup {index}" for index in range(6)]
         for index, title in enumerate(titles):
             self.create_background_group(title, count=2, color="blue", tag=f"pre{index}")
+        # Expose the real SidebarSessionView through the guarded transport seam so the test can prove the
+        # target group's child container was not hydrated before its cross-button click.
+        self.sidebar.add_init_script(
+            "globalThis.__INFINITABS_SIDEBAR_TRANSPORT__ = message => chrome.runtime.sendMessage(message);"
+        )
         self.reload_sidebar()
         self.click_live_only()
         self.wait_until(
             lambda: sum(1 for h in self.snapshot()["headers"] if h["title"] in titles) >= len(titles),
             "all pre-existing group headers visible in Live Only",
         )
+        self.wait_until(
+            lambda: self.sidebar.evaluate("() => Boolean(globalThis.__sidebarTestView)"),
+            "sidebar view diagnostic exposed",
+        )
         self.reset_logs()
         target_title = titles[-1]
         group_before = self.wait_group(target_title)
+        target_group_id = group_before["group"]["logicalId"]
+        target_container_loaded = self.sidebar.evaluate(
+            "groupId => Boolean(globalThis.__sidebarTestView?.containers?.has(groupId))",
+            target_group_id,
+        )
+        assert target_container_loaded is False, f"target group child container must be unloaded before click: {target_group_id}"
         self.click_group_cross(target_title, "DELETE_MOUNTED_TABS_IN_GROUP")
         self.wait_group_gone(target_title)
         self.wait_header_gone(target_title)
@@ -489,7 +504,8 @@ class SidebarRefreshCheck:
         self.record(
             "unhydrated_cross_deleted",
             target_title=target_title,
-            target_logical_id=group_before["group"]["logicalId"],
+            target_logical_id=target_group_id,
+            target_container_unloaded_before_click=True,
             snapshot=self.snapshot(),
             outgoing=self.request_types(),
             db=self.db_summary(),
@@ -725,23 +741,37 @@ class SidebarRefreshCheck:
             timeout=30.0,
         )
         self.wait_until(
-            lambda: any(entry.get("type") in ("GET_SESSION_META", "GET_SESSION_SYNC", "GET_CONTAINER_PAGE")
+            lambda: any(entry.get("type") == "GET_CONTAINER_PAGE"
                         for entry in self.sidebar_logs().get("outgoing", [])),
-            "visible sidebar reconciled after bulk invalidation",
+            "visible sidebar reconciled root page after bulk invalidation",
             timeout=30.0,
         )
+        self.fixture.wait_for_timeout(250)
         logs = self.sidebar_logs()
-        invalidation = next(
+        invalidations = [
             entry for entry in logs["incoming"]
             if entry.get("type") == "LOGICAL_NODES_CHANGED" and entry.get("invalidation") is True
-        )
+        ]
+        assert len(invalidations) == 1, invalidations
+        invalidation = invalidations[0]
         assert invalidation["upserts"] == 0 and invalidation["deleted"] == 0 and invalidation["moved"] == 0, invalidation
         assert invalidation.get("payloadBytes", 0) < 2000, invalidation
         assert invalidation.get("workerEpoch") and isinstance(invalidation.get("sessionSeq"), int), invalidation
+        outgoing = logs["outgoing"]
+        meta_requests = [entry for entry in outgoing if entry.get("type") == "GET_SESSION_META"]
+        page_requests = [entry for entry in outgoing if entry.get("type") == "GET_CONTAINER_PAGE"]
+        sync_requests = [entry for entry in outgoing if entry.get("type") == "GET_SESSION_SYNC"]
+        assert len(meta_requests) == 1, meta_requests
+        assert len(page_requests) == 1, page_requests
+        assert len(sync_requests) <= 1, sync_requests
         self.assert_bounded_requests_and_dom()
         self.record(
             "bulk_invalidation_reconciled",
             invalidation=invalidation,
+            invalidation_count=len(invalidations),
+            reconcile_meta_requests=len(meta_requests),
+            reconcile_page_requests=len(page_requests),
+            sync_check_requests=len(sync_requests),
             outgoing=self.request_types(),
             snapshot=self.snapshot(),
             db=self.db_summary(),

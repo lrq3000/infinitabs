@@ -472,6 +472,7 @@ function updateSessionSelectorForCurrentSession() {
 function syncCurrentSessionMeta(meta) {
     if (!meta) {
         currentSession = null;
+        if (sessionSelector && sessionSelector.value) sessionSelector.value = '';
         return;
     }
     currentSession = {

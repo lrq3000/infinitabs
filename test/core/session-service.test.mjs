@@ -2243,3 +2243,37 @@ test('workspace favorites and history tracking broadcast HISTORY_UPDATED when wo
     await harness.service.trackCurrentWorkspace();
     assert.ok(bridge.historyCalls >= 2, 'tracking workspace history notifies other windows');
 });
+
+test('HISTORY_UPDATED is suppressed when the committed workspace history/favorite write fails', async () => {
+    const harness = await createHarness();
+    const bridge = createBridgeStub();
+    harness.service.setEventBridge(bridge);
+    const originalStorageSet = harness.chromeMock.api.storage.local.set;
+    let failStorageOnce = true;
+    harness.chromeMock.api.storage.local.set = async items => {
+        if (failStorageOnce) {
+            failStorageOnce = false;
+            throw new Error('history storage failed');
+        }
+        return originalStorageSet(items);
+    };
+    const beforeHistory = structuredClone(harness.service.workspaceHistory);
+    const beforeFavorites = structuredClone(harness.service.favoriteWorkspaces);
+    const beforeStoredHistory = structuredClone(harness.chromeMock.storageData.workspaceHistory);
+    const beforeStoredFavorites = structuredClone(harness.chromeMock.storageData.favoriteWorkspaces);
+    await assert.rejects(() => harness.service.mutatePersistedState(draft => {
+        draft.workspaceHistory = [{ id: 'failed-history', sessions: [] }];
+        draft.favoriteWorkspaces = [{ id: 'failed-favorite', name: 'Failed Favorite', sessions: [] }];
+        return { changedKeys: ['workspaceHistory', 'favoriteWorkspaces'] };
+    }), /history storage failed/);
+    assert.equal(bridge.historyCalls, 0, 'failed storage write never broadcasts HISTORY_UPDATED');
+    assert.deepEqual(harness.service.workspaceHistory, beforeHistory);
+    assert.deepEqual(harness.service.favoriteWorkspaces, beforeFavorites);
+    assert.deepEqual(harness.chromeMock.storageData.workspaceHistory, beforeStoredHistory);
+    assert.deepEqual(harness.chromeMock.storageData.favoriteWorkspaces, beforeStoredFavorites);
+    await harness.service.mutatePersistedState(draft => {
+        draft.favoriteWorkspaces = [{ id: 'saved-favorite', name: 'Saved Favorite', sessions: [] }];
+        return { changedKeys: ['favoriteWorkspaces'] };
+    });
+    assert.equal(bridge.historyCalls, 1, 'successful commit still broadcasts HISTORY_UPDATED once');
+});

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 
 import { LogicalRepository } from '../../src/core/logical-repository.js';
 import { SessionEventBridge } from '../../src/core/session-event-bridge.js';
+import { SidebarSessionView } from '../../src/sidebar-session-view.js';
 import { buildSessionImportPlan } from '../../src/core/bookmark-importer.js';
 import { MemoryLogicalDriver } from '../helpers/memory-logical-driver.js';
 
@@ -195,6 +196,85 @@ test('deleting the last tab of a flat group auto-deletes the emptied group atomi
     assert.equal(await repo.getNode(survivingGroup.logicalId), null);
     assert.ok(await repo.getNode(savedInner.logicalId));
     assert.ok(await repo.getNode(rootSibling.logicalId));
+});
+
+test('upward persisted group childCount drift leaves an emptied flat group alive until reconciliation', async () => {
+    const { repo, driver } = await createHarness();
+    const session = await createSession(repo, 'Upward Drift');
+    const group = await createGroup(repo, session.sessionId, 'Upward Drift Group');
+    const tab = await createTab(repo, session.sessionId, group.logicalId, 'Only Child');
+    await driver.runTransaction(['nodes'], 'readwrite', tx => {
+        tx.put('nodes', { ...group, childCount: 3, logicalTabCount: 3 });
+    });
+    await repo.reloadCacheFromStore();
+    await repo.deleteNodes([tab.logicalId]);
+    assert.equal(await repo.getNode(tab.logicalId), null, 'the last actual child tab is deleted');
+    const emptiedGroup = await repo.getNode(group.logicalId);
+    assert.ok(emptiedGroup, 'upward drift can leave an emptied flat group until counter reconciliation');
+    assert.equal(emptiedGroup.childCount, 2, 'persisted counter decremented but remains positive');
+});
+
+test('GET_SESSION_META captures the token before a blocked native query so baseline replay applies a concurrent mutation', async () => {
+    const { repo } = await createHarness();
+    repo.setWorkerEpoch('epoch-race');
+    const session = await createSession(repo, 'Original Name');
+    const tab = await createTab(repo, session.sessionId, session.sessionId, 'Race Tab');
+    void tab;
+    const binding = { 77: session.sessionId };
+    let releaseQuery;
+    let signalQueryEntered;
+    const queryEntered = new Promise(resolve => { signalQueryEntered = resolve; });
+    const queryGate = new Promise(resolve => { releaseQuery = resolve; });
+    let blockNextQuery = true;
+    let view = null;
+    const messages = [];
+    const bridge = new SessionEventBridge({
+        repository: repo,
+        getWindowToSession: () => ({ ...binding }),
+        sendMessage: async message => {
+            messages.push(structuredClone(message));
+            if (message.type === 'LOGICAL_NODES_CHANGED') view?.applyDelta(message);
+        },
+        chrome: {
+            tabs: {
+                query: async () => {
+                    if (blockNextQuery) {
+                        blockNextQuery = false;
+                        signalQueryEntered();
+                        await queryGate;
+                    }
+                    return [{ id: 501, active: true }];
+                }
+            }
+        }
+    });
+    bridge.start();
+    view = new SidebarSessionView({
+        sendMessage: message => bridge.handleMessage(message),
+        windowId: 77,
+        pageSize: 100,
+        maxCachedItems: 200,
+        overscan: 20,
+        rowHeight: 32
+    });
+    const tokenBefore = repo.getSessionSyncToken(session.sessionId);
+    const loading = view.loadInitial();
+    await queryEntered;
+    const beforeMutation = repo.getSessionSyncToken(session.sessionId);
+    const renamed = await repo.updateSessionMeta(session.sessionId, { name: 'Renamed During Meta Query' });
+    await renamed.materialized;
+    const tokenAfter = repo.getSessionSyncToken(session.sessionId);
+    assert.equal(tokenAfter.sessionSeq, tokenBefore.sessionSeq + 1);
+    assert.equal(beforeMutation.sessionSeq, tokenBefore.sessionSeq, 'token is still old while tabs.query is blocked');
+    assert.ok(messages.some(message => message.type === 'LOGICAL_NODES_CHANGED'
+        && message.sessionSeq === tokenAfter.sessionSeq), 'concurrent committed delta was broadcast during load');
+    releaseQuery();
+    const meta = await loading;
+    assert.equal(meta.sessionId, session.sessionId);
+    assert.equal(meta.name, 'Renamed During Meta Query', 'baseline token was captured before the blocked query and the newer delta replayed');
+    assert.equal(view.getMeta().name, 'Renamed During Meta Query');
+    assert.deepEqual(view.getSyncToken(), tokenAfter);
+    bridge.stop();
 });
 
 test('auto-delete checks real remaining children when a persisted group counter drifted low', async () => {
