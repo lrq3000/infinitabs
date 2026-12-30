@@ -3263,3 +3263,93 @@ test('touched front trimming in a deep-scrolled group preserves startOffset and 
     assert.equal(tailAfter.absoluteRow, tailBefore.absoluteRow + 1,
         'inserting before the tail advances it by one row without a front-trim shift');
 });
+
+test('global trimCaches advances group startOffset, marks pagination flags and preserves anchoring', async () => {
+    const children = Array.from({ length: 80 }, (_, index) => ({
+        logicalId: `g-c${index}`, title: `Child ${index}`
+    }));
+    const session = makeSimpleSession({
+        groupDefs: [
+            { kind: 'group', logicalId: 'g', name: 'G', color: 'blue', children },
+            { kind: 'tab', logicalId: 'root-next', title: 'Root Next' }
+        ],
+        sessionCount: 0
+    });
+    // Normalize labels so the deep group page c30..c79 estimates startOffset 30 exactly.
+    session.nodeById.get('g').label = LABEL_GAP;
+    for (let index = 0; index < 80; index += 1) {
+        session.nodeById.get(`g-c${index}`).label = (index + 1) * LABEL_GAP;
+    }
+    session.nodeById.get('root-next').label = 2 * LABEL_GAP;
+    const baseHandler = session.transport.handler;
+    let initialRootPage = true;
+    let initialGroupPage = true;
+    session.transport.handler = async message => {
+        const page = await baseHandler(message);
+        if (message.type === 'GET_CONTAINER_PAGE' && message.containerId === 'session-1'
+            && initialRootPage && message.anchorLogicalId === undefined && message.afterLabel === undefined
+            && message.beforeLabel === undefined) {
+            initialRootPage = false;
+            return {
+                ...page,
+                items: page.items.filter(item => item.logicalId === 'g'),
+                hasMoreBefore: false,
+                hasMoreAfter: true,
+                childCount: 2
+            };
+        }
+        if (message.type === 'GET_CONTAINER_PAGE' && message.containerId === 'g' && initialGroupPage) {
+            initialGroupPage = false;
+            // Model a deep page whose cached pagination flags start false so the trim must set them.
+            return { ...page, hasMoreBefore: false, hasMoreAfter: false };
+        }
+        return page;
+    };
+    const renderer = new FakeRenderer({ scrollTop: 70 * 32, height: 640 });
+    const timers = new FakeTimers();
+    const view = new SidebarSessionView({
+        sendMessage: session.transport.sendMessage,
+        windowId: 11,
+        renderer,
+        pageSize: 50,
+        maxCachedItems: 51,
+        overscan: 20,
+        rowHeight: 32,
+        timers
+    });
+    await view.loadInitial();
+    await settleAsync();
+    const groupContainer = view.containers.get('g');
+    assert.ok(groupContainer, 'deep-scrolled group container exists');
+    assert.equal(groupContainer.startOffset, 30);
+    assert.equal(groupContainer.hasMoreBefore, false);
+    assert.equal(groupContainer.items.length, 50);
+    assert.equal(groupContainer.items[0].logicalId, 'g-c30');
+    assert.equal(view.getCachedRowCount(), 51);
+    const tailBefore = view.getRenderedRows().find(row => row.logicalId === 'g-c79');
+    assert.ok(tailBefore, 'tail child is rendered and protected');
+    assert.equal(tailBefore.absoluteRow, 80);
+
+    const loaded = await view.loadPage('next');
+    assert.ok(loaded, 'root next page was appended');
+    assert.equal(loaded.items[0].logicalId, 'root-next');
+    assert.ok(view.getCachedRowCount() <= 51, 'global trim restored the cache cap');
+    assert.equal(groupContainer.startOffset, 31, 'global group front trim advances startOffset by the removed span');
+    assert.equal(groupContainer.hasMoreBefore, true, 'global group front trim marks the earlier page as fetchable');
+    assert.equal(groupContainer.items.some(item => item.logicalId === 'g-c30'), false, 'front group item was trimmed');
+    view.refreshRendering();
+    const tailAfter = view.getRenderedRows().find(row => row.logicalId === 'g-c79');
+    assert.ok(tailAfter);
+    assert.equal(tailAfter.absoluteRow, tailBefore.absoluteRow,
+        'global group front trim preserves rendered absolute rows without drift');
+
+    const pageCallsBeforeRefetch = session.transport.pageCalls.length;
+    await view.handleViewportScroll({ scrollTop: 0, height: 640 });
+    await settleAsync();
+    const groupRefetchCalls = session.transport.pageCalls.slice(pageCallsBeforeRefetch)
+        .filter(call => call.containerId === 'g');
+    assert.ok(groupRefetchCalls.length >= 1, 'hasMoreBefore triggers an earlier group page refetch');
+    const refreshedGroup = view.containers.get('g');
+    assert.ok(refreshedGroup.items.some(item => item.logicalId === 'g-c30'),
+        'earlier group rows refetch after the global front trim');
+});

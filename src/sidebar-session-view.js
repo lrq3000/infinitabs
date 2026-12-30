@@ -2751,12 +2751,19 @@ export class SidebarSessionView {
                 if (container.items.length === 0) continue;
                 const lastIndex = container.items.length - 1;
                 if (!protectedIds.has(container.items[lastIndex].logicalId)) {
+                    // Dropping the loaded back keeps later group pages fetchable.
                     dropItem(container, lastIndex);
+                    container.hasMoreAfter = true;
                     trimmed = true;
                     break;
                 }
                 if (!protectedIds.has(container.items[0].logicalId)) {
-                    dropItem(container, 0);
+                    // Dropping the loaded front advances the group virtual anchor by the removed span and
+                    // marks earlier rows fetchable, so rendered descendants keep their absolute rows.
+                    const removedFrontFlatten = dropItem(container, 0);
+                    const priorOffset = Number.isSafeInteger(container.startOffset) ? Math.max(0, container.startOffset) : 0;
+                    container.startOffset = priorOffset + removedFrontFlatten;
+                    container.hasMoreBefore = true;
                     trimmed = true;
                     break;
                 }
