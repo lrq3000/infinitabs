@@ -362,11 +362,15 @@ const createShadow = () => ({
 const createBridgeStub = () => ({
     boundCalls: [],
     listCalls: 0,
+    historyCalls: 0,
     async sessionBound(windowId, sessionId) {
         this.boundCalls.push([windowId, sessionId]);
     },
     async notifySessionListChanged() {
         this.listCalls += 1;
+    },
+    async notifyHistoryUpdated() {
+        this.historyCalls += 1;
     }
 });
 
@@ -2222,4 +2226,54 @@ test('restoreWorkspace rollback merges only restore-owned window bindings and pr
     });
     assert.deepEqual(Object.keys(service.windowToSession).sort(), ['701', '702', '703'], 'rolled-back replacement bindings are removed without erasing unrelated windows');
     assert.equal((await repo.getSession(sessionC.sessionId)).lastBoundWindowId, 703);
+});
+
+test('workspace favorites and history tracking broadcast HISTORY_UPDATED when workspace selectors change', async () => {
+    const harness = await createHarness();
+    const bridge = createBridgeStub();
+    harness.service.setEventBridge(bridge);
+    const session = await createSession(harness, 'History Session');
+    await createTabs(harness.repo, session.sessionId, [{ url: 'https://history.test/', title: 'History Tab' }]);
+    const win = harness.chromeMock.addWindow({ tabs: [] });
+    await harness.service.bindWindowToSession(win.id, session.sessionId, { syncLive: false, scheduleShadow: false });
+    assert.equal(bridge.historyCalls, 0, 'window binding alone does not refresh workspace selector history');
+    const favorite = await harness.service.saveFavoriteWorkspace('History Favorite');
+    assert.equal(favorite.name, 'History Favorite');
+    assert.equal(bridge.historyCalls, 1, 'saving a favorite notifies other windows');
+    await harness.service.trackCurrentWorkspace();
+    assert.ok(bridge.historyCalls >= 2, 'tracking workspace history notifies other windows');
+});
+
+test('HISTORY_UPDATED is suppressed when the committed workspace history/favorite write fails', async () => {
+    const harness = await createHarness();
+    const bridge = createBridgeStub();
+    harness.service.setEventBridge(bridge);
+    const originalStorageSet = harness.chromeMock.api.storage.local.set;
+    let failStorageOnce = true;
+    harness.chromeMock.api.storage.local.set = async items => {
+        if (failStorageOnce) {
+            failStorageOnce = false;
+            throw new Error('history storage failed');
+        }
+        return originalStorageSet(items);
+    };
+    const beforeHistory = structuredClone(harness.service.workspaceHistory);
+    const beforeFavorites = structuredClone(harness.service.favoriteWorkspaces);
+    const beforeStoredHistory = structuredClone(harness.chromeMock.storageData.workspaceHistory);
+    const beforeStoredFavorites = structuredClone(harness.chromeMock.storageData.favoriteWorkspaces);
+    await assert.rejects(() => harness.service.mutatePersistedState(draft => {
+        draft.workspaceHistory = [{ id: 'failed-history', sessions: [] }];
+        draft.favoriteWorkspaces = [{ id: 'failed-favorite', name: 'Failed Favorite', sessions: [] }];
+        return { changedKeys: ['workspaceHistory', 'favoriteWorkspaces'] };
+    }), /history storage failed/);
+    assert.equal(bridge.historyCalls, 0, 'failed storage write never broadcasts HISTORY_UPDATED');
+    assert.deepEqual(harness.service.workspaceHistory, beforeHistory);
+    assert.deepEqual(harness.service.favoriteWorkspaces, beforeFavorites);
+    assert.deepEqual(harness.chromeMock.storageData.workspaceHistory, beforeStoredHistory);
+    assert.deepEqual(harness.chromeMock.storageData.favoriteWorkspaces, beforeStoredFavorites);
+    await harness.service.mutatePersistedState(draft => {
+        draft.favoriteWorkspaces = [{ id: 'saved-favorite', name: 'Saved Favorite', sessions: [] }];
+        return { changedKeys: ['favoriteWorkspaces'] };
+    });
+    assert.equal(bridge.historyCalls, 1, 'successful commit still broadcasts HISTORY_UPDATED once');
 });

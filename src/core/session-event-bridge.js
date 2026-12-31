@@ -9,8 +9,12 @@ const DEFAULT_MAX_PAGE_SIZE = 200;
 const MESSAGE_TYPES = Object.freeze({
     LOGICAL_NODES_CHANGED: 'LOGICAL_NODES_CHANGED',
     SESSION_META: 'SESSION_META',
-    SESSIONS_LIST_CHANGED: 'SESSIONS_LIST_CHANGED'
+    SESSIONS_LIST_CHANGED: 'SESSIONS_LIST_CHANGED',
+    HISTORY_UPDATED: 'HISTORY_UPDATED'
 });
+// Above this many changed row records in one committed action, publish one O(1) invalidation message
+// (with the new sync token) instead of serializing the whole row batch to each bound sidebar.
+const DEFAULT_BULK_DELTA_THRESHOLD = 64;
 
 const clone = value => (value === undefined ? undefined : structuredClone(value));
 
@@ -60,6 +64,7 @@ export class SessionEventBridge {
         sendMessage = async () => undefined,
         maxPageSize = DEFAULT_MAX_PAGE_SIZE,
         maxItemsPerCall = MAX_LOGICAL_ITEMS_BATCH,
+        bulkDeltaThreshold = DEFAULT_BULK_DELTA_THRESHOLD,
         chrome = null
     } = {}) {
         if (!repository || typeof repository.onDomainEvent !== 'function') {
@@ -78,7 +83,11 @@ export class SessionEventBridge {
         this.chrome = chrome && typeof chrome === 'object' ? chrome : null;
         this.maxPageSize = normalizeMaxPageSize(maxPageSize);
         this.maxItemsPerCall = Math.min(MAX_LOGICAL_ITEMS_BATCH, validatePositiveInteger(maxItemsPerCall, 'maxItemsPerCall'));
+        this.bulkDeltaThreshold = Math.max(1, validatePositiveInteger(bulkDeltaThreshold, 'bulkDeltaThreshold'));
         this.unsubscribe = null;
+        // Repository events from one committed action share actionSeq; buffer them until the final
+        // actionComplete event so the sidebar receives one complete delta batch instead of a message storm.
+        this.pendingActionEvents = new Map();
     }
 
     /** Subscribes to repository domain events until stop() is called; repeated start() calls are idempotent. */
@@ -111,52 +120,162 @@ export class SessionEventBridge {
     }
 
     /**
-     * Maps one repository domain event into at most one LOGICAL_NODES_CHANGED message per window currently bound to the event's session.
-     * Unrelated windows never receive the event, and payload arrays contain only the changed node/link records carried by the repository event.
+     * Buffers repository events carrying actionSeq until the final actionComplete event, then dispatches
+     * one complete LOGICAL_NODES_CHANGED batch per bound window. Direct callers without actionSeq receive
+     * synchronous legacy dispatch from the same accumulator path.
      */
     handleDomainEvent(event) {
         if (!event || typeof event !== 'object') return;
-        const delta = this.#buildDelta(event);
-        if (!delta) return;
-        const targets = this.#targetWindowsFor(delta.sessionId, delta.explicitWindowId);
-        for (const windowId of targets) {
-            const message = {
-                type: MESSAGE_TYPES.LOGICAL_NODES_CHANGED,
-                windowId,
-                sessionId: delta.sessionId,
-                upserts: clone(delta.upserts),
-                moved: clone(delta.moved),
-                deleted: clone(delta.deleted),
-                liveChanges: delta.liveChanges.map(entry => ({ ...clone(entry), windowId })),
-                activeLogicalId: delta.activeLogicalId ?? null,
-                sessionMeta: clone(delta.sessionMeta) ?? null,
-                durabilityState: delta.durabilityState,
-                // Repository rollback corrections are authoritative committed deltas; B3 uses this flag alongside durabilityState.
-                corrective: delta.corrective
-            };
-            this.#dispatch(message);
+        if (!Number.isSafeInteger(event.actionSeq)) {
+            this.#dispatchEventGroup([event]);
+            return;
         }
-        // Cross-session node-move: the repository emits node-move only for the destination session with previousSessionId set.
-        // Windows still bound to the source session need an explicit removal delta. The deleted entry plus crossSessionMoveOut flag
-        // tells the sidebar contract to remove that row without treating it as permanent deletion; destination windows receive the
-        // moved/upsert delta above so the row appears in its new session container.
-        if (delta.crossSessionMoveOut) {
-            const previousTargets = this.#targetWindowsFor(delta.previousSessionId, null);
-            for (const windowId of previousTargets) {
-                this.#dispatch({
+        let pending = this.pendingActionEvents.get(event.actionSeq);
+        if (!pending) {
+            pending = { events: [], flushScheduled: false };
+            this.pendingActionEvents.set(event.actionSeq, pending);
+        }
+        pending.events.push(event);
+        if (event.actionComplete === true) {
+            this.pendingActionEvents.delete(event.actionSeq);
+            this.#dispatchEventGroup(pending.events);
+            return;
+        }
+        if (!pending.flushScheduled) {
+            pending.flushScheduled = true;
+            const schedule = typeof queueMicrotask === 'function'
+                ? queueMicrotask
+                : callback => Promise.resolve().then(callback);
+            schedule(() => {
+                const current = this.pendingActionEvents.get(event.actionSeq);
+                if (!current || current !== pending) return;
+                this.pendingActionEvents.delete(event.actionSeq);
+                this.#dispatchEventGroup(pending.events);
+            });
+        }
+    }
+
+    #createDeltaAccumulator(sessionId, explicitWindowId = null) {
+        return {
+            sessionId: sessionId ?? null,
+            explicitWindowId: explicitWindowId ?? null,
+            previousSessionId: null,
+            crossSessionMoveOut: false,
+            durabilityState: 'committed',
+            corrective: false,
+            sessionDeleted: false,
+            syncToken: null,
+            upserts: new Map(),
+            moved: new Map(),
+            deleted: new Map(),
+            liveChanges: new Map(),
+            activeLogicalId: null,
+            sessionMeta: null
+        };
+    }
+
+    #accumulateDelta(accumulator, delta) {
+        accumulator.durabilityState = delta.durabilityState ?? 'committed';
+        accumulator.corrective = accumulator.corrective || Boolean(delta.corrective);
+        if (delta.sessionDeleted === true) accumulator.sessionDeleted = true;
+        if (typeof delta.workerEpoch === 'string' && Number.isSafeInteger(delta.sessionSeq)) {
+            accumulator.syncToken = { workerEpoch: delta.workerEpoch, sessionSeq: delta.sessionSeq };
+        }
+        for (const node of delta.upserts ?? []) {
+            if (!node || typeof node.logicalId !== 'string' || accumulator.deleted.has(node.logicalId)) continue;
+            accumulator.upserts.set(node.logicalId, clone(node));
+        }
+        for (const move of delta.moved ?? []) {
+            if (!move || typeof move.logicalId !== 'string' || accumulator.deleted.has(move.logicalId)) continue;
+            accumulator.moved.set(move.logicalId, clone(move));
+        }
+        for (const deleted of delta.deleted ?? []) {
+            if (!deleted || typeof deleted.logicalId !== 'string') continue;
+            accumulator.deleted.set(deleted.logicalId, clone(deleted));
+            // A node deleted in this committed batch must not also resurrect as an upsert or move in the same message.
+            accumulator.upserts.delete(deleted.logicalId);
+            accumulator.moved.delete(deleted.logicalId);
+        }
+        for (const entry of delta.liveChanges ?? []) {
+            if (!entry || typeof entry.logicalId !== 'string') continue;
+            accumulator.liveChanges.set(entry.logicalId, clone(entry));
+        }
+        if (delta.sessionMeta && typeof delta.sessionMeta === 'object') {
+            accumulator.sessionMeta = { ...(accumulator.sessionMeta ?? {}), ...clone(delta.sessionMeta) };
+        }
+        if (typeof delta.activeLogicalId === 'string' && delta.activeLogicalId.length > 0) {
+            accumulator.activeLogicalId = delta.activeLogicalId;
+        }
+    }
+
+    /**
+     * Groups all deltas of one committed action per session (and explicit window) so a single sidebar
+     * applyDelta call observes the complete batch: child delete plus ancestor group counter upsert plus
+     * session meta, or destination move plus source removal for cross-session moves.
+     */
+    #dispatchEventGroup(events) {
+        const accumulators = new Map();
+        let batchActionSeq = null;
+        const getAccumulator = (sessionId, explicitWindowId = null, previousSessionId = null) => {
+            const key = `${sessionId ?? ''}|${explicitWindowId ?? ''}`;
+            let accumulator = accumulators.get(key);
+            if (!accumulator) {
+                accumulator = this.#createDeltaAccumulator(sessionId, explicitWindowId);
+                accumulators.set(key, accumulator);
+            }
+            if (previousSessionId && !accumulator.previousSessionId) accumulator.previousSessionId = previousSessionId;
+            return accumulator;
+        };
+        for (const event of events) {
+            if (batchActionSeq === null && Number.isSafeInteger(event.actionSeq)) batchActionSeq = event.actionSeq;
+            const delta = this.#buildDelta(event);
+            if (!delta) continue;
+            const destination = getAccumulator(delta.sessionId, delta.explicitWindowId);
+            this.#accumulateDelta(destination, delta);
+            // Cross-session node-move: source-session windows need an explicit removal alongside any
+            // source-session counter/meta events from the same committed plan.
+            if (delta.crossSessionMoveOut) {
+                const source = getAccumulator(delta.previousSessionId, null, delta.previousSessionId);
+                source.deleted.set(delta.crossSessionMoveOut.logicalId, clone(delta.crossSessionMoveOut));
+                source.upserts.delete(delta.crossSessionMoveOut.logicalId);
+                source.moved.delete(delta.crossSessionMoveOut.logicalId);
+                source.crossSessionMoveOut = true;
+                source.durabilityState = delta.durabilityState ?? 'committed';
+                source.corrective = source.corrective || Boolean(delta.corrective);
+                if (typeof delta.previousWorkerEpoch === 'string' && Number.isSafeInteger(delta.previousSessionSeq)) {
+                    source.syncToken = { workerEpoch: delta.previousWorkerEpoch, sessionSeq: delta.previousSessionSeq };
+                }
+            }
+        }
+        for (const accumulator of accumulators.values()) {
+            const targets = this.#targetWindowsFor(accumulator.sessionId, accumulator.explicitWindowId);
+            if (targets.length === 0) continue;
+            const changeCount = accumulator.upserts.size + accumulator.moved.size
+                + accumulator.deleted.size + accumulator.liveChanges.size;
+            const bulkInvalidation = changeCount >= this.bulkDeltaThreshold;
+            for (const windowId of targets) {
+                const message = {
                     type: MESSAGE_TYPES.LOGICAL_NODES_CHANGED,
                     windowId,
-                    sessionId: delta.previousSessionId,
-                    upserts: [],
-                    moved: [],
-                    deleted: [{ logicalId: delta.crossSessionMoveOut.logicalId, revision: delta.crossSessionMoveOut.revision }],
-                    liveChanges: [],
-                    activeLogicalId: null,
-                    sessionMeta: null,
-                    durabilityState: delta.durabilityState,
-                    corrective: delta.corrective,
-                    crossSessionMoveOut: true
-                });
+                    sessionId: accumulator.sessionId,
+                    upserts: bulkInvalidation ? [] : [...accumulator.upserts.values()].map(clone),
+                    moved: bulkInvalidation ? [] : [...accumulator.moved.values()].map(clone),
+                    deleted: bulkInvalidation ? [] : [...accumulator.deleted.values()].map(clone),
+                    liveChanges: bulkInvalidation ? [] : [...accumulator.liveChanges.values()].map(entry => ({ ...clone(entry), windowId })),
+                    activeLogicalId: accumulator.activeLogicalId ?? null,
+                    sessionMeta: clone(accumulator.sessionMeta) ?? null,
+                    durabilityState: accumulator.durabilityState,
+                    // Repository rollback corrections are authoritative committed deltas; B3 uses this flag alongside durabilityState.
+                    corrective: accumulator.corrective,
+                    ...(bulkInvalidation ? { invalidation: true } : {}),
+                    ...(accumulator.sessionDeleted ? { sessionDeleted: true } : {}),
+                    ...(accumulator.syncToken
+                        ? { workerEpoch: accumulator.syncToken.workerEpoch, sessionSeq: accumulator.syncToken.sessionSeq }
+                        : {}),
+                    ...(batchActionSeq !== null ? { actionSeq: batchActionSeq } : {}),
+                    ...(accumulator.crossSessionMoveOut ? { crossSessionMoveOut: true } : {})
+                };
+                this.#dispatch(message);
             }
         }
     }
@@ -201,12 +320,19 @@ export class SessionEventBridge {
         });
     }
 
+    /** Broadcasts that workspace history/favorites selectors should reload their bounded persisted lists. */
+    async notifyHistoryUpdated() {
+        await this.#dispatchAsync({ type: MESSAGE_TYPES.HISTORY_UPDATED });
+    }
+
     /** Handles the exact runtime queries from handoff Section 12 and returns null for unrecognized message types so callers can delegate. */
     async handleMessage(message) {
         if (!message || typeof message !== 'object' || typeof message.type !== 'string') return null;
         switch (message.type) {
             case 'GET_SESSION_META':
                 return this.#handleGetSessionMeta(message);
+            case 'GET_SESSION_SYNC':
+                return this.#handleGetSessionSync(message);
             case 'GET_CONTAINER_PAGE':
                 return this.#handleGetContainerPage(message);
             case 'GET_LOGICAL_ITEMS':
@@ -269,6 +395,11 @@ export class SessionEventBridge {
             crossSessionMoveOut: null,
             durabilityState,
             corrective,
+            sessionDeleted: false,
+            workerEpoch: typeof event.workerEpoch === 'string' ? event.workerEpoch : null,
+            sessionSeq: Number.isSafeInteger(event.sessionSeq) ? event.sessionSeq : null,
+            previousWorkerEpoch: typeof event.previousWorkerEpoch === 'string' ? event.previousWorkerEpoch : null,
+            previousSessionSeq: Number.isSafeInteger(event.previousSessionSeq) ? event.previousSessionSeq : null,
             upserts: [],
             moved: [],
             deleted: [],
@@ -324,9 +455,11 @@ export class SessionEventBridge {
                 base.sessionMeta = summarizeSessionMeta(event.session);
                 return base;
             }
+            case 'session-delete': {
+                base.sessionDeleted = true;
+                return base;
+            }
             default:
-                // session-delete (including corrective session-delete) has no LOGICAL_NODES_CHANGED delta representation in this bridge and is ignored here;
-                // all mapped delta types above carry the corrective flag through base.
                 return null;
         }
     }
@@ -356,6 +489,11 @@ export class SessionEventBridge {
         const map = this.#readWindowToSession();
         const sessionId = map[String(message.windowId)];
         if (!sessionId) return null;
+        // Capture the baseline token before the first await so metadata can never be returned with a newer token;
+        // an older baseline is safe because a following delta replays, while a newer token would suppress that delta.
+        const syncToken = typeof this.repository.getSessionSyncToken === 'function'
+            ? this.repository.getSessionSyncToken(sessionId)
+            : null;
         const session = await this.repository.getSession(sessionId);
         if (!session) return null;
         const activeNativeTabId = await this.#queryActiveNativeTabId(message.windowId);
@@ -366,8 +504,27 @@ export class SessionEventBridge {
             logicalTabCount: Number.isSafeInteger(session.logicalTabCount) ? session.logicalTabCount : 0,
             rootItemCount: Number.isSafeInteger(session.rootItemCount) ? session.rootItemCount : 0,
             // Section 12 always includes this field; null means the window has no observable active native tab.
-            activeNativeTabId
+            activeNativeTabId,
+            ...(syncToken ? { workerEpoch: syncToken.workerEpoch, sessionSeq: syncToken.sessionSeq } : {})
         };
+    }
+
+    /** O(1) in-memory sync token query; accepts a bound windowId or an explicit sessionId and never reads IndexedDB. */
+    async #handleGetSessionSync(message) {
+        let sessionId = null;
+        if (message.windowId !== undefined && message.windowId !== null) {
+            const map = this.#readWindowToSession();
+            sessionId = map[String(message.windowId)] ?? null;
+            if (!sessionId) return null;
+        } else if (typeof message.sessionId === 'string' && message.sessionId.length > 0) {
+            sessionId = message.sessionId;
+        } else {
+            return null;
+        }
+        const token = typeof this.repository.getSessionSyncToken === 'function'
+            ? this.repository.getSessionSyncToken(sessionId)
+            : { workerEpoch: null, sessionSeq: 0 };
+        return { sessionId, workerEpoch: token.workerEpoch, sessionSeq: token.sessionSeq };
     }
 
     async #queryActiveNativeTabId(windowId) {

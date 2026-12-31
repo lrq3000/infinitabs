@@ -81,10 +81,10 @@ test('event bridge routes deltas only to bound windows and maps every repository
     assert.deepEqual(Object.keys(sessionMetaA.sessionMeta).sort(), ['lastActiveLogicalId', 'logicalTabCount', 'name']);
     assert.ok(messages.every(message => message.windowId !== 20));
 
-    // Session B metadata update reaches only window 20 with one upsert.
+    // Session B metadata update reaches only window 20 as one complete committed delta batch.
     messages.length = 0;
     const tabB1 = await createTab(repo, sessionB.sessionId, 'https://b1.test/', 'B1');
-    assert.ok(messages.length >= 2);
+    assert.equal(messages.length, 1, 'one committed action produces one coalesced delta batch per window');
     assert.ok(messages.every(message => message.windowId === 20 && message.sessionId === sessionB.sessionId));
     messages.length = 0;
     const updateB = await repo.updateTabMetadata(tabB1.logicalId, { title: 'B1 Updated' });
@@ -298,13 +298,16 @@ test('event bridge query handlers implement bounded Section 12 protocol messages
 
     // GET_SESSION_META
     const meta = await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 7 });
+    const syncToken = repo.getSessionSyncToken(sessionA.sessionId);
     assert.deepEqual(meta, {
         sessionId: sessionA.sessionId,
         name: 'Query A',
         lastActiveLogicalId: created[5].logicalId,
         logicalTabCount: 30,
         rootItemCount: 30,
-        activeNativeTabId: null
+        activeNativeTabId: null,
+        workerEpoch: syncToken.workerEpoch,
+        sessionSeq: syncToken.sessionSeq
     });
     assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: 999 }), null);
     assert.equal(await bridge.handleMessage({ type: 'GET_SESSION_META', windowId: null }), null);

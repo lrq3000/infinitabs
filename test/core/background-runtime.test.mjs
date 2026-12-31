@@ -641,6 +641,30 @@ test('legacy migration dynamic seam runs after live windows bind in background, 
     assert.equal(sumBookmarkCalls(chrome), 0);
 });
 
+test('runtime generates a fresh workerEpoch per init and serves GET_SESSION_SYNC through the allowlisted bridge query', async () => {
+    const chrome = new FakeChrome({ windows: [] });
+    const { runtime } = createRuntime({ chrome });
+    await runtime.init({ isInstallation: true });
+    const firstEpoch = runtime.workerEpoch;
+    assert.equal(typeof firstEpoch, 'string');
+    assert.ok(firstEpoch.length > 0);
+    chrome.addWindow({ id: 1 });
+    const sessionReceipt = await runtime.repository.createSession({ name: 'Runtime Sync' });
+    await sessionReceipt.materialized;
+    await runtime.sessionService.bindWindowToSession(1, sessionReceipt.value.sessionId, { syncLive: false });
+    const reply = await runtime.handleMessage({ type: 'GET_SESSION_SYNC', windowId: 1 });
+    assert.equal(reply.sessionId, sessionReceipt.value.sessionId);
+    assert.equal(reply.workerEpoch, firstEpoch);
+    assert.ok(Number.isSafeInteger(reply.sessionSeq) && reply.sessionSeq >= 1);
+    assert.equal(await runtime.handleMessage({ type: 'GET_SESSION_SYNC', windowId: 99 }), null);
+
+    const secondChrome = new FakeChrome({ windows: [] });
+    const { runtime: secondRuntime } = createRuntime({ chrome: secondChrome });
+    await secondRuntime.init({ isInstallation: true });
+    assert.equal(typeof secondRuntime.workerEpoch, 'string');
+    assert.notEqual(secondRuntime.workerEpoch, firstEpoch, 'each worker init receives a distinct epoch');
+});
+
 test('bridge queries delegate by explicit type allowlist and decorate liveTabIds; unbound GET_SESSION_META keeps null', async () => {
     const chrome = new FakeChrome({ windows: [] });
     const { runtime } = createRuntime({ chrome });
@@ -1071,6 +1095,45 @@ test('DELETE_MOUNTED_TABS_IN_GROUP deletes recursive live tabs only and preserve
     assert.ok(await runtime.repository.getNode(outer.value.logicalId), 'outer group container preserved');
     assert.ok(await runtime.repository.getNode(inner.value.logicalId), 'nested group container preserved');
     assert.ok(chrome.removedTabIds.includes(nativeOuter.id) && chrome.removedTabIds.includes(nativeInner.id), 'live native tabs closed');
+    assert.equal(sumBookmarkCalls(chrome), 0);
+});
+
+test('DELETE_MOUNTED_TABS_IN_GROUP auto-deletes a flat group emptied by removing its only mounted tabs', async () => {
+    const chrome = new FakeChrome({ windows: [] });
+    const wiring = {
+        createMruChromeAdapter() {
+            return {
+                start() {}, handleMessage: async () => null,
+                isInternalTab: () => false, isWorkspaceBridgeTab: () => false,
+                isInternalWindow: async () => false, isInternalWindowId: () => false,
+                windowRemoved: () => false, stateChanged() {}, observeLogicalVisit() {},
+                async captureLogicalDeletion() {}, async refreshWorkingSetCatalog() {}
+            };
+        }
+    };
+    const { runtime } = createRuntime({ chrome, mruWiring: wiring });
+    await runtime.init({ isInstallation: true });
+    const sessionReceipt = await runtime.repository.createSession({ name: 'MountedOnlyEmpty' });
+    await sessionReceipt.materialized;
+    const sessionId = sessionReceipt.value.sessionId;
+    chrome.addWindow({ id: 1 });
+    await runtime.sessionService.bindWindowToSession(1, sessionId, { syncLive: false });
+    const group = await runtime.repository.createGroup({ sessionId, containerId: sessionId, name: 'Only Mounted', color: 'blue' });
+    await group.materialized;
+    const liveTab = await runtime.repository.createTab({ sessionId, containerId: group.value.logicalId, url: 'https://only-mounted.test/', title: 'Only Mounted' });
+    await liveTab.materialized;
+    const nativeTab = chrome.addTab({ id: 611, windowId: 1, url: 'https://only-mounted.test/', title: 'Only Mounted', active: true });
+    await runtime.repository.attachLive({ nativeTabId: nativeTab.id, windowId: 1, nativeGroupId: -1, lastKnownIndex: 0, lastKnownUrl: nativeTab.url, lastKnownTitle: nativeTab.title }, liveTab.value.logicalId);
+
+    const result = await runtime.handleMessage({ type: 'DELETE_MOUNTED_TABS_IN_GROUP', windowId: 1, groupId: group.value.logicalId });
+    assert.equal(result.success, true);
+    assert.deepEqual(result.deletedLogicalIds, [liveTab.value.logicalId]);
+    assert.equal(await runtime.repository.getNode(liveTab.value.logicalId), null);
+    assert.equal(await runtime.repository.getNode(group.value.logicalId), null, 'flat group emptied by mounted-only deletion is auto-deleted');
+    const storedSession = await runtime.repository.getSession(sessionId);
+    assert.equal(storedSession.logicalTabCount, 0);
+    assert.equal(storedSession.rootItemCount, 0);
+    assert.ok(chrome.removedTabIds.includes(nativeTab.id));
     assert.equal(sumBookmarkCalls(chrome), 0);
 });
 

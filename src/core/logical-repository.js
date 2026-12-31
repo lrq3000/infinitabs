@@ -82,6 +82,10 @@ class ReadOnlyMapView extends Map {
 
 const clone = value => (value === undefined ? undefined : structuredClone(value));
 
+const createLocalWorkerEpoch = () => (typeof globalThis.crypto?.randomUUID === 'function'
+    ? globalThis.crypto.randomUUID()
+    : `epoch-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+
 const isRecordObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
 const assertNonEmptyString = (value, label) => {
@@ -179,6 +183,9 @@ export class LogicalRepository {
     #readOnlySetViews = new WeakMap();
     #nextActionSeq = 1;
     #nextOutboxSeq = 1;
+    // Ephemeral worker/session sync tokens: O(T) memory, never persisted to IndexedDB.
+    #workerEpoch;
+    #sessionSeq = new Map();
     #initPromise = null;
     #initialized = false;
     #mutationTail = Promise.resolve();
@@ -189,7 +196,8 @@ export class LogicalRepository {
         store,
         cacheSize = DEFAULT_CACHE_SIZE,
         createUuid = () => crypto.randomUUID(),
-        clock = () => Date.now()
+        clock = () => Date.now(),
+        workerEpoch = null
     } = {}) {
         if (!store || typeof store.read !== 'function' || typeof store.readAll !== 'function'
             || typeof store.runTransaction !== 'function' || typeof store.queryContainerPage !== 'function') {
@@ -204,6 +212,7 @@ export class LogicalRepository {
         this.#store = store;
         this.#createUuid = createUuid;
         this.#clock = clock;
+        this.#workerEpoch = typeof workerEpoch === 'string' && workerEpoch.length > 0 ? workerEpoch : createLocalWorkerEpoch();
         this.#liveByNativeTabIdView = new ReadOnlyMapView(this.#liveNativeToLogical);
         this.#liveByLogicalIdView = new ReadOnlyMapView(this.#liveLogicalToNatives, set => this.#getReadOnlySetView(set));
     }
@@ -211,6 +220,28 @@ export class LogicalRepository {
     /** Public read-only store handle required by bookmark shadow/importer integration. */
     get store() {
         return this.#store;
+    }
+
+    /** Ephemeral worker epoch used by sync tokens; changes whenever a new worker core initializes. */
+    getWorkerEpoch() {
+        return this.#workerEpoch;
+    }
+
+    /** Sets a fresh worker epoch and clears the in-memory per-session sequence map without touching IndexedDB. */
+    setWorkerEpoch(workerEpoch) {
+        assertNonEmptyString(workerEpoch, 'workerEpoch');
+        if (workerEpoch === this.#workerEpoch) return;
+        this.#workerEpoch = workerEpoch;
+        this.#sessionSeq.clear();
+    }
+
+    /** O(1) expected in-memory sync token lookup; never reads IndexedDB. */
+    getSessionSyncToken(sessionId) {
+        assertNonEmptyString(sessionId, 'sessionId');
+        return {
+            workerEpoch: this.#workerEpoch,
+            sessionSeq: this.#sessionSeq.get(sessionId) ?? 0
+        };
     }
 
     /** Small dynamic read-only nativeTabId -> logicalId Map view used by live placement; size scales with M live tabs. */
@@ -786,13 +817,30 @@ export class LogicalRepository {
         }
     }
 
-    #emitPlanEvents(plan) {
+    /**
+     * Projects one committed plan into a complete, deduplicated event batch.
+     * Explicit node events win first; remaining committed nodeChanges (notably ancestor group counter
+     * updates from #adjustCounters) become node-upsert events so unhydrated/collapsed sidebars stay exact.
+     * The same batch sequence and a final actionComplete marker let SessionEventBridge coalesce the action
+     * into one sidebar delta without changing the public per-event listener contract.
+     */
+    #emitPlanEvents(plan, { actionSeq = null } = {}) {
         const outboxChanged = plan.outboxChanges.size > 0;
-        const emit = (event, durabilityState = 'committed') => this.#emit({ ...event, outboxChanged }, durabilityState);
+        const prepared = [];
+        const emit = (event, durabilityState = 'committed') => prepared.push({ event, durabilityState });
         const emittedNodeIds = new Set();
+        const deletedNodeIds = new Set();
+        for (const spec of plan.nodeEventSpecs) {
+            if (spec.type === 'node-delete') deletedNodeIds.add(spec.logicalId);
+        }
+        for (const logicalId of plan.nodeChanges.keys()) {
+            if (plan.nodeChanges.get(logicalId) === null) deletedNodeIds.add(logicalId);
+        }
         for (const spec of plan.nodeEventSpecs) {
             const finalNode = plan.nodeChanges.has(spec.logicalId) ? plan.nodeChanges.get(spec.logicalId) : null;
             if (spec.type === 'node-delete') {
+                // A node deleted in this plan is never eligible for a same-commit upsert and its delete is emitted once.
+                if (emittedNodeIds.has(spec.logicalId)) continue;
                 const { deletedNode, ...deleteExtra } = spec.extra;
                 const oldNode = deletedNode ?? null;
                 emit({
@@ -807,7 +855,7 @@ export class LogicalRepository {
                 emittedNodeIds.add(spec.logicalId);
                 continue;
             }
-            if (!finalNode) continue;
+            if (!finalNode || deletedNodeIds.has(spec.logicalId) || emittedNodeIds.has(spec.logicalId)) continue;
             const { deletedNode: _deletedNode, ...extra } = spec.extra;
             emit({
                 type: spec.type,
@@ -820,7 +868,7 @@ export class LogicalRepository {
             emittedNodeIds.add(spec.logicalId);
         }
         for (const logicalId of plan.relabeledExistingIds) {
-            if (emittedNodeIds.has(logicalId)) continue;
+            if (emittedNodeIds.has(logicalId) || deletedNodeIds.has(logicalId)) continue;
             const finalNode = plan.nodeChanges.get(logicalId);
             if (!finalNode) continue;
             emit({
@@ -831,6 +879,22 @@ export class LogicalRepository {
                 node: clone(finalNode),
                 relabelOnly: true
             });
+            emittedNodeIds.add(logicalId);
+        }
+        // Complete projection: any remaining live nodeChanges record was changed in this committed plan
+        // (for example an ancestor group's childCount/logicalTabCount updated by #adjustCounters, whose
+        // revision intentionally does not change) and must reach the sidebar as a node upsert exactly once.
+        for (const [logicalId, finalNode] of plan.nodeChanges) {
+            if (!finalNode || emittedNodeIds.has(logicalId) || deletedNodeIds.has(logicalId)) continue;
+            emit({
+                type: 'node-upsert',
+                logicalId,
+                sessionId: finalNode.sessionId,
+                revision: finalNode.revision,
+                node: clone(finalNode),
+                counterUpdate: true
+            });
+            emittedNodeIds.add(logicalId);
         }
         for (const [sessionId, session] of plan.sessionChanges) {
             if (!session) {
@@ -861,6 +925,53 @@ export class LogicalRepository {
             });
         }
         for (const event of plan.directEvents) emit(event);
+        this.#publishEventBatch(prepared, { outboxChanged, actionSeq });
+    }
+
+    /**
+     * Publishes one committed action's prepared events as one token-bearing batch.
+     * Every affected session gets exactly one monotonic sequence increment for the action; events carry
+     * {workerEpoch, sessionSeq} for their own session and previousSessionSeq for cross-session moves.
+     */
+    #publishEventBatch(prepared, { outboxChanged = false, actionSeq = null } = {}) {
+        if (prepared.length === 0) return;
+        const sessionOfEvent = event => event.sessionId
+            ?? event.session?.sessionId
+            ?? event.node?.sessionId
+            ?? null;
+        const affectedSessions = new Set();
+        for (const { event } of prepared) {
+            const primary = sessionOfEvent(event);
+            if (primary) affectedSessions.add(primary);
+            if (event.previousSessionId) affectedSessions.add(event.previousSessionId);
+        }
+        const tokens = new Map();
+        for (const sessionId of affectedSessions) {
+            const sessionSeq = (this.#sessionSeq.get(sessionId) ?? 0) + 1;
+            this.#sessionSeq.set(sessionId, sessionSeq);
+            tokens.set(sessionId, { workerEpoch: this.#workerEpoch, sessionSeq });
+        }
+        const deletedSessions = new Set();
+        for (let index = 0; index < prepared.length; index += 1) {
+            const { event, durabilityState } = prepared[index];
+            const primary = sessionOfEvent(event);
+            const token = primary ? tokens.get(primary) : null;
+            const previousToken = event.previousSessionId ? tokens.get(event.previousSessionId) : null;
+            if (event.type === 'session-delete' && event.sessionId) deletedSessions.add(event.sessionId);
+            this.#emit({
+                ...event,
+                outboxChanged,
+                ...(actionSeq !== null ? { actionSeq } : {}),
+                // The marker on the last event lets the bridge flush synchronously after the final event of this commit.
+                ...(actionSeq !== null && index === prepared.length - 1 ? { actionComplete: true } : {}),
+                ...(token ? { workerEpoch: token.workerEpoch, sessionSeq: token.sessionSeq } : {}),
+                ...(event.previousSessionId && previousToken
+                    ? { previousWorkerEpoch: previousToken.workerEpoch, previousSessionSeq: previousToken.sessionSeq }
+                    : {})
+            }, durabilityState);
+        }
+        // Keep the per-session map O(active sessions): deleted session ids cannot be refreshed again.
+        for (const sessionId of deletedSessions) this.#sessionSeq.delete(sessionId);
     }
 
     /**
@@ -875,7 +986,7 @@ export class LogicalRepository {
         this.#nextActionSeq += 1;
         this.#nextOutboxSeq = nextOutboxSeq;
         this.#applyPlanToCaches(plan);
-        this.#emitPlanEvents(plan);
+        this.#emitPlanEvents(plan, { actionSeq: seq });
         const committed = Promise.resolve();
         return {
             seq,
@@ -1502,6 +1613,22 @@ export class LogicalRepository {
             nodeKind: current.kind,
             deletedNode: clone(current)
         });
+        // Product rule: deleting the last child tab of a supported flat (session-root-owned) group
+        // auto-deletes the now-empty group in the same plan/transaction. Move-out and explicit group
+        // deletion do not trigger this rule; saved-only siblings keep childCount > 0 and preserve the group.
+        if (current.kind === 'tab' && current.containerId !== current.sessionId) {
+            const parentGroup = await this.#getPlanNode(plan, current.containerId);
+            if (parentGroup && parentGroup.kind === 'group'
+                && parentGroup.containerId === parentGroup.sessionId
+                && Number.isSafeInteger(parentGroup.childCount) && parentGroup.childCount <= 0) {
+                // Defensive emptiness check before auto-delete: persisted group counters can drift after
+                // concurrent native group events, so never orphan actual children based on childCount alone.
+                // On a healthy final-tab deletion this costs one bounded empty-container page read; on stale
+                // counters it keeps the group until its real last child is deleted.
+                const remainingChildren = await this.#getContainerItemsForPlanning(plan, current.containerId);
+                if (remainingChildren.length === 0) await this.#deleteSingleNode(plan, parentGroup);
+            }
+        }
         return mapping;
     }
 
@@ -2567,44 +2694,51 @@ export class LogicalRepository {
     /** Emits committed domain deltas after direct administrative import replaced a target session's records. */
     #emitImportDeltas({ previousNodes, previousLiveLinks, importedNodes, sessionRecord }) {
         const importedById = new Map(importedNodes.map(node => [node.logicalId, node]));
+        const prepared = [];
+        const emit = event => prepared.push({ event, durabilityState: 'committed' });
         const previousIds = new Set();
         for (const node of previousNodes) {
             previousIds.add(node.logicalId);
             if (importedById.has(node.logicalId)) continue;
-            this.#emit({
+            emit({
                 type: 'node-delete',
                 logicalId: node.logicalId,
                 sessionId: node.sessionId,
                 revision: node.revision + 1,
                 nodeKind: node.kind,
                 node: clone(node)
-            }, 'committed');
+            });
         }
         for (const node of importedNodes) {
-            this.#emit({
+            emit({
                 type: 'node-upsert',
                 logicalId: node.logicalId,
                 sessionId: node.sessionId,
                 revision: node.revision,
                 node: clone(node)
-            }, 'committed');
+            });
         }
-        this.#emit({
+        emit({
             type: 'session-meta',
             sessionId: sessionRecord.sessionId,
             session: clone(sessionRecord),
             revision: sessionRecord.revision
-        }, 'committed');
+        });
         for (const logicalId of new Set(previousLiveLinks.map(link => link.logicalId))) {
             const node = importedById.get(logicalId) ?? null;
-            this.#emit({
+            emit({
                 type: 'live-change',
                 logicalId,
                 sessionId: node?.sessionId ?? sessionRecord.sessionId,
                 liveTabIds: this.#liveTabIdsFor(logicalId),
                 revision: node?.revision ?? 0
-            }, 'committed');
+            });
         }
+        // Admin import/restore is an explicit O(N) operation for durable writes, but its sidebar publication
+        // is still one commit-boundary batch (collapsed to O(1) invalidation above the bridge threshold).
+        const actionSeq = this.#nextActionSeq;
+        this.#nextActionSeq += 1;
+        this.#publishEventBatch(prepared, { outboxChanged: false, actionSeq });
     }
 
     /**

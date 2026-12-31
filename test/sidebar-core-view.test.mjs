@@ -2456,3 +2456,900 @@ test('Live Only still hides a fully hydrated group that contains only unmounted 
     assert.equal(renderer.rows.has('saved-only'), false, 'group with no mounted descendants stays hidden in Live Only');
     assert.equal(renderer.rows.has('saved-c0'), false);
 });
+
+// --- Sidebar refresh contract: batch projection, derived Live Only group visibility and O(1) delta path ---
+test('Live Only batch delete hides a hydrated group once no mounted descendants remain and preserves DOM identities', async () => {
+    const groupDefs = [
+        { kind: 'tab', logicalId: 'root-a', title: 'Root A', liveTabIds: [9901] },
+        { kind: 'tab', logicalId: 'root-b', title: 'Root B', liveTabIds: [9902] },
+        { kind: 'group', logicalId: 'mixed-g', name: 'Mixed', color: 'blue', children: [
+            { logicalId: 'mixed-live', title: 'Mixed Live', liveTabIds: [9101] },
+            { logicalId: 'mixed-saved', title: 'Mixed Saved' }
+        ] },
+        { kind: 'group', logicalId: 'live-g', name: 'Live Group', color: 'red', children: [
+            { logicalId: 'live-c0', title: 'Live 0', liveTabIds: [9201] },
+            { logicalId: 'live-c1', title: 'Live 1', liveTabIds: [9202] }
+        ] }
+    ];
+    const { view, renderer, session } = await loadView({ groupDefs, sessionCount: 0, maxCachedItems: 500 });
+    view.setLiveOnly(true);
+    assert.ok(renderer.rows.has('mixed-g'));
+    assert.ok(renderer.rows.has('mixed-live'));
+    assert.equal(renderer.rows.has('mixed-saved'), false);
+    const tokensBefore = new Map([...renderer.rows.entries()].map(([id, row]) => [id, row.identityToken]));
+    renderer.resetCounters();
+    const fullRendersBefore = renderer.fullRenders;
+
+    // Deleting the only mounted child leaves a saved-only sibling: the group still exists, but Live Only must hide its header.
+    const mixed = session.nodeById.get('mixed-g');
+    const mixedSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed', corrective: true,
+        upserts: [{ ...mixed, childCount: 1, logicalTabCount: 1 }],
+        moved: [], deleted: [{ logicalId: 'mixed-live', revision: 2 }],
+        liveChanges: [], activeLogicalId: null,
+        sessionMeta: { name: 'Fake Session', lastActiveLogicalId: 'root-a', logicalTabCount: 1, rootItemCount: 4 }
+    });
+    assert.equal(mixedSummary.fullRenders, 0, 'derived Live Only hide reconciles once without a full re-render');
+    assert.equal(renderer.rows.has('mixed-g'), false, 'group header hides immediately when complete loaded container proves zero mounted descendants');
+    assert.equal(renderer.rows.has('mixed-live'), false);
+    assert.equal(renderer.rows.has('mixed-saved'), false);
+    assert.equal(renderer.rows.get('root-a').identityToken, tokensBefore.get('root-a'), 'unaffected row identity preserved');
+    assert.equal(renderer.fullRenders, fullRendersBefore);
+
+    // Delete one of two mounted children: header and surviving child stay visible.
+    const liveGroup = session.nodeById.get('live-g');
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed', corrective: true,
+        upserts: [{ ...liveGroup, childCount: 1, logicalTabCount: 1 }],
+        moved: [], deleted: [{ logicalId: 'live-c0', revision: 2 }],
+        liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.ok(renderer.rows.has('live-g'));
+    assert.ok(renderer.rows.has('live-c1'));
+    assert.equal(renderer.rows.has('live-c0'), false);
+    // Collapsing then deleting the last mounted child and the auto-deleted group removes the collapsed header immediately.
+    view.setGroupCollapsed('live-g', true);
+    assert.equal(renderer.rows.has('live-g'), true);
+    const fullRendersBeforeCollapseDelete = renderer.fullRenders;
+    const collapseDeleteSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed', corrective: true,
+        upserts: [], moved: [],
+        deleted: [{ logicalId: 'live-c1', revision: 2 }, { logicalId: 'live-g', revision: 2 }],
+        liveChanges: [], activeLogicalId: null,
+        sessionMeta: { name: 'Fake Session', lastActiveLogicalId: 'root-a', logicalTabCount: 0, rootItemCount: 3 }
+    });
+    assert.equal(collapseDeleteSummary.fullRenders, 0);
+    assert.equal(renderer.rows.has('live-g'), false, 'collapsed group header disappears when the group is deleted');
+    assert.equal(renderer.rows.has('live-c1'), false);
+    assert.equal(renderer.rows.get('root-a').identityToken, tokensBefore.get('root-a'));
+    assert.equal(renderer.fullRenders, fullRendersBeforeCollapseDelete, 'batch reconciliation preserved renderer identity pass');
+});
+
+test('Live Only hides an authoritative zero-child group immediately even when collapsed or unhydrated', async () => {
+    const groupDefs = Array.from({ length: 6 }, (_, index) => ({
+        kind: 'group',
+        logicalId: `zero-g${index}`,
+        name: `Zero Group ${index}`,
+        color: index % 2 ? 'red' : 'blue',
+        children: [
+            { logicalId: `zero-g${index}-c0`, title: `Child ${index}-0`, liveTabIds: [9300 + index * 2] },
+            { logicalId: `zero-g${index}-c1`, title: `Child ${index}-1`, liveTabIds: [9301 + index * 2] }
+        ]
+    }));
+    const { view, renderer, session } = await loadView({ groupDefs, sessionCount: 0, maxCachedItems: 500 });
+    const transport = session.transport;
+    view.setLiveOnly(true);
+    const loadedGroupId = 'zero-g0';
+    const unhydrated = groupDefs.map(def => def.logicalId).find(id => !view.containers.has(id));
+    assert.ok(unhydrated, 'one pre-existing group remains beyond the bounded hydration budget');
+    assert.ok(renderer.rows.has(unhydrated));
+    assert.ok(renderer.rows.has(loadedGroupId));
+    const pageCallsBefore = transport.pageCalls.length;
+
+    // Non-zero declared children keep the collapsed/unhydrated optimistic header visible after a counter decrement.
+    const unhydratedNode = session.nodeById.get(unhydrated);
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed',
+        upserts: [{ ...unhydratedNode, childCount: 1, logicalTabCount: 1 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(renderer.rows.has(unhydrated), true, 'unhydrated group with nonzero declared children stays visible until a complete container proves otherwise');
+    assert.equal(transport.pageCalls.length, pageCallsBefore, 'counter upsert does not trigger hydration reads');
+
+    // Authoritative zero-child upsert hides the unhydrated header immediately.
+    const zeroSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed',
+        upserts: [{ ...unhydratedNode, childCount: 0, logicalTabCount: 0 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(zeroSummary.fullRenders, 0);
+    assert.equal(renderer.rows.has(unhydrated), false, 'authoritative zero-child unhydrated group hides immediately in Live Only');
+    assert.equal(transport.pageCalls.length, pageCallsBefore);
+
+    // Collapsed loaded group with zero declared children also hides immediately.
+    const loadedNode = session.nodeById.get(loadedGroupId);
+    view.setGroupCollapsed(loadedGroupId, true);
+    assert.equal(renderer.rows.has(loadedGroupId), true);
+    view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed',
+        upserts: [{ ...loadedNode, childCount: 0, logicalTabCount: 0 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(renderer.rows.has(loadedGroupId), false, 'authoritative zero-child collapsed group hides immediately in Live Only');
+});
+
+test('normal-mode batch auto-delete removes the emptied group and children in one pass without resetting sibling identities', async () => {
+    const groupDefs = [
+        { kind: 'tab', logicalId: 'n-root-a', title: 'N Root A' },
+        { kind: 'tab', logicalId: 'n-root-b', title: 'N Root B' },
+        { kind: 'group', logicalId: 'n-group', name: 'N Group', color: 'blue', children: [
+            { logicalId: 'n-child', title: 'N Child' }
+        ] }
+    ];
+    const { view, renderer } = await loadView({ groupDefs, sessionCount: 0, maxCachedItems: 200 });
+    const tokensBefore = new Map([...renderer.rows.entries()].map(([id, row]) => [id, row.identityToken]));
+    assert.ok(renderer.rows.has('n-group'));
+    assert.ok(renderer.rows.has('n-child'));
+    renderer.resetCounters();
+    const fullRendersBefore = renderer.fullRenders;
+    const summary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed', corrective: true,
+        upserts: [],
+        moved: [],
+        deleted: [{ logicalId: 'n-child', revision: 2 }, { logicalId: 'n-group', revision: 2 }],
+        liveChanges: [], activeLogicalId: null,
+        sessionMeta: { name: 'Fake Session', lastActiveLogicalId: 'n-root-a', logicalTabCount: 2, rootItemCount: 2 }
+    });
+    assert.equal(summary.fullRenders, 0, 'targeted removal handles the complete auto-delete batch');
+    assert.equal(renderer.fullRenders, fullRendersBefore);
+    assert.deepEqual([...renderer.rows.keys()], ['n-root-a', 'n-root-b']);
+    assert.equal(renderer.rows.get('n-root-a').identityToken, tokensBefore.get('n-root-a'));
+    assert.equal(renderer.rows.get('n-root-b').identityToken, tokensBefore.get('n-root-b'));
+    assert.equal(view.rowsByLogicalId.has('n-group'), false);
+    assert.equal(view.rowsByLogicalId.has('n-child'), false);
+    assert.equal(view.containers.has('n-group'), false);
+});
+
+// --- Stage 2: sync token, load-race buffering, bounded reconcile, invalidation, and visibility rules ---
+function createSyncSession({ count = 30, sessionId = 'session-1', groupDefs = null, epoch = 'epoch-1', seq = 5 } = {}) {
+    const sim = makeSimpleSession({ count, sessionId, groupDefs });
+    const sync = { epoch, seq };
+    const baseHandler = sim.transport.handler;
+    sim.transport.handler = async message => {
+        if (message.type === 'GET_SESSION_SYNC') {
+            return { sessionId: sim.meta.sessionId, workerEpoch: sync.epoch, sessionSeq: sync.seq };
+        }
+        if (message.type === 'GET_SESSION_META') {
+            return { ...(await baseHandler(message)), workerEpoch: sync.epoch, sessionSeq: sync.seq };
+        }
+        return baseHandler(message);
+    };
+    return { ...sim, sync, baseHandler };
+}
+
+async function loadSyncView({
+    session,
+    isVisible = () => true,
+    maxCachedItems = 500,
+    pageSize = 100,
+    onMetaUpdated = null,
+    onError = null
+} = {}) {
+    const renderer = new FakeRenderer({ scrollTop: 0, height: 640 });
+    const timers = new FakeTimers();
+    const view = new SidebarSessionView({
+        sendMessage: session.transport.sendMessage,
+        windowId: 11,
+        renderer,
+        pageSize,
+        maxCachedItems,
+        overscan: 20,
+        rowHeight: 32,
+        timers,
+        isVisible,
+        onMetaUpdated,
+        onError
+    });
+    await view.loadInitial();
+    return { view, renderer, timers };
+}
+
+test('loadInitial buffers deltas while in flight and replays only deltas newer than the loaded token baseline', async () => {
+    const sim = createSyncSession({ count: 5, epoch: 'epoch-1', seq: 5 });
+    const baseHandler = sim.transport.handler;
+    let releasePage;
+    let signalEntered;
+    const entered = new Promise(resolve => { signalEntered = resolve; });
+    let firstPage = true;
+    sim.transport.handler = async message => {
+        if (message.type === 'GET_CONTAINER_PAGE' && firstPage) {
+            firstPage = false;
+            const pageSnapshot = await baseHandler(message);
+            signalEntered();
+            await new Promise(resolve => { releasePage = resolve; });
+            return pageSnapshot;
+        }
+        return baseHandler(message);
+    };
+    const renderer = new FakeRenderer({ scrollTop: 0, height: 640 });
+    const timers = new FakeTimers();
+    const view = new SidebarSessionView({
+        sendMessage: sim.transport.sendMessage,
+        windowId: 11,
+        renderer,
+        pageSize: 100,
+        maxCachedItems: 500,
+        overscan: 20,
+        rowHeight: 32,
+        timers
+    });
+    const loading = view.loadInitial();
+    await entered;
+    const newTab = {
+        logicalId: 'buffered-tab',
+        sessionId: 'session-1',
+        kind: 'tab',
+        containerId: 'session-1',
+        label: 6 * LABEL_GAP,
+        revision: 1,
+        url: 'https://example.test/buffered',
+        title: 'Buffered',
+        liveTabIds: []
+    };
+    sim.rootItems.push(newTab);
+    sim.nodeById.set(newTab.logicalId, newTab);
+    const staleSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed',
+        upserts: [{ ...sim.nodeById.get('tab-0'), title: 'Stale During Load', revision: 2 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null,
+        workerEpoch: 'epoch-1', sessionSeq: 5
+    });
+    assert.equal(staleSummary.buffered, true, 'delta during load is buffered instead of dropped');
+    const newSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed',
+        upserts: [newTab], moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null,
+        workerEpoch: 'epoch-1', sessionSeq: 6
+    });
+    assert.equal(newSummary.buffered, true);
+    assert.equal(view.getLoadedNode('buffered-tab'), null, 'buffered delta is not applied before initial load finishes');
+    releasePage();
+    await loading;
+    await settleAsync();
+    assert.ok(view.getLoadedNode('buffered-tab'), 'buffered delta newer than baseline is replayed after load');
+    assert.equal(view.getLoadedNode('tab-0').title, 'Tab 0', 'buffered delta at or before baseline is not replayed');
+    assert.deepEqual(view.getSyncToken(), { workerEpoch: 'epoch-1', sessionSeq: 6 });
+});
+
+test('checkSync token match returns O(1) without reconcile, page reads or DOM work', async () => {
+    const sim = createSyncSession({ count: 10, epoch: 'epoch-1', seq: 5 });
+    const { view, renderer } = await loadSyncView({ session: sim });
+    const messagesBefore = sim.transport.messages.length;
+    const pageCallsBefore = sim.transport.pageCalls.length;
+    const fullRendersBefore = renderer.fullRenders;
+    const result = await view.checkSync({ reason: 'focus' });
+    assert.equal(result.checked, true);
+    assert.equal(result.matched, true);
+    assert.equal(result.reconciled, false);
+    assert.deepEqual(sim.transport.messages.slice(messagesBefore).map(message => message.type), ['GET_SESSION_SYNC']);
+    assert.equal(sim.transport.pageCalls.slice(pageCallsBefore).length, 0, 'token match issues no container reads');
+    assert.equal(renderer.fullRenders, fullRendersBefore);
+});
+
+test('sync token mismatch performs one anchor-centred bounded reconcile preserving scroll and selection', async () => {
+    const big = makeBigSessionTransport({ total: 5000 });
+    const sync = { epoch: 'epoch-big', seq: 10 };
+    const base = big.transport.handler;
+    big.transport.handler = async message => {
+        if (message.type === 'GET_SESSION_SYNC') return { sessionId: 'big-s1', workerEpoch: sync.epoch, sessionSeq: sync.seq };
+        if (message.type === 'GET_SESSION_META') return { ...(await base(message)), workerEpoch: sync.epoch, sessionSeq: sync.seq };
+        return base(message);
+    };
+    const renderer = new FakeRenderer({ scrollTop: 0, height: 640 });
+    const timers = new FakeTimers();
+    const view = new SidebarSessionView({
+        sendMessage: big.transport.sendMessage, windowId: 7, renderer,
+        pageSize: 100, maxCachedItems: 500, overscan: 20, rowHeight: 32, timers
+    });
+    await view.loadInitial();
+    await view.handleViewportScroll({ scrollTop: 2500 * 32, height: 640 });
+    await settleAsync();
+    await settleAsync();
+    const renderedRows = view.getRenderedRows();
+    assert.ok(renderedRows.length > 0);
+    const selectedId = renderedRows[0].logicalId;
+    view.setSelectedLogicalIds(new Set([selectedId]));
+    const scrollBefore = view._viewportOverride?.scrollTop;
+    assert.equal(scrollBefore, 2500 * 32);
+    simMetaRename: {
+        big.meta.name = 'Big Renamed';
+        big.meta.rootItemCount = 5000;
+        big.meta.logicalTabCount = 5000;
+        sync.seq = 12;
+    }
+    const messagesBefore = big.transport.messages.length;
+    const pageCallsBefore = big.transport.pageCalls.length;
+    const result = await view.checkSync({ reason: 'focus' });
+    assert.equal(result.checked, true);
+    assert.equal(result.matched, false);
+    assert.equal(result.reconciled, true);
+    const newMessages = big.transport.messages.slice(messagesBefore);
+    assert.deepEqual(newMessages.map(message => message.type), ['GET_SESSION_SYNC', 'GET_SESSION_META', 'GET_CONTAINER_PAGE']);
+    const reconcilePages = big.transport.pageCalls.slice(pageCallsBefore);
+    assert.equal(reconcilePages.length, 1, 'flat root reconcile requests one anchor-centred root page');
+    assert.ok(Number.isSafeInteger(reconcilePages[0].anchorLogicalId) || typeof reconcilePages[0].anchorLogicalId === 'string');
+    assert.equal(reconcilePages[0].containerId, 'big-s1');
+    assert.ok(reconcilePages[0].limit <= 200);
+    assert.equal(newMessages.some(message => message.type === 'GET_LOGICAL_ITEMS' || message.type === 'GET_CURRENT_SESSION_STATE'), false);
+    assert.equal(view.getMeta().name, 'Big Renamed');
+    assert.deepEqual(view.getSyncToken(), { workerEpoch: 'epoch-big', sessionSeq: 12 });
+    assert.equal(view.selectedLogicalIds.has(selectedId), true, 'selection survives reconcile');
+    assert.equal(view._viewportOverride?.scrollTop, scrollBefore, 'scroll position survives reconcile');
+    assert.ok(renderer.rows.size <= Math.ceil(640 / 32) + 1 + 2 * 20, 'DOM rows stay bounded by visible slice plus overscan');
+});
+
+test('bounded reconcile refreshes visible groups within the hydration fetch cap and preserves collapse state', async () => {
+    const groupDefs = Array.from({ length: 6 }, (_, groupIndex) => ({
+        kind: 'group',
+        logicalId: `rg-${groupIndex}`,
+        name: `Reconcile Group ${groupIndex}`,
+        color: 'blue',
+        children: [
+            { logicalId: `rg-${groupIndex}-c0`, title: `RG ${groupIndex} Child 0` },
+            { logicalId: `rg-${groupIndex}-c1`, title: `RG ${groupIndex} Child 1` }
+        ]
+    }));
+    const sim = createSyncSession({ groupDefs, sessionCount: 0, epoch: 'epoch-groups', seq: 3 });
+    const { view, renderer } = await loadSyncView({ session: sim, maxCachedItems: 500 });
+    view.setGroupCollapsed('rg-0', true);
+    view.setSelectedLogicalIds(new Set(['rg-1-c0']));
+    sim.meta.name = 'Reconciled Groups';
+    sim.meta.rootItemCount = 6;
+    sim.meta.logicalTabCount = 12;
+    sim.sync.seq = 7;
+    sim.transport.messages.length = 0;
+    sim.transport.pageCalls.length = 0;
+    const fullRendersBefore = renderer.fullRenders;
+    const result = await view.checkSync({ reason: 'visibility' });
+    assert.equal(result.reconciled, true);
+    const types = sim.transport.messages.map(message => message.type);
+    assert.equal(types.includes('GET_CURRENT_SESSION_STATE'), false);
+    assert.equal(types.includes('GET_LOGICAL_ITEMS'), false);
+    const pageCalls = sim.transport.pageCalls;
+    const rootPages = pageCalls.filter(call => call.containerId === 'session-1');
+    const groupPages = pageCalls.filter(call => call.containerId !== 'session-1');
+    assert.equal(rootPages.length, 1, 'one anchor-centred root page is requested');
+    assert.ok(rootPages[0].anchorLogicalId, 'root page is anchor-centred');
+    assert.ok(groupPages.length <= 4, `visible group hydration is bounded to 4 pages, got ${groupPages.length}`);
+    assert.ok(pageCalls.every(call => call.limit <= 200));
+    assert.equal(view.getMeta().name, 'Reconciled Groups');
+    assert.equal(view.isGroupCollapsed('rg-0'), true, 'collapse state survives reconcile');
+    assert.equal(view.selectedLogicalIds.has('rg-1-c0'), true, 'selection survives reconcile');
+    assert.deepEqual(view.getSyncToken(), { workerEpoch: 'epoch-groups', sessionSeq: 7 });
+    assert.ok(renderer.rows.size <= 100);
+    assert.ok(renderer.fullRenders - fullRendersBefore <= 1, 'reconcile renders visible slice at most once');
+});
+
+test('hidden sidebar performs zero sync/reconcile work and reconciles lazily when visible again', async () => {
+    let visible = false;
+    const sim = createSyncSession({ count: 30, epoch: 'epoch-h', seq: 4 });
+    const { view, renderer, timers } = await loadSyncView({ session: sim, isVisible: () => visible });
+    sim.transport.messages.length = 0;
+    const fullRendersBefore = renderer.fullRenders;
+    const skipped = await view.checkSync();
+    assert.equal(skipped.checked, false);
+    assert.equal(skipped.skippedHidden, true);
+    assert.equal(sim.transport.messages.length, 0);
+    const hiddenReconcile = await view.reconcileVisibleView();
+    assert.equal(hiddenReconcile.reconciled, false);
+    assert.equal(hiddenReconcile.hidden, true);
+    assert.equal(sim.transport.messages.length, 0);
+    sim.meta.name = 'Changed While Hidden';
+    sim.sync.seq = 8;
+    const summary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed',
+        invalidation: true, workerEpoch: 'epoch-h', sessionSeq: 8,
+        upserts: [], moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(summary.reconcileNeeded, true);
+    assert.equal(sim.transport.messages.length, 0, 'hidden invalidation performs zero transport work');
+    assert.equal(renderer.fullRenders, fullRendersBefore, 'hidden invalidation performs zero DOM work');
+    await timers.advance(0);
+    await settleAsync();
+    assert.equal(sim.transport.messages.length, 0, 'hidden timer does not reconcile');
+    visible = true;
+    const result = await view.checkSync({ reason: 'visibility' });
+    assert.equal(result.reconciled, true);
+    const types = sim.transport.messages.map(message => message.type);
+    assert.ok(types.includes('GET_SESSION_META'));
+    assert.ok(types.includes('GET_CONTAINER_PAGE'));
+    assert.equal(types.includes('GET_CURRENT_SESSION_STATE'), false);
+    assert.equal(types.includes('GET_LOGICAL_ITEMS'), false);
+    assert.equal(view.getMeta().name, 'Changed While Hidden');
+    assert.deepEqual(view.getSyncToken(), { workerEpoch: 'epoch-h', sessionSeq: 8 });
+});
+
+test('visible bulk invalidation coalesces into one bounded reconcile without row arrays', async () => {
+    const sim = createSyncSession({ count: 30, epoch: 'epoch-v', seq: 4 });
+    const { view, renderer, timers } = await loadSyncView({ session: sim });
+    // Server truth changed: tab-0 was removed by a large bulk action and token advanced.
+    sim.rootItems.splice(0, 1);
+    sim.nodeById.delete('tab-0');
+    sim.meta.logicalTabCount = 29;
+    sim.meta.rootItemCount = 29;
+    sim.sync.seq = 9;
+    sim.transport.messages.length = 0;
+    sim.transport.pageCalls.length = 0;
+    const fullRendersBefore = renderer.fullRenders;
+    const summary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed',
+        invalidation: true, workerEpoch: 'epoch-v', sessionSeq: 9,
+        upserts: [], moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(summary.reconcileNeeded, true);
+    assert.equal(summary.patchedRows, 0);
+    await timers.advance(0);
+    await settleAsync();
+    await settleAsync();
+    const types = sim.transport.messages.map(message => message.type);
+    assert.deepEqual(types, ['GET_SESSION_META', 'GET_CONTAINER_PAGE'], 'visible invalidation reconciles with metadata + one bounded root page');
+    assert.ok(sim.transport.pageCalls.every(call => call.containerId === 'session-1' && call.limit <= 200));
+    assert.equal(view.getLoadedNode('tab-0'), null, 'reconciled page drops the bulk-deleted row');
+    assert.equal(view.getMeta().logicalTabCount, 29);
+    assert.deepEqual(view.getSyncToken(), { workerEpoch: 'epoch-v', sessionSeq: 9 });
+    assert.ok(renderer.fullRenders - fullRendersBefore <= 1);
+    assert.ok(renderer.rows.size <= Math.ceil(640 / 32) + 1 + 2 * 20);
+});
+
+test('sync token gap or epoch change marks the view stale and reconciles through a bounded read', async () => {
+    const sim = createSyncSession({ count: 20, epoch: 'epoch-gap', seq: 5 });
+    const { view, timers } = await loadSyncView({ session: sim });
+    const tab = sim.nodeById.get('tab-1');
+    sim.transport.messages.length = 0;
+    sim.transport.pageCalls.length = 0;
+    const gapSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed',
+        upserts: [{ ...tab, title: 'Gap applied optimistically', revision: 2 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null,
+        workerEpoch: 'epoch-gap', sessionSeq: 7
+    });
+    assert.equal(gapSummary.syncGap, true);
+    sim.meta.name = 'Gap Reconciled';
+    sim.sync.seq = 7;
+    await timers.advance(0);
+    await settleAsync();
+    await settleAsync();
+    const gapTypes = sim.transport.messages.map(message => message.type);
+    assert.equal(gapTypes.includes('GET_SESSION_META'), true);
+    assert.equal(gapTypes.includes('GET_CONTAINER_PAGE'), true);
+    assert.equal(gapTypes.includes('GET_CURRENT_SESSION_STATE'), false);
+    assert.equal(view.getMeta().name, 'Gap Reconciled');
+    assert.deepEqual(view.getSyncToken(), { workerEpoch: 'epoch-gap', sessionSeq: 7 });
+    // Duplicate/old sequence is ignored (no patch/apply) once the token is current.
+    const duplicate = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed',
+        upserts: [{ ...tab, title: 'Duplicate Old', revision: 3 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null,
+        workerEpoch: 'epoch-gap', sessionSeq: 7
+    });
+    assert.equal(duplicate.duplicate, true);
+    assert.notEqual(view.getLoadedNode('tab-1')?.title, 'Duplicate Old');
+
+    // Epoch change (worker restart) is detected as stale even when the numeric sequence is lower.
+    sim.transport.messages.length = 0;
+    sim.sync.epoch = 'epoch-restarted';
+    sim.sync.seq = 1;
+    sim.meta.name = 'After Worker Restart';
+    const epochSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed',
+        upserts: [], moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null,
+        workerEpoch: 'epoch-restarted', sessionSeq: 1
+    });
+    assert.equal(epochSummary.syncGap, true);
+    await timers.advance(0);
+    await settleAsync();
+    await settleAsync();
+    assert.equal(view.getMeta().name, 'After Worker Restart');
+    assert.deepEqual(view.getSyncToken(), { workerEpoch: 'epoch-restarted', sessionSeq: 1 });
+});
+
+test('sessionDeleted delta clears the bound session view immediately', async () => {
+    const sim = createSyncSession({ count: 3, epoch: 'epoch-del', seq: 2 });
+    const { view, renderer } = await loadSyncView({ session: sim });
+    const summary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed',
+        sessionDeleted: true, upserts: [], moved: [], deleted: [], liveChanges: [],
+        activeLogicalId: null, sessionMeta: null, workerEpoch: 'epoch-del', sessionSeq: 3
+    });
+    assert.equal(summary.sessionDeleted, true);
+    assert.equal(view.getSessionId(), null);
+    assert.equal(view.getCachedRowCount(), 0);
+    assert.equal(renderer.rows.size, 0);
+});
+
+test('single-tab sidebar delta path performs no full container-map iteration, no requests and no cache scan', async () => {
+    class CountingMap extends Map {
+        constructor(entries) {
+            super(entries);
+            this.iterationCount = 0;
+            this.getCount = 0;
+        }
+        reset() { this.iterationCount = 0; this.getCount = 0; }
+        get(key) { this.getCount += 1; return super.get(key); }
+        values() { this.iterationCount += 1; return super.values(); }
+        keys() { this.iterationCount += 1; return super.keys(); }
+        entries() { this.iterationCount += 1; return super.entries(); }
+        forEach(callback, thisArg) { this.iterationCount += 1; return super.forEach(callback, thisArg); }
+        [Symbol.iterator]() { this.iterationCount += 1; return super[Symbol.iterator](); }
+    }
+    const groupDefs = Array.from({ length: 30 }, (_, index) => ({
+        kind: 'group',
+        logicalId: `perf-g${index}`,
+        name: `Perf Group ${index}`,
+        color: 'blue',
+        children: [
+            { logicalId: `perf-g${index}-c0`, title: `Perf Child ${index}-0`, liveTabIds: [9500 + index] },
+            { logicalId: `perf-g${index}-c1`, title: `Perf Child ${index}-1`, liveTabIds: [9600 + index] }
+        ]
+    }));
+    const { view, renderer, session } = await loadView({ groupDefs, sessionCount: 0, maxCachedItems: 200, pageSize: 100 });
+    const transport = session.transport;
+    const loadedChildId = [...view.rowsByLogicalId.keys()].find(id => /-c\d$/.test(id) && renderer.rows.has(id));
+    assert.ok(loadedChildId, 'a hydrated child row is rendered for the ordinary delta check');
+    view.containers = new CountingMap(view.containers);
+    const requestsBefore = transport.messages.length;
+    const fullRendersBefore = renderer.fullRenders;
+    const domBefore = view.getDomRowCount();
+
+    view.containers.reset();
+    const loaded = view.getLoadedNode(loadedChildId);
+    const metadataSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed',
+        upserts: [{ ...loaded, title: 'Renamed in place', revision: loaded.revision + 1 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(metadataSummary.patchedRows, 1);
+    assert.equal(view.containers.iterationCount, 0, 'metadata delta must not iterate the loaded-container cache');
+    assert.equal(transport.messages.length, requestsBefore, 'metadata delta emits zero transport requests');
+
+    view.containers.reset();
+    const deleteSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1',
+        durabilityState: 'committed', corrective: true,
+        upserts: [], moved: [], deleted: [{ logicalId: loadedChildId, revision: loaded.revision + 2 }],
+        liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(deleteSummary.deletedRows, 1);
+    assert.equal(view.containers.iterationCount, 0, 'single-tab delete must not iterate the loaded-container cache or trim scan');
+    assert.equal(transport.messages.length, requestsBefore, 'single-tab delete emits zero transport requests');
+    assert.equal(renderer.fullRenders, fullRendersBefore, 'ordinary row delete does not full-render');
+    assert.ok(view.getCachedRowCount() <= 200);
+    assert.ok(view.getDomRowCount() <= Math.max(domBefore, 61));
+    assert.equal(view.rowsByLogicalId.has(loadedChildId), false);
+    assert.equal(session.nodeById.has(loadedChildId), true);
+});
+
+test('combined invalidation and sessionDeleted clears a visible bound view immediately', async () => {
+    const sim = createSyncSession({ count: 3, epoch: 'epoch-combo', seq: 2 });
+    const { view, renderer, timers } = await loadSyncView({ session: sim });
+    sim.transport.messages.length = 0;
+    const fullRendersBefore = renderer.fullRenders;
+    const summary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed',
+        invalidation: true, sessionDeleted: true, workerEpoch: 'epoch-combo', sessionSeq: 3,
+        upserts: [], moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(summary.sessionDeleted, true);
+    assert.equal(view.getSessionId(), null);
+    assert.equal(view.getCachedRowCount(), 0);
+    assert.equal(renderer.rows.size, 0);
+    assert.equal(renderer.fullRenders, fullRendersBefore + 1);
+    await timers.advance(0);
+    assert.equal(sim.transport.messages.length, 0, 'clearing via sessionDeleted schedules no reconcile request');
+});
+
+test('hidden combined invalidation and sessionDeleted stays lazy with zero transport or DOM work', async () => {
+    let visible = false;
+    const sim = createSyncSession({ count: 3, epoch: 'epoch-combo-hidden', seq: 2 });
+    const { view, renderer, timers } = await loadSyncView({ session: sim, isVisible: () => visible });
+    sim.transport.messages.length = 0;
+    const fullRendersBefore = renderer.fullRenders;
+    const summary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed',
+        invalidation: true, sessionDeleted: true, workerEpoch: 'epoch-combo-hidden', sessionSeq: 3,
+        upserts: [], moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(summary.sessionDeleted, true);
+    assert.equal(view.getSessionId(), 'session-1', 'hidden view waits for visibility instead of clearing eagerly');
+    assert.equal(sim.transport.messages.length, 0);
+    assert.equal(renderer.fullRenders, fullRendersBefore);
+    await timers.advance(0);
+    assert.equal(sim.transport.messages.length, 0);
+});
+
+test('reconcile GET_SESSION_META rejection preserves the loaded view, buffers deltas and retries with bounded backoff', async () => {
+    const sim = createSyncSession({ count: 5, epoch: 'epoch-meta-err', seq: 5 });
+    const metaCallbacks = [];
+    const errors = [];
+    const { view, renderer, timers } = await loadSyncView({
+        session: sim,
+        onMetaUpdated: meta => metaCallbacks.push(meta),
+        onError: error => errors.push(error)
+    });
+    const baseHandler = sim.transport.handler;
+    let metaCalls = 0;
+    let signalEntered;
+    const entered = new Promise(resolve => { signalEntered = resolve; });
+    const gate = deferred();
+    sim.transport.handler = async message => {
+        if (message.type === 'GET_SESSION_META') {
+            metaCalls += 1;
+            if (metaCalls === 1) {
+                signalEntered();
+                return gate.promise;
+            }
+        }
+        return baseHandler(message);
+    };
+    const metaBefore = view.getMeta();
+    const rowBefore = view.getLoadedNode('tab-0');
+    const cachedBefore = view.getCachedRowCount();
+    const reconcile = view.reconcileVisibleView({ reason: 'meta-rejection' });
+    await entered;
+    const bufferedSummary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed',
+        upserts: [{ ...rowBefore, title: 'Buffered after meta error', revision: 2 }],
+        moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null,
+        workerEpoch: 'epoch-meta-err', sessionSeq: 7
+    });
+    assert.equal(bufferedSummary.buffered, true);
+    gate.reject(new Error('metadata dispatch rejected'));
+    const failed = await reconcile;
+    assert.equal(failed.reconciled, false);
+    assert.match(String(failed.error), /metadata dispatch rejected/);
+    assert.equal(view.getSessionId(), 'session-1');
+    assert.deepEqual(view.getMeta(), metaBefore);
+    assert.equal(view.getLoadedNode('tab-0').title, rowBefore.title);
+    assert.equal(view.getCachedRowCount(), cachedBefore);
+    assert.ok(renderer.rows.size > 0, 'existing rendered rows remain present');
+    assert.equal(view.pendingSyncDeltas.length, 1, 'delta received during failed reconcile remains buffered');
+    assert.equal(view.syncStale, true);
+    assert.equal(view.pendingReconcile, true);
+    assert.equal(metaCallbacks.length, 0, 'dispatch failure does not notify the host that the session cleared');
+    assert.ok(errors.some(error => /metadata dispatch rejected/.test(String(error?.message ?? error))));
+    assert.ok(timers.timers.size >= 1, 'a bounded retry timer is scheduled');
+    sim.meta.name = 'Recovered After Meta Error';
+    sim.sync.seq = 6;
+    const nextDue = Math.min(...[...timers.timers.values()].map(timer => timer.due));
+    await timers.advance(nextDue);
+    await settleAsync();
+    await settleAsync();
+    assert.equal(view.getMeta().name, 'Recovered After Meta Error');
+    assert.equal(view.getLoadedNode('tab-0').title, 'Buffered after meta error', 'buffered newer delta replays after retry');
+    assert.equal(view.getSyncToken().sessionSeq, 7);
+    assert.equal(view.pendingSyncDeltas.length, 0);
+    assert.equal(metaCallbacks.at(-1)?.name, 'Recovered After Meta Error');
+});
+
+test('null sync token checkSync reconciles through confirmed metadata and notifies the host clear', async () => {
+    const sim = createSyncSession({ count: 4, epoch: 'epoch-unbound', seq: 3 });
+    const metaCallbacks = [];
+    const { view, renderer } = await loadSyncView({
+        session: sim,
+        onMetaUpdated: meta => metaCallbacks.push(meta)
+    });
+    const baseHandler = sim.transport.handler;
+    sim.transport.messages.length = 0;
+    sim.transport.handler = async message => {
+        if (message.type === 'GET_SESSION_SYNC') return null;
+        if (message.type === 'GET_SESSION_META') return null;
+        return baseHandler(message);
+    };
+    const result = await view.checkSync({ reason: 'focus' });
+    assert.equal(result.checked, true);
+    assert.equal(result.matched, false);
+    assert.equal(result.reconciled, true);
+    assert.equal(result.sessionCleared, true);
+    assert.equal(result.tokenAvailable, false);
+    assert.equal(view.getSessionId(), null);
+    assert.equal(view.getCachedRowCount(), 0);
+    assert.equal(renderer.rows.size, 0);
+    assert.deepEqual(sim.transport.messages.map(message => message.type), ['GET_SESSION_SYNC', 'GET_SESSION_META']);
+    assert.equal(metaCallbacks.length, 1);
+    assert.equal(metaCallbacks[0], null);
+});
+
+test('reconcile session change reloads the target session and notifies host metadata', async () => {
+    const sim = createSyncSession({ count: 3, epoch: 'epoch-switch', seq: 5 });
+    const metaCallbacks = [];
+    const { view } = await loadSyncView({
+        session: sim,
+        onMetaUpdated: meta => metaCallbacks.push(meta)
+    });
+    const targetTab = {
+        logicalId: 's2-0', sessionId: 'session-2', kind: 'tab', containerId: 'session-2',
+        label: LABEL_GAP, revision: 1, url: 'https://target.test/', title: 'Target Tab', liveTabIds: []
+    };
+    const targetMeta = {
+        sessionId: 'session-2', name: 'Target Session', lastActiveLogicalId: 's2-0',
+        logicalTabCount: 1, rootItemCount: 1, activeNativeTabId: null,
+        workerEpoch: 'epoch-switch', sessionSeq: 8
+    };
+    sim.transport.messages.length = 0;
+    sim.transport.handler = async message => {
+        if (message.type === 'GET_SESSION_SYNC') return { sessionId: 'session-2', workerEpoch: 'epoch-switch', sessionSeq: 8 };
+        if (message.type === 'GET_SESSION_META') return { ...targetMeta };
+        if (message.type === 'GET_CONTAINER_PAGE' && message.containerId === 'session-2') {
+            return { containerId: 'session-2', items: [targetTab], hasMoreBefore: false, hasMoreAfter: false, childCount: 1 };
+        }
+        return {};
+    };
+    const result = await view.checkSync({ reason: 'focus' });
+    assert.equal(result.reconciled, true);
+    assert.equal(result.reloaded, true);
+    assert.equal(view.getSessionId(), 'session-2');
+    assert.equal(view.getMeta().name, 'Target Session');
+    assert.equal(view.getLoadedNode('s2-0')?.title, 'Target Tab');
+    assert.equal(metaCallbacks.length, 1);
+    assert.equal(metaCallbacks[0]?.sessionId, 'session-2');
+    assert.equal(metaCallbacks[0]?.name, 'Target Session');
+    assert.deepEqual(sim.transport.messages.map(message => message.type), [
+        'GET_SESSION_SYNC', 'GET_SESSION_META', 'GET_SESSION_META', 'GET_CONTAINER_PAGE'
+    ]);
+});
+
+test('touched front trimming in a deep-scrolled group preserves startOffset and rendered anchoring', async () => {
+    const children = Array.from({ length: 80 }, (_, index) => ({
+        logicalId: `g-c${index}`, title: `Child ${index}`
+    }));
+    const session = makeSimpleSession({
+        groupDefs: [{ kind: 'group', logicalId: 'g', name: 'G', color: 'blue', children }],
+        sessionCount: 0
+    });
+    const renderer = new FakeRenderer({ scrollTop: 70 * 32, height: 640 });
+    const timers = new FakeTimers();
+    const view = new SidebarSessionView({
+        sendMessage: session.transport.sendMessage,
+        windowId: 11,
+        renderer,
+        pageSize: 50,
+        maxCachedItems: 51,
+        overscan: 20,
+        rowHeight: 32,
+        timers
+    });
+    await view.loadInitial();
+    await settleAsync();
+    const groupContainer = view.containers.get('g');
+    assert.ok(groupContainer, 'deep-scrolled group container exists');
+    assert.ok(Number.isSafeInteger(groupContainer.startOffset) && groupContainer.startOffset > 0,
+        `deep group startOffset is positive: ${groupContainer.startOffset}`);
+    assert.equal(groupContainer.items.length, 50);
+    assert.equal(view.getCachedRowCount(), 51);
+    const tailId = groupContainer.items.at(-1).logicalId;
+    const tailBefore = view.getRenderedRows().find(row => row.logicalId === tailId);
+    assert.ok(tailBefore, 'tail child is rendered and protected');
+    const startOffsetBefore = groupContainer.startOffset;
+    const firstId = groupContainer.items[0].logicalId;
+    const inserted = {
+        logicalId: 'g-inserted',
+        sessionId: 'session-1',
+        kind: 'tab',
+        containerId: 'g',
+        label: groupContainer.items[10].label - 1,
+        revision: 1,
+        url: 'https://example.test/inserted',
+        title: 'Inserted',
+        liveTabIds: []
+    };
+    const summary = view.applyDelta({
+        type: 'LOGICAL_NODES_CHANGED', windowId: 11, sessionId: 'session-1', durabilityState: 'committed',
+        upserts: [inserted], moved: [], deleted: [], liveChanges: [], activeLogicalId: null, sessionMeta: null
+    });
+    assert.equal(summary.handled, true);
+    assert.ok(view.getCachedRowCount() <= 51);
+    assert.equal(groupContainer.startOffset, startOffsetBefore + 1, 'front trim advances the group startOffset');
+    assert.equal(groupContainer.items.some(item => item.logicalId === firstId), false, 'front item was trimmed');
+    view.refreshRendering();
+    const tailAfter = view.getRenderedRows().find(row => row.logicalId === tailId);
+    assert.ok(tailAfter);
+    assert.equal(tailAfter.absoluteRow, tailBefore.absoluteRow + 1,
+        'inserting before the tail advances it by one row without a front-trim shift');
+});
+
+test('global trimCaches advances group startOffset, marks pagination flags and preserves anchoring', async () => {
+    const children = Array.from({ length: 80 }, (_, index) => ({
+        logicalId: `g-c${index}`, title: `Child ${index}`
+    }));
+    const session = makeSimpleSession({
+        groupDefs: [
+            { kind: 'group', logicalId: 'g', name: 'G', color: 'blue', children },
+            { kind: 'tab', logicalId: 'root-next', title: 'Root Next' }
+        ],
+        sessionCount: 0
+    });
+    // Normalize labels so the deep group page c30..c79 estimates startOffset 30 exactly.
+    session.nodeById.get('g').label = LABEL_GAP;
+    for (let index = 0; index < 80; index += 1) {
+        session.nodeById.get(`g-c${index}`).label = (index + 1) * LABEL_GAP;
+    }
+    session.nodeById.get('root-next').label = 2 * LABEL_GAP;
+    const baseHandler = session.transport.handler;
+    let initialRootPage = true;
+    let initialGroupPage = true;
+    session.transport.handler = async message => {
+        const page = await baseHandler(message);
+        if (message.type === 'GET_CONTAINER_PAGE' && message.containerId === 'session-1'
+            && initialRootPage && message.anchorLogicalId === undefined && message.afterLabel === undefined
+            && message.beforeLabel === undefined) {
+            initialRootPage = false;
+            return {
+                ...page,
+                items: page.items.filter(item => item.logicalId === 'g'),
+                hasMoreBefore: false,
+                hasMoreAfter: true,
+                childCount: 2
+            };
+        }
+        if (message.type === 'GET_CONTAINER_PAGE' && message.containerId === 'g' && initialGroupPage) {
+            initialGroupPage = false;
+            // Model a deep page whose cached pagination flags start false so the trim must set them.
+            return { ...page, hasMoreBefore: false, hasMoreAfter: false };
+        }
+        return page;
+    };
+    const renderer = new FakeRenderer({ scrollTop: 70 * 32, height: 640 });
+    const timers = new FakeTimers();
+    const view = new SidebarSessionView({
+        sendMessage: session.transport.sendMessage,
+        windowId: 11,
+        renderer,
+        pageSize: 50,
+        maxCachedItems: 51,
+        overscan: 20,
+        rowHeight: 32,
+        timers
+    });
+    await view.loadInitial();
+    await settleAsync();
+    const groupContainer = view.containers.get('g');
+    assert.ok(groupContainer, 'deep-scrolled group container exists');
+    assert.equal(groupContainer.startOffset, 30);
+    assert.equal(groupContainer.hasMoreBefore, false);
+    assert.equal(groupContainer.items.length, 50);
+    assert.equal(groupContainer.items[0].logicalId, 'g-c30');
+    assert.equal(view.getCachedRowCount(), 51);
+    const tailBefore = view.getRenderedRows().find(row => row.logicalId === 'g-c79');
+    assert.ok(tailBefore, 'tail child is rendered and protected');
+    assert.equal(tailBefore.absoluteRow, 80);
+
+    const loaded = await view.loadPage('next');
+    assert.ok(loaded, 'root next page was appended');
+    assert.equal(loaded.items[0].logicalId, 'root-next');
+    assert.ok(view.getCachedRowCount() <= 51, 'global trim restored the cache cap');
+    assert.equal(groupContainer.startOffset, 31, 'global group front trim advances startOffset by the removed span');
+    assert.equal(groupContainer.hasMoreBefore, true, 'global group front trim marks the earlier page as fetchable');
+    assert.equal(groupContainer.items.some(item => item.logicalId === 'g-c30'), false, 'front group item was trimmed');
+    view.refreshRendering();
+    const tailAfter = view.getRenderedRows().find(row => row.logicalId === 'g-c79');
+    assert.ok(tailAfter);
+    assert.equal(tailAfter.absoluteRow, tailBefore.absoluteRow,
+        'global group front trim preserves rendered absolute rows without drift');
+
+    const pageCallsBeforeRefetch = session.transport.pageCalls.length;
+    await view.handleViewportScroll({ scrollTop: 0, height: 640 });
+    await settleAsync();
+    const groupRefetchCalls = session.transport.pageCalls.slice(pageCallsBeforeRefetch)
+        .filter(call => call.containerId === 'g');
+    assert.ok(groupRefetchCalls.length >= 1, 'hasMoreBefore triggers an earlier group page refetch');
+    const refreshedGroup = view.containers.get('g');
+    assert.ok(refreshedGroup.items.some(item => item.logicalId === 'g-c30'),
+        'earlier group rows refetch after the global front trim');
+});
