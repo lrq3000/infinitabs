@@ -1,5 +1,5 @@
 # AGENTS.MD
-(last change: 2026-12-25)
+(last change: 2027-01-02)
 
 This file provides instructions for automated coding agents working in this repository.
 
@@ -40,6 +40,12 @@ In git folders (eg, there is a `.git` folder at the root of the current project)
 - **Continuously synchronize**: merge `origin/main` into your PR branch regularly (after each merge to `main` if possible; otherwise daily).
 - **Never rewrite history** on PR branches: **no rebase, no force-push**. Only add commits.
 - Keep CI green; add/adjust tests when behavior changes.
+
+## Worktree cleanup safety
+- Never run `git worktree remove` on the worktree hosting the active or lead session, or any active or unarchived session directory. Clean and merged status alone is not sufficient.
+- Treat worktree cleanup as a separate phase after merge and publication. Release workers end at merge, post-merge checks, push, tag, packaging, publication and verification, and must not target the active session worktree.
+- Keep an active session worktree in place until that session is closed, or explicitly relocated and the relocation verified. Coordination and release leads should run from the repository root or a persistent coordination worktree, not a disposable candidate worktree.
+- Cleanup and decision wording must explicitly target merged agent worktrees only and leave the active chat workspace untouched.
 
 ## Main branch policy (human-maintained)
 - Unless the user explicitly requests another method, integrate accepted work into `main` with a **classic two-parent merge** (`git merge --no-ff`) and a self-contained intention message following the active standing software-engineering policy.
